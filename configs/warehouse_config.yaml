@@ -1,0 +1,6 @@
+map_width: 30
+map_height: 30
+low_battery_threshold: 30
+safe_battery_threshold: 45
+default_robot_speed: 1.0
+long_distance_threshold: 15

@@ -1,0 +1,20 @@
+{
+  "events": [
+    {
+      "event_id": "event_001",
+      "event_type": "aisle_blocked",
+      "trigger_time": 60,
+      "target_id": "aisle_20",
+      "description": "Temporary tote obstruction detected in the central cross aisle.",
+      "payload": {"blocked_cells": [{"x": 20, "y": 10}, {"x": 20, "y": 11}]}
+    },
+    {
+      "event_id": "event_002",
+      "event_type": "battery_drop",
+      "trigger_time": 90,
+      "target_id": "robot_008",
+      "description": "Robot battery telemetry reports a recoverable deviation.",
+      "payload": {"battery_delta": -8}
+    }
+  ]
+}

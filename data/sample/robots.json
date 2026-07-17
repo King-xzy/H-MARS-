@@ -1,0 +1,15 @@
+{
+  "robots": [
+    {"robot_id": "robot_001", "initial_position": {"x": 2, "y": 3}, "battery": 92, "max_payload": 10, "status": "idle"},
+    {"robot_id": "robot_002", "initial_position": {"x": 10, "y": 3}, "battery": 86, "max_payload": 12, "status": "idle"},
+    {"robot_id": "robot_003", "initial_position": {"x": 18, "y": 3}, "battery": 78, "max_payload": 15, "status": "idle"},
+    {"robot_id": "robot_004", "initial_position": {"x": 26, "y": 3}, "battery": 88, "max_payload": 18, "status": "idle"},
+    {"robot_id": "robot_005", "initial_position": {"x": 28, "y": 3}, "battery": 95, "max_payload": 20, "status": "idle"},
+    {"robot_id": "robot_006", "initial_position": {"x": 2, "y": 11}, "battery": 82, "max_payload": 10, "status": "idle"},
+    {"robot_id": "robot_007", "initial_position": {"x": 10, "y": 11}, "battery": 90, "max_payload": 12, "status": "idle"},
+    {"robot_id": "robot_008", "initial_position": {"x": 18, "y": 11}, "battery": 76, "max_payload": 15, "status": "idle"},
+    {"robot_id": "robot_009", "initial_position": {"x": 26, "y": 11}, "battery": 84, "max_payload": 18, "status": "idle"},
+    {"robot_id": "robot_010", "initial_position": {"x": 28, "y": 11}, "battery": 89, "max_payload": 20, "status": "idle"},
+    {"robot_id": "robot_011", "initial_position": {"x": 29, "y": 28}, "battery": 20, "max_payload": 20, "status": "fault", "operational_note": "maintenance spare with depleted battery; excluded from dispatch"}
+  ]
+}

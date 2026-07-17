@@ -1,0 +1,24 @@
+project_name: H-MARS
+version: 0.1.0
+data_dir: data/sample
+output_dir: outputs
+log_level: INFO
+api:
+  host: 127.0.0.1
+  port: 8000
+  reload: true
+  cors_origins:
+    - http://localhost:8501
+    - http://127.0.0.1:8501
+    - http://localhost:3000
+    - http://127.0.0.1:3000
+dashboard:
+  default_api_base_url: http://127.0.0.1:8000
+  page_title: H-MARS 智能仓储多机器人调度平台
+  page_icon: 🤖
+  layout: wide
+  max_artifacts: 20
+monitoring:
+  enable_artifact_index: true
+  enable_health_check: true
+  enable_final_validation: true

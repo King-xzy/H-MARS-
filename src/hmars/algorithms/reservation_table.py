@@ -1,0 +1,165 @@
+"""Time-space reservation table for MAPF planning."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+
+from hmars.core.models import Position, RobotPath
+from hmars.utils.geometry import position_to_tuple
+
+
+class ReservationTable:
+    """Store vertex, edge, and CBS-style constraints."""
+
+    def __init__(self):
+        """Create an empty reservation table."""
+
+        self.vertex_reservations: dict[tuple[int, int, int], set[str]] = {}
+        self.edge_reservations: dict[tuple[tuple[int, int], tuple[int, int], int], set[str]] = {}
+        self.vertex_constraints: dict[str, set[tuple[int, int, int]]] = {}
+        self.edge_constraints: dict[str, set[tuple[tuple[int, int], tuple[int, int], int]]] = {}
+
+    def reserve_path(self, robot_path: RobotPath) -> None:
+        """Reserve all vertices and edges in a RobotPath."""
+
+        previous: Position | None = None
+        for step in robot_path.path:
+            key = (*position_to_tuple(step.position), step.t)
+            self.vertex_reservations.setdefault(key, set()).add(robot_path.robot_id)
+            if previous is not None:
+                edge_key = (position_to_tuple(previous), position_to_tuple(step.position), step.t)
+                self.edge_reservations.setdefault(edge_key, set()).add(robot_path.robot_id)
+            previous = step.position
+
+    @classmethod
+    def build_from_paths(cls, paths: list[RobotPath]) -> "ReservationTable":
+        """Build a reservation table from a list of paths."""
+
+        table = cls()
+        for path in paths:
+            table.reserve_path(path)
+        return table
+
+    def is_vertex_reserved(
+        self,
+        position: Position,
+        time_step: int,
+        ignore_robot_id: str | None = None,
+    ) -> bool:
+        """Return whether a vertex is reserved at a time step."""
+
+        robots = self.vertex_reservations.get((*position_to_tuple(position), time_step), set())
+        return any(robot_id != ignore_robot_id for robot_id in robots)
+
+    def is_edge_reserved(
+        self,
+        from_pos: Position,
+        to_pos: Position,
+        time_step: int,
+        ignore_robot_id: str | None = None,
+    ) -> bool:
+        """Return whether an edge swap or traversal is reserved."""
+
+        forward = (position_to_tuple(from_pos), position_to_tuple(to_pos), time_step)
+        reverse = (position_to_tuple(to_pos), position_to_tuple(from_pos), time_step)
+        robots = self.edge_reservations.get(forward, set()) | self.edge_reservations.get(reverse, set())
+        return any(robot_id != ignore_robot_id for robot_id in robots)
+
+    def add_vertex_constraint(self, robot_id: str, position: Position, time_step: int) -> None:
+        """Add a robot-specific vertex constraint."""
+
+        self.vertex_constraints.setdefault(robot_id, set()).add((*position_to_tuple(position), time_step))
+
+    def add_edge_constraint(
+        self,
+        robot_id: str,
+        from_pos: Position,
+        to_pos: Position,
+        time_step: int,
+    ) -> None:
+        """Add a robot-specific edge constraint."""
+
+        self.edge_constraints.setdefault(robot_id, set()).add(
+            (position_to_tuple(from_pos), position_to_tuple(to_pos), time_step)
+        )
+
+    def is_constrained(
+        self,
+        robot_id: str,
+        position: Position,
+        time_step: int,
+        prev_position: Position | None = None,
+    ) -> bool:
+        """Return whether the robot is blocked by explicit constraints."""
+
+        vertex_key = (*position_to_tuple(position), time_step)
+        if vertex_key in self.vertex_constraints.get(robot_id, set()):
+            return True
+        if prev_position is not None:
+            edge_key = (position_to_tuple(prev_position), position_to_tuple(position), time_step)
+            if edge_key in self.edge_constraints.get(robot_id, set()):
+                return True
+        return False
+
+    def clone(self) -> "ReservationTable":
+        """Return a deep copy for CBS branch expansion."""
+
+        cloned = ReservationTable()
+        cloned.vertex_reservations = deepcopy(self.vertex_reservations)
+        cloned.edge_reservations = deepcopy(self.edge_reservations)
+        cloned.vertex_constraints = deepcopy(self.vertex_constraints)
+        cloned.edge_constraints = deepcopy(self.edge_constraints)
+        return cloned
+
+    def get_occupancy_at(self, time_step: int) -> dict[tuple[int, int], list[str]]:
+        """Return vertex occupancy at one time step."""
+
+        occupancy: dict[tuple[int, int], list[str]] = {}
+        for (x, y, t), robot_ids in self.vertex_reservations.items():
+            if t == time_step:
+                occupancy[(x, y)] = sorted(robot_ids)
+        return occupancy
+
+    def get_robot_position(self, robot_id: str, time_step: int) -> Position | None:
+        """Return a robot position at a time step if reserved."""
+
+        for (x, y, t), robot_ids in self.vertex_reservations.items():
+            if t == time_step and robot_id in robot_ids:
+                return Position(x=x, y=y)
+        return None
+
+    def get_position_robots(self, position: Position, time_step: int) -> list[str]:
+        """Return robots occupying a position at a time step."""
+
+        return sorted(self.vertex_reservations.get((*position_to_tuple(position), time_step), set()))
+
+    def get_edge_occupancy(self, time_step: int) -> dict[tuple[tuple[int, int], tuple[int, int]], list[str]]:
+        """Return edge occupancy at one time step."""
+
+        occupancy: dict[tuple[tuple[int, int], tuple[int, int]], list[str]] = {}
+        for (from_pos, to_pos, t), robot_ids in self.edge_reservations.items():
+            if t == time_step:
+                occupancy[(from_pos, to_pos)] = sorted(robot_ids)
+        return occupancy
+
+    def get_hotspots(self, top_k: int = 10) -> list[dict[str, object]]:
+        """Return the most frequently occupied positions."""
+
+        counts: dict[tuple[int, int], set[tuple[str, int]]] = {}
+        for (x, y, t), robot_ids in self.vertex_reservations.items():
+            bucket = counts.setdefault((x, y), set())
+            for robot_id in robot_ids:
+                bucket.add((robot_id, t))
+        ranked = sorted(counts.items(), key=lambda item: (-len(item[1]), item[0]))
+        return [
+            {"position": {"x": position[0], "y": position[1]}, "occupancy_count": len(entries)}
+            for position, entries in ranked[:top_k]
+        ]
+
+    def clear(self) -> None:
+        """Remove all reservations and constraints."""
+
+        self.vertex_reservations.clear()
+        self.edge_reservations.clear()
+        self.vertex_constraints.clear()
+        self.edge_constraints.clear()

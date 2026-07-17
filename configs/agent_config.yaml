@@ -1,0 +1,148 @@
+﻿use_llm: true
+llm_provider: openai_compatible
+enable_rag: true
+enable_a2a: true
+enable_tool_registry: true
+
+mcp_tools:
+  enable_tool_registry: true
+  save_tool_logs: true
+  default_data_dir: data/sample
+  deep_evaluation_top_k: 5
+  registered_tools:
+    - warehouse_state_tool
+    - wes_tool
+    - task_allocator_tool
+    - path_planner_tool
+    - traffic_analysis_tool
+    - charging_scheduler_tool
+    - rule_rag_tool
+    - game_scoring_tool
+
+rag:
+  enable_rag: true
+  rules_path: data/sample/rules.md
+  top_k: 5
+  save_rule_rag_result: true
+
+a2a:
+  enable_a2a: true
+  save_a2a_messages: true
+  save_a2a_opinions: true
+  default_judge_agent: JudgeAgent
+  known_agents:
+    - DispatcherAgent
+    - OrderPriorityAgent
+    - RobotResourceAgent
+    - TrafficSafetyAgent
+    - ChargingResourceAgent
+    - RuleRAGAgent
+    - JudgeAgent
+    - ReportAgent
+
+llm:
+  use_llm: true
+  enabled: true
+  provider: openai_compatible
+  model: ${HMARS_LLM_MODEL}
+  default_temperature: 0.2
+  default_max_tokens: 1536
+  agent_token_budgets:
+    dispatcher:
+      default: 2048
+      retry: 3072
+      maximum: 4096
+    optimization_advisor:
+      default: 3072
+      retry: 4096
+      maximum: 6144
+    judge:
+      default: 2048
+      retry: 3072
+      maximum: 4096
+    order_priority:
+      default: 1280
+      retry: 2048
+      maximum: 3072
+    robot_resource:
+      default: 1280
+      retry: 2048
+      maximum: 3072
+    traffic_safety:
+      default: 1280
+      retry: 2048
+      maximum: 3072
+    charging_resource:
+      default: 1280
+      retry: 2048
+      maximum: 3072
+    rule_rag:
+      default: 1280
+      retry: 2048
+      maximum: 3072
+    report:
+      default: 1536
+      retry: 2048
+      maximum: 3072
+  api_key_env: HMARS_LLM_API_KEY
+  base_url_env: HMARS_LLM_BASE_URL
+  model_env: HMARS_LLM_MODEL
+  fallback_to_mock: false
+  require_real_api: true
+  timeout: 60
+  max_retry: 2
+  save_llm_traces: true
+
+langgraph:
+  enable_langgraph: true
+  default_data_dir: data/sample
+  default_user_goal: Generate an optimized warehouse robot scheduling plan.
+  save_graph_trace: true
+  node_timeout_seconds: 60
+  stop_on_dispatcher_error: true
+
+agents:
+  dispatcher:
+    enabled: true
+    use_llm: true
+  order_priority:
+    enabled: true
+    use_llm: true
+  robot_resource:
+    enabled: true
+    use_llm: true
+  traffic_safety:
+    enabled: true
+    use_llm: true
+  charging_resource:
+    enabled: true
+    use_llm: true
+  rule_rag:
+    enabled: true
+    use_llm: true
+  judge:
+    enabled: true
+    use_llm: true
+  report:
+    enabled: true
+    use_llm: true
+
+simulation:
+  run_after_langgraph: true
+  include_simulation_report: true
+
+api:
+  enable_fastapi_backend: true
+  expose_artifacts: true
+  default_run_async: true
+
+demo:
+  use_mock_llm_when_no_api: false
+  show_llm_source_in_report: true
+  prefer_real_llm: true
+  require_real_llm: true
+
+prompt:
+  enable_prompt_manager: true
+  default_language: zh
+  require_structured_output: true

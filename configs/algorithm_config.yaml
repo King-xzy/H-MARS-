@@ -1,0 +1,97 @@
+enable_ortools: false
+default_allocation_strategy: game_balanced
+allocation_strategies:
+  - nearest_greedy
+  - auction_based
+  - ortools_cp_sat
+  - game_balanced
+max_tasks_per_robot: 1
+low_battery_threshold: 30
+default_path_planner: prioritized_mapf
+rhcr_window_size: 10
+max_cbs_iterations: 100
+path_planning:
+  default_planner: prioritized_mapf
+  max_time: 200
+  allow_wait: true
+  cbs_max_iterations: 100
+  rhcr_window_size: 10
+  rhcr_replan_interval: 5
+traffic_management:
+  enable_narrow_aisle_check: true
+  enable_charger_zone_check: true
+  enable_deadlock_check: true
+  enable_congestion_pricing: true
+  critical_conflict_threshold: 3
+  manual_review_severity_threshold: 5.0
+  congestion_weight: 0.5
+  narrow_aisle_weight: 1.0
+  charger_zone_weight: 0.8
+  workstation_weight: 0.6
+energy_charging:
+  low_battery_threshold: 30.0
+  safe_battery_threshold: 45.0
+  critical_battery_threshold: 15.0
+  reserve_battery: 10.0
+  base_consumption_rate: 0.35
+  payload_consumption_rate: 0.03
+  turn_consumption_rate: 0.05
+  congestion_consumption_rate: 0.10
+  enable_opportunity_charging: true
+  opportunity_threshold: 55.0
+  near_charger_distance: 6
+game_scoring:
+  order_fulfillment_weight: 0.15
+  deadline_satisfaction_weight: 0.15
+  path_efficiency_weight: 0.12
+  traffic_safety_weight: 0.15
+  energy_safety_weight: 0.15
+  charging_efficiency_weight: 0.10
+  load_balance_weight: 0.08
+  rule_compliance_weight: 0.05
+  replan_risk_weight: 0.03
+  violation_penalty_weight: 0.02
+  enable_pareto_analysis: true
+  enable_balance_analysis: true
+  min_objective_threshold: 0.35
+  deep_evaluation_top_k: 5
+quality_gate:
+  excellent_score: 0.85
+  good_score: 0.75
+  acceptable_score: 0.70
+  poor_score: 0.60
+  max_traffic_conflicts: 3
+  max_rule_violations: 0
+  max_energy_risk: 0.70
+  min_completion_rate: 0.90
+optimization_loop:
+  max_optimization_rounds: 5
+  min_score_improvement: 0.01
+  max_stagnant_rounds: 2
+  target_quality_levels:
+    - good
+    - excellent
+  max_deep_evaluation_top_k: 20
+mcp_tool_registry:
+  enable_tool_registry: true
+  save_tool_logs: true
+  deep_evaluation_top_k: 5
+  default_planner_name: prioritized_mapf
+rule_rag:
+  rules_path: data/sample/rules.md
+  top_k: 5
+  low_battery_threshold: 30.0
+  long_distance_threshold: 15.0
+  enable_rule_checking: true
+simulation:
+  start_time: 0
+  end_time: null
+  battery_consumption_per_step: 0.2
+  enable_event_injection: true
+  enable_replanning: true
+  save_frames: true
+  max_replans: 3
+experiment:
+  default_repeat: 1
+  run_simulation: true
+  save_comparison_report: true

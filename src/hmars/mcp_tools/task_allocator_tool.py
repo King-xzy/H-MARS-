@@ -1,0 +1,44 @@
+"""MCP-style wrapper for TaskAllocator."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from hmars.algorithms.task_allocator import TaskAllocationConfig, TaskAllocator, save_allocation_result
+from hmars.core.models import Robot, TaskWave, WarehouseMap
+from hmars.mcp_tools.base_tool import BaseTool
+
+
+class TaskAllocatorTool(BaseTool):
+    """Generate MRTA candidate SchedulePlans from task waves."""
+
+    name = "task_allocator_tool"
+    description = "Run MRTA candidate plan generation."
+    tags = ["mrta", "allocation"]
+    input_schema = {"type": "object", "properties": {"waves": {"type": "array"}, "robots": {"type": "array"}}}
+    output_schema = {"type": "object", "properties": {"plans": {"type": "array"}, "summary": {"type": "object"}}}
+
+    def _run(self, payload: dict[str, Any], context: dict[str, Any] | None = None) -> dict[str, Any]:
+        waves = [TaskWave(**item) for item in payload.get("waves", [])]
+        robots = [Robot(**item) for item in payload.get("robots", [])]
+        warehouse_map = WarehouseMap(**payload["warehouse_map"])
+        strategies = payload.get("strategies")
+        config_values: dict[str, Any] = {}
+        if strategies:
+            config_values["strategies"] = strategies
+        if payload.get("max_tasks_per_robot") is not None:
+            config_values["max_tasks_per_robot"] = max(1, int(payload["max_tasks_per_robot"]))
+        if payload.get("low_battery_threshold") is not None:
+            config_values["low_battery_threshold"] = float(payload["low_battery_threshold"])
+        if payload.get("global_load_penalty") is not None:
+            config_values["global_load_penalty"] = max(0.0, float(payload["global_load_penalty"]))
+        if payload.get("local_load_penalty") is not None:
+            config_values["local_load_penalty"] = max(0.0, float(payload["local_load_penalty"]))
+        config = TaskAllocationConfig(**config_values)
+        allocator = TaskAllocator(config)
+        plans = allocator.allocate_waves(waves, robots, warehouse_map)
+        summary = allocator.summarize_plans(plans)
+        result = {"wave_count": len(waves), "plan_count": len(plans), "plans": plans, "summary": summary}
+        saved_path = save_allocation_result(result) if payload.get("save_result", False) else None
+        metadata = {"warning": "No waves provided."} if not waves else {}
+        return {"plans": plans, "summary": summary, "saved_path": saved_path, "metadata": metadata}

@@ -1,0 +1,5 @@
+charger_id,x,y,status,occupied_by,charging_rate
+charger_001,2,1,available,,1.5
+charger_002,9,1,available,,1.3
+charger_003,19,1,available,,1.3
+charger_004,28,1,available,,1.5

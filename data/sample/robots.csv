@@ -1,0 +1,12 @@
+robot_id,x,y,battery,max_payload,current_load,status,assigned_task_id,speed
+robot_001,2,3,92,10,0,idle,,1.0
+robot_002,10,3,86,12,0,idle,,1.0
+robot_003,18,3,78,15,0,idle,,0.9
+robot_004,26,3,88,18,0,idle,,1.1
+robot_005,28,3,95,20,0,idle,,1.0
+robot_006,2,11,82,10,0,idle,,0.9
+robot_007,10,11,90,12,0,idle,,1.0
+robot_008,18,11,76,15,0,idle,,1.1
+robot_009,26,11,84,18,0,idle,,1.0
+robot_010,28,11,89,20,0,idle,,1.2
+robot_011,29,28,20,20,0,fault,,1.0

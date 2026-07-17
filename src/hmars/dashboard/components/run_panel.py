@@ -1,0 +1,365 @@
+"""Run control panel."""
+
+from __future__ import annotations
+
+import pandas as pd
+import streamlit as st
+
+from hmars.dashboard.api_client import HmarsApiClient
+from hmars.dashboard.components.plan_view import render_plan_view
+from hmars.dashboard.components.status_cards import render_run_summary_cards, render_simulation_summary_cards
+from hmars.dashboard.components.llm_status_view import (
+    llm_source_rows,
+    render_llm_connection_result,
+    render_llm_run_banner,
+    render_run_quality_alerts,
+)
+from hmars.dashboard.data_adapters import extract_best_plan_from_full_run, extract_simulation_summary
+from hmars.dashboard.layout import render_error_box, render_json_expander, render_success_box
+from hmars.dashboard.plan_display import plan_display_fields
+from hmars.dashboard.session_state import (
+    get_active_full_run_id,
+    set_active_full_run_id,
+    set_last_full_run_result,
+)
+
+
+def _source_rows_from_metadata(metadata: dict) -> list[dict]:
+    """Build compact per-agent LLM status rows from full-run metadata."""
+
+    agent_sources = metadata.get("agent_llm_sources", {}) if isinstance(metadata, dict) else {}
+    failed_agents = set(metadata.get("real_api_failed_agents", []) if isinstance(metadata, dict) else [])
+    fallback_agents = set(metadata.get("mock_fallback_agents", []) if isinstance(metadata, dict) else [])
+    llm_error = metadata.get("llm_last_error") if isinstance(metadata, dict) else None
+    llm_model = metadata.get("llm_model") if isinstance(metadata, dict) else None
+    rows = []
+    for agent, source in agent_sources.items():
+        source_text = str(source)
+        error = llm_error if agent in failed_agents or source_text.endswith("_failed") else None
+        rows.append(
+            {
+                "智能体": agent,
+                "LLM 来源": _source_label(source_text),
+                "调用状态": "成功 ✅" if source_text == "real_api" else "失败 ❌",
+                "错误摘要": _short_error(error),
+                "模型名称": llm_model,
+                "是否回退": "是" if agent in fallback_agents else "否",
+                "_raw_error": error,
+            }
+        )
+    return rows
+
+
+def _render_llm_error_details(rows: list[dict]) -> None:
+    """Render long LLM errors in expanders so the page stays readable."""
+
+    for row in rows:
+        error = row.get("_raw_error")
+        if error:
+            with st.expander(f"{row.get('智能体')} 错误原因", expanded=False):
+                st.code(str(error), language="text")
+
+
+def _source_label(source: str) -> str:
+    labels = {
+        "real_api": "真实 API",
+        "real_api_failed": "真实 API 调用失败",
+        "mock_fallback": "Mock 备用模式",
+        "not_called": "未调用",
+        "unknown": "未知",
+    }
+    return labels.get(source, source)
+
+
+def _short_error(error: object, limit: int = 120) -> str:
+    if not error:
+        return ""
+    text = str(error)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def render_run_panel(client: HmarsApiClient) -> None:
+    """Render controls for a full H-MARS run."""
+
+    st.markdown(
+        "**运行流程：** 数据加载 -> 任务生成 -> 候选方案 -> 路径规划 -> 交通分析 -> "
+        "充电分析 -> 规则检查 -> 评分裁决 -> 仿真 -> 报告。"
+    )
+    user_goal = st.text_area("调度目标", "Generate an optimized warehouse robot scheduling plan.")
+    data_dir = st.text_input("数据目录", "data/sample")
+    col1, col2, col3 = st.columns(3)
+    run_simulation = col1.checkbox("运行仿真", value=True)
+    use_real_llm = col2.checkbox("优先使用真实 LLM", value=True)
+    llm_mode = col3.selectbox("LLM 执行模式", ["fast_real", "full_real", "mock"], index=0)
+    automatic_horizon = st.checkbox("根据 GlobalSchedulePlan 自动设置仿真时域", value=True)
+    simulation_end_time = None
+    if not automatic_horizon:
+        simulation_end_time = st.number_input("最小仿真结束时间", min_value=0, max_value=10000, value=200, step=10)
+    allow_low_quality = st.checkbox("允许仿真低质量方案（仅用于风险验证）", value=False)
+    with st.expander("LLM 运行保护", expanded=False):
+        llm_timeout = st.number_input("单次 LLM 超时（秒）", min_value=1, max_value=600, value=60)
+        llm_max_retry = st.number_input("LLM 最大重试", min_value=0, max_value=10, value=2)
+        llm_fallback = st.checkbox("单 Agent 失败时使用确定性 fallback", value=True)
+    if st.button("测试真实 LLM 连接"):
+        with st.spinner("正在发送最小 LLM 测试请求..."):
+            smoke = client.llm_smoke_test()
+        if not smoke["success"]:
+            render_error_box(smoke["error"] or "LLM smoke-test 请求失败。")
+        else:
+            data = smoke.get("data", {})
+            render_llm_connection_result(data)
+    if st.button("一键运行 H-MARS", type="primary", disabled=bool(get_active_full_run_id())):
+        payload = {
+            "data_dir": data_dir,
+            "user_goal": user_goal,
+            "run_simulation": run_simulation,
+            "allow_low_quality_simulation": allow_low_quality,
+            "simulation_end_time": int(simulation_end_time) if simulation_end_time is not None else None,
+            "use_real_llm_if_available": use_real_llm,
+            "llm_execution_mode": llm_mode,
+            "llm_timeout_seconds": int(llm_timeout),
+            "llm_max_retry": int(llm_max_retry),
+            "llm_fallback": llm_fallback,
+            "run_async": True,
+        }
+        with st.spinner("正在创建后台运行任务..."):
+            result = client.run_full(payload)
+        if result["success"]:
+            run_id = result["data"].get("run_id")
+            set_active_full_run_id(run_id)
+            render_success_box(f"任务已提交：{run_id}")
+        else:
+            render_error_box(result["error"] or "完整运行失败。")
+    _render_active_run(client)
+    result = st.session_state.get("last_full_run_result")
+    if result:
+        scheduling = extract_best_plan_from_full_run(result)
+        simulation = extract_simulation_summary(result)
+        metadata = result.get("metadata", {}) if isinstance(result, dict) else {}
+        scheduling_metadata = scheduling.get("metadata", {}) if isinstance(scheduling, dict) else {}
+        metadata = {**scheduling_metadata, **metadata}
+        _render_core_summary(scheduling, simulation)
+        render_run_quality_alerts(scheduling, simulation)
+        source_rows = llm_source_rows(metadata)
+        if source_rows:
+            st.subheader("智能体 LLM 来源")
+            display_rows = [{key: value for key, value in row.items() if not key.startswith("_")} for row in source_rows]
+            st.dataframe(pd.DataFrame(display_rows), use_container_width=True)
+            render_llm_run_banner(metadata, source_rows)
+            if metadata.get("all_agents_using_real_api"):
+                st.success("所有智能体均已成功调用真实大模型 API。")
+            elif metadata.get("all_agents_failed_real_api"):
+                st.error("真实大模型已启用，但所有智能体调用均失败。系统未回退到 Mock，请检查 API、模型、网络或请求格式。")
+                st.caption(f"失败智能体: {metadata.get('real_api_failed_agents')}")
+                _render_llm_error_details(source_rows)
+            elif metadata.get("real_api_failed_agents"):
+                st.warning("真实大模型已启用，部分智能体调用失败。系统已保留失败原因，未回退到 Mock。")
+                st.caption(f"失败智能体: {metadata.get('real_api_failed_agents')}")
+                _render_llm_error_details(source_rows)
+            elif metadata.get("mock_fallback_agents"):
+                st.warning("当前使用 Mock 备用模式。")
+            else:
+                st.info("尚未读取到完整的智能体 LLM 来源。")
+        render_run_summary_cards({"status": result.get("status"), **scheduling})
+        if simulation:
+            render_simulation_summary_cards(simulation)
+        render_plan_view(scheduling)
+        _render_optimization_loop(scheduling)
+        _render_score_explanation(scheduling)
+        _render_judge_explanation(scheduling)
+        _render_performance_report(result.get("performance_report", {}))
+        render_json_expander("Full-run response", result)
+
+
+@st.fragment(run_every=2.0)
+def _render_active_run(client: HmarsApiClient) -> None:
+    """Poll the active run without rerunning the rest of the Streamlit page."""
+
+    run_id = get_active_full_run_id()
+    if not run_id:
+        return
+    response = client.get_run(run_id)
+    if not response["success"]:
+        render_error_box(response["error"] or f"无法读取运行状态：{run_id}")
+        return
+    record = response["data"]
+    status = str(record.get("status", "CREATED"))
+    progress = int(record.get("progress_percent", 0) or 0)
+    st.subheader("后台运行状态")
+    st.progress(progress / 100.0, text=f"{status} · {record.get('stage_message', '')}")
+    cols = st.columns(3)
+    cols[0].metric("Run ID", run_id[:12])
+    cols[1].metric("当前阶段", status)
+    cols[2].metric("进度", f"{progress}%")
+    _render_performance_report(record.get("performance_report", {}), title="实时性能")
+    history = record.get("status_history", [])
+    if history:
+        with st.expander("阶段历史", expanded=False):
+            st.dataframe(pd.DataFrame(history), use_container_width=True, hide_index=True)
+    if status == "COMPLETED":
+        completed = {
+            "run_id": run_id,
+            "status": status,
+            **(record.get("result_summary", {}) or {}),
+            "performance_report": record.get("performance_report", {}),
+        }
+        set_last_full_run_result(completed)
+        set_active_full_run_id(None)
+        st.rerun()
+    elif status == "FAILED":
+        render_error_box(record.get("error") or "后台运行失败。")
+        set_active_full_run_id(None)
+
+
+def _render_performance_report(report: dict, title: str = "RunPerformanceReport") -> None:
+    """Render aggregate runtime categories returned by the backend."""
+
+    if not isinstance(report, dict) or not report:
+        return
+    st.subheader(title)
+    labels = {
+        "total_time": "总耗时",
+        "llm_time": "LLM",
+        "algorithm_time": "算法",
+        "simulation_time": "仿真",
+        "optimization_time": "优化循环",
+        "replan_time": "重规划",
+    }
+    cols = st.columns(3)
+    for index, (key, label) in enumerate(labels.items()):
+        cols[index % 3].metric(label, f"{float(report.get(key, 0.0) or 0.0):.2f}s")
+
+
+def _render_core_summary(scheduling: dict, simulation: dict) -> None:
+    """Render the main scheduling and simulation metrics after a run."""
+
+    metrics = scheduling.get("metrics", {}) if isinstance(scheduling, dict) else {}
+    judge = scheduling.get("judge_decision", {}) if isinstance(scheduling, dict) else {}
+    plan_fields = plan_display_fields(scheduling.get("best_plan_id"))
+    cards = {
+        "最佳方案名称": plan_fields["方案名称"],
+        "方案编号": plan_fields["方案编号"],
+        "最佳策略": scheduling.get("strategy_name", "-"),
+        "综合得分": scheduling.get("best_score", metrics.get("game_total_score", "-")),
+        "裁决结果": judge.get("decision", "-") if isinstance(judge, dict) else "-",
+        "任务完成率": simulation.get("completion_rate", "-") if isinstance(simulation, dict) else "-",
+        "规则违规数": scheduling.get("rule_violation_count", metrics.get("rule_violation_count", 0)),
+        "严重违规数": scheduling.get("rule_critical_violation_count", metrics.get("rule_critical_violation_count", 0)),
+        "交通冲突数": scheduling.get("traffic_conflict_count", metrics.get("traffic_conflict_count", 0)),
+        "低电量机器人": scheduling.get("energy_low_battery_robot_count", metrics.get("energy_low_battery_robot_count", 0)),
+        "重规划次数": simulation.get("total_replan_count", 0) if isinstance(simulation, dict) else 0,
+    }
+    st.subheader("运行核心摘要")
+    cols = st.columns(5)
+    for index, (label, value) in enumerate(cards.items()):
+        cols[index % 5].metric(label, value)
+
+
+def _render_optimization_loop(scheduling: dict) -> None:
+    """Render quality gate and LLM-guided optimization trace."""
+
+    if not isinstance(scheduling, dict):
+        return
+    gate = scheduling.get("plan_quality_gate") or {}
+    initial_gate = scheduling.get("initial_plan_quality_gate") or {}
+    trace = scheduling.get("optimization_trace") or {}
+    advice = scheduling.get("llm_optimization_advice") or {}
+    adjustments = scheduling.get("llm_score_adjustments") or []
+    if not any([gate, trace, advice, adjustments]):
+        return
+
+    st.subheader("方案优化闭环")
+    baseline = scheduling.get("baseline_plan", {}) if isinstance(scheduling.get("baseline_plan"), dict) else {}
+    cols = st.columns(4)
+    cols[0].metric("初始质量等级", initial_gate.get("quality_level", "-") if isinstance(initial_gate, dict) else "-")
+    cols[1].metric("最终质量等级", gate.get("quality_level", "-") if isinstance(gate, dict) else "-")
+    cols[2].metric("LLM 是否影响排序", "是" if trace.get("changed_by_llm_guidance") else "否")
+    cols[3].metric("得分变化", trace.get("score_improvement", scheduling.get("score_delta", "-")))
+    comparison = st.columns(4)
+    comparison[0].metric("Baseline Plan", baseline.get("plan_id", "-"))
+    comparison[1].metric("Baseline Score", baseline.get("score", "-"))
+    comparison[2].metric("Optimized Plan", scheduling.get("best_plan_id", "-"))
+    comparison[3].metric("Optimized Score", scheduling.get("best_score", "-"))
+
+    if gate.get("quality_level") == "rejected":
+        st.error("当前方案未通过质量门控。默认不建议直接仿真，除非用于风险验证或人工复核。")
+    elif gate.get("quality_level") == "poor":
+        st.warning("当前方案质量等级为 poor。系统已尝试通过大模型优化建议进行受控评分修正和候选方案重排序。")
+    elif gate:
+        st.success("当前方案已通过质量门控，可进入后续仿真验证。")
+
+    if gate.get("reasons"):
+        st.markdown("**质量门控原因：** " + "；".join(str(item) for item in gate.get("reasons", [])))
+    if advice:
+        st.markdown(f"**优化建议来源：** {advice.get('advisor_source', '-')}")
+        st.markdown(f"**优化目标：** {advice.get('optimization_goal', '-')}")
+        directive_rows = [
+            {
+                "优化动作": item.get("action"),
+                "原因": item.get("reason"),
+                "预期效果": item.get("expected_effect"),
+                "强度": item.get("strength"),
+            }
+            for item in advice.get("directives", [])
+            if isinstance(item, dict)
+        ]
+        if directive_rows:
+            st.dataframe(pd.DataFrame(directive_rows), use_container_width=True, hide_index=True)
+    if adjustments:
+        with st.expander("查看 LLM 受限评分修正", expanded=False):
+            st.dataframe(pd.DataFrame(adjustments), use_container_width=True)
+    if trace:
+        parameter_rows = []
+        for round_item in trace.get("rounds", []):
+            for item in round_item.get("accepted_parameter_directives", []):
+                parameter_rows.append({"round": round_item.get("round"), "status": "accepted", **item})
+            for item in round_item.get("rejected_parameter_directives", []):
+                parameter_rows.append({"round": round_item.get("round"), "status": "rejected", **item})
+        if parameter_rows:
+            st.markdown("**可执行参数指令（白名单校验结果）**")
+            st.dataframe(pd.DataFrame(parameter_rows), use_container_width=True, hide_index=True)
+        with st.expander("优化轨迹 JSON", expanded=False):
+            st.json(trace)
+
+
+def _render_judge_explanation(scheduling: dict) -> None:
+    """Render why the plan was selected or needs review."""
+
+    judge = scheduling.get("judge_decision", {}) if isinstance(scheduling, dict) else {}
+    if not isinstance(judge, dict) or not judge:
+        return
+    st.subheader("裁决解释")
+    decision = judge.get("decision", "-")
+    reason = judge.get("reason", "暂无裁决原因。")
+    st.markdown(f"**裁决结果：** {decision}")
+    st.markdown(f"**原因：** {reason}")
+    if judge.get("key_risks"):
+        st.warning("关键风险：" + "；".join(str(item) for item in judge.get("key_risks", [])))
+    if judge.get("recommended_actions"):
+        st.info("推荐操作：" + "；".join(str(item) for item in judge.get("recommended_actions", [])))
+
+
+def _render_score_explanation(scheduling: dict) -> None:
+    """Explain game scoring components for the selected plan."""
+
+    metrics = scheduling.get("metrics", {}) if isinstance(scheduling, dict) else {}
+    breakdown = metrics.get("game_score_breakdown", {}) if isinstance(metrics, dict) else {}
+    if not isinstance(breakdown, dict) or not breakdown:
+        return
+    st.subheader("为什么选择该方案")
+    rows = [
+        ("订单完成情况", breakdown.get("order_fulfillment_score")),
+        ("截止时间满足度", breakdown.get("deadline_satisfaction_score")),
+        ("路径效率", breakdown.get("path_efficiency_score")),
+        ("交通安全", breakdown.get("traffic_safety_score")),
+        ("电量安全", breakdown.get("energy_safety_score")),
+        ("充电效率", breakdown.get("charging_efficiency_score")),
+        ("负载均衡", breakdown.get("load_balance_score")),
+        ("规则合规", breakdown.get("rule_compliance_score")),
+        ("最终综合得分", breakdown.get("total_score")),
+    ]
+    st.dataframe(pd.DataFrame(rows, columns=["维度", "得分"]), use_container_width=True)
+    weights = metrics.get("game_scoring_weights", {})
+    if weights:
+        with st.expander("GameScoring 权重", expanded=False):
+            st.json(weights)

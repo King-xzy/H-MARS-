@@ -1,0 +1,21 @@
+item_id,name,category,weight,fragile
+item_001,Wireless Scanner,electronics,1.2,true
+item_002,Industrial Gloves,safety,0.6,false
+item_003,Control Relay,electronics,2.1,true
+item_004,Steel Bearing,hardware,3.5,false
+item_005,Glass Sensor,electronics,0.8,true
+item_006,Hydraulic Valve,mechanical,6.2,false
+item_007,Packaging Tape,packing,0.4,false
+item_008,LiDAR Module,electronics,2.8,true
+item_009,Tool Kit,hardware,7.5,false
+item_010,Motor Driver,electronics,1.9,true
+item_011,Conveyor Roller,mechanical,8.4,false
+item_012,Ceramic Filter,materials,1.4,true
+item_013,Battery Pack,power,9.6,false
+item_014,Safety Helmet,safety,1.1,false
+item_015,Fragile Lens,optics,0.5,true
+item_016,Heavy Pump,mechanical,14.0,false
+item_017,RFID Tag Box,electronics,1.0,false
+item_018,Emergency Kit,safety,2.4,false
+item_019,Precision Gear,mechanical,4.8,true
+item_020,Bulk Fasteners,hardware,11.2,false

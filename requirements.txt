@@ -1,0 +1,16 @@
+pydantic
+pydantic-settings
+pandas
+numpy
+pyyaml
+pytest
+python-dotenv
+networkx
+requests
+langgraph
+langchain-core
+fastapi
+uvicorn
+httpx
+streamlit
+plotly

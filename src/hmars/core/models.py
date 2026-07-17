@@ -1,0 +1,340 @@
+"""Pydantic domain models for H-MARS data, scheduling, agents, and reports."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from hmars.core.enums import (
+    AgentRole,
+    ChargerStatus,
+    EventType,
+    OrderStatus,
+    OrderType,
+    RobotStatus,
+    TaskStatus,
+)
+
+
+class HmarsBaseModel(BaseModel):
+    """Base model enabling enum serialization and future schema generation."""
+
+    model_config = ConfigDict(use_enum_values=True, validate_assignment=True)
+
+
+class Position(HmarsBaseModel):
+    """Grid position in the warehouse map."""
+
+    x: int
+    y: int
+
+
+class Item(HmarsBaseModel):
+    """Inventory item stored on one or more warehouse shelves."""
+
+    item_id: str
+    name: str
+    category: str
+    weight: float
+    fragile: bool = False
+
+
+class WarehouseMap(HmarsBaseModel):
+    """Static warehouse topology for planning, safety checks, and simulation."""
+
+    width: int
+    height: int
+    obstacles: list[Position]
+    narrow_aisles: list[list[Position]]
+    workstations: list[Position]
+    delivery_points: list[Position]
+    charging_zones: list[Position]
+    congestion_zones: list[Position]
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class Order(HmarsBaseModel):
+    """Business order that will later be transformed into executable tasks."""
+
+    order_id: str
+    item_id: str
+    shelf_id: str
+    pickup_location: Position
+    delivery_location: Position
+    priority: int
+    deadline: int
+    weight: float
+    order_type: OrderType
+    status: OrderStatus = OrderStatus.PENDING
+    created_time: int = 0
+
+
+class Robot(HmarsBaseModel):
+    """AMR/AGV resource state used for allocation, energy, and simulation."""
+
+    robot_id: str
+    position: Position
+    battery: float
+    max_payload: float
+    current_load: float = 0.0
+    status: RobotStatus = RobotStatus.IDLE
+    assigned_task_id: str | None = None
+    speed: float = 1.0
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class Shelf(HmarsBaseModel):
+    """Warehouse shelf location and item membership."""
+
+    shelf_id: str
+    position: Position
+    item_ids: list[str]
+
+
+class Charger(HmarsBaseModel):
+    """Charging pile or charging zone resource."""
+
+    charger_id: str
+    position: Position
+    status: ChargerStatus = ChargerStatus.AVAILABLE
+    occupied_by: str | None = None
+    charging_rate: float = 1.0
+
+
+class Task(HmarsBaseModel):
+    """Executable task generated from an order by the WES layer."""
+
+    task_id: str
+    order_id: str
+    pickup_location: Position
+    delivery_location: Position
+    required_payload: float
+    priority: int
+    deadline: int
+    status: TaskStatus = TaskStatus.CREATED
+    assigned_robot_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskWave(HmarsBaseModel):
+    """Batch of tasks created by the WES task wave generator."""
+
+    wave_id: str
+    tasks: list[Task]
+    strategy: str
+    created_time: int
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class PathStep(HmarsBaseModel):
+    """Single time-expanded location step for a robot path."""
+
+    t: int
+    position: Position
+
+
+class RobotPath(HmarsBaseModel):
+    """Planned path and risk metadata for one robot."""
+
+    robot_id: str
+    path: list[PathStep]
+    distance: float
+    estimated_time: int
+    congestion_risk: float = 0.0
+
+
+class BatteryPoint(HmarsBaseModel):
+    """Predicted or observed robot battery at one schedule time step."""
+
+    time_step: int
+    battery: float
+    source: str = "predicted"
+
+
+class ChargingAction(HmarsBaseModel):
+    """Planned charging interval embedded in a global robot schedule."""
+
+    planned_start_time: int
+    planned_end_time: int
+    battery_before: float
+    battery_after: float
+    charging_position: Position | None = None
+    reason: str = ""
+
+
+class GlobalTaskRecord(HmarsBaseModel):
+    """Global lifecycle and timing record for a task across all WES waves."""
+
+    task_id: str
+    order_id: str
+    wave_id: str
+    pickup: Position
+    delivery: Position
+    deadline: int
+    assigned_robot: str | None = None
+    status: TaskStatus = TaskStatus.CREATED
+    planned_start_time: int | None = None
+    planned_end_time: int | None = None
+
+
+class RobotTaskSequence(HmarsBaseModel):
+    """Ordered task, timing, energy, and route view for one robot."""
+
+    robot_id: str
+    task_sequence: list[str] = Field(default_factory=list)
+    planned_start_time: int | None = None
+    planned_end_time: int | None = None
+    battery_curve: list[BatteryPoint] = Field(default_factory=list)
+    charging_actions: list[ChargingAction] = Field(default_factory=list)
+    route: list[PathStep] = Field(default_factory=list)
+    status: str = "planned"
+
+
+class Conflict(HmarsBaseModel):
+    """Detected path or resource conflict between robots."""
+
+    conflict_id: str
+    conflict_type: str
+    robot_ids: list[str]
+    time_step: int
+    position: Position | None = None
+    description: str = ""
+
+
+class AgentOpinion(HmarsBaseModel):
+    """Structured opinion emitted by an H-MARS agent for A2A debate."""
+
+    agent_name: str
+    role: AgentRole
+    plan_id: str | None = None
+    position: str
+    objective: str
+    reason: str
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    confidence: float = 0.0
+
+
+class ToolCallRecord(HmarsBaseModel):
+    """Audit record for one MCP-style tool invocation."""
+
+    tool_name: str
+    input_summary: dict[str, Any]
+    output_summary: dict[str, Any]
+    success: bool
+    error_message: str | None = None
+    timestamp: str
+
+
+class ScheduleAssignment(HmarsBaseModel):
+    """Assignment of one executable task to one robot and optional path."""
+
+    task_id: str
+    order_id: str
+    robot_id: str
+    path: RobotPath | None = None
+    score: float = 0.0
+    reason: str = ""
+    wave_id: str | None = None
+    planned_start_time: int | None = None
+    planned_end_time: int | None = None
+    status: TaskStatus = TaskStatus.ASSIGNED
+
+
+class SchedulePlan(HmarsBaseModel):
+    """Candidate schedule plan scored by algorithms and judged by agents."""
+
+    plan_id: str
+    strategy_name: str
+    assignments: list[ScheduleAssignment]
+    total_score: float = 0.0
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    violations: list[str] = Field(default_factory=list)
+    explanation: str = ""
+    plan_scope: Literal["single_wave", "global"] = "single_wave"
+    wave_ids: list[str] = Field(default_factory=list)
+    task_records: list[GlobalTaskRecord] = Field(default_factory=list)
+    robot_schedules: list[RobotTaskSequence] = Field(default_factory=list)
+
+
+class GlobalSchedulePlan(SchedulePlan):
+    """Repository-wide schedule covering every WES wave and task lifecycle."""
+
+    plan_scope: Literal["global"] = "global"
+
+
+class SimulationEvent(HmarsBaseModel):
+    """Event injected into or observed during warehouse simulation."""
+
+    event_id: str
+    event_type: EventType
+    trigger_time: int
+    target_id: str | None = None
+    description: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class SimulationResult(HmarsBaseModel):
+    """Result summary from a warehouse simulation run."""
+
+    simulation_id: str
+    selected_plan_id: str
+    completed_tasks: list[str]
+    failed_tasks: list[str]
+    conflicts: list[Conflict]
+    events: list[SimulationEvent]
+    metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReplanResult(HmarsBaseModel):
+    """Outcome of dynamic replanning after an exception or policy trigger."""
+
+    replan_id: str
+    reason: str
+    affected_tasks: list[str]
+    old_plan_id: str | None
+    new_plan_id: str | None
+    success: bool
+    explanation: str = ""
+    skipped: bool = False
+    skipped_reason: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    new_plan: SchedulePlan | None = None
+
+
+class MetricsResult(HmarsBaseModel):
+    """Aggregated scheduling and simulation metrics."""
+
+    assigned_task_count: int = 0
+    completed_task_count: int = 0
+    total_distance: float = 0.0
+    average_score: float = 0.0
+    conflict_count: int = 0
+    rule_violation_count: int = 0
+    estimated_completion_time: int = 0
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class DispatchReport(HmarsBaseModel):
+    """Human-readable and machine-readable dispatch decision report."""
+
+    report_id: str
+    selected_plan_id: str | None
+    summary: str
+    key_decisions: list[str]
+    risks: list[str]
+    metrics: dict[str, Any]
+    agent_opinions: list[AgentOpinion] = Field(default_factory=list)
+
+
+class WarehouseState(HmarsBaseModel):
+    """Complete data snapshot consumed by WES, algorithms, agents, and simulation."""
+
+    warehouse_map: WarehouseMap
+    orders: list[Order]
+    robots: list[Robot]
+    shelves: list[Shelf]
+    chargers: list[Charger]
+    items: list[Item]
+    events: list[SimulationEvent] = Field(default_factory=list)
+    rules: list[str] = Field(default_factory=list)
