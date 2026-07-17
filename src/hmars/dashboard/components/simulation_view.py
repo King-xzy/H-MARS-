@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import pandas as pd
@@ -17,7 +18,7 @@ from hmars.dashboard.components.digital_twin_views import (
     simulation_replan_rows,
 )
 from hmars.dashboard.data_adapters import extract_artifact_list, extract_warehouse_summary, normalize_simulation_frames, parse_simulation_result
-from hmars.dashboard.layout import render_json_expander, render_warning_box
+from hmars.dashboard.layout import render_warning_box
 from hmars.dashboard.plan_display import plan_display_fields
 from hmars.dashboard.session_state import get_last_full_run_result
 
@@ -31,7 +32,7 @@ def _load_simulation_artifact(client: HmarsApiClient, limit: int) -> tuple[dict[
     path = artifacts.get("simulation_result_path")
     if path:
         filename = Path(str(path)).name
-        content = client.get_artifact("schedules", filename)
+        content = _cached_simulation_artifact(client, filename)
         if content["success"]:
             return content, f"current_run:{filename}"
     artifacts_response = client.list_artifacts("schedules", limit=limit)
@@ -43,13 +44,29 @@ def _load_simulation_artifact(client: HmarsApiClient, limit: int) -> tuple[dict[
     if not artifacts_list:
         return None, "未找到 simulation_result_*.json"
     filename = st.selectbox("仿真结果文件", [item["filename"] for item in artifacts_list])
-    content = client.get_artifact("schedules", filename)
+    content = _cached_simulation_artifact(client, filename)
     return (content if content["success"] else None), f"latest:{filename}"
+
+
+def _cached_simulation_artifact(client: HmarsApiClient, filename: str) -> dict[str, Any]:
+    """Keep the large simulation artifact stable across Streamlit control reruns."""
+    cache_key = f"_hmars_simulation_artifact::{filename}"
+    cached = st.session_state.get(cache_key)
+    if isinstance(cached, dict):
+        return cached
+    content = client.get_artifact("schedules", filename)
+    if content.get("success"):
+        for key in list(st.session_state):
+            if str(key).startswith("_hmars_simulation_artifact::") and key != cache_key:
+                del st.session_state[key]
+        st.session_state[cache_key] = content
+    return content
 
 
 def render_simulation_view(client: HmarsApiClient, limit: int = 20) -> None:
     """Render latest simulation artifact and timeline."""
 
+    page_started = perf_counter()
     st.markdown("本页用于复盘仿真执行过程，包括机器人逐时间步移动、异常事件、重规划触发、任务完成和完整轨迹。")
     content_response, source = _load_simulation_artifact(client, limit)
     if not content_response:
@@ -83,31 +100,40 @@ def render_simulation_view(client: HmarsApiClient, limit: int = 20) -> None:
             st.warning("仿真质量门控要求返回 OptimizationLoop：" + "；".join(quality_gate.get("reasons", [])))
     render_simulation_warnings(simulation)
 
-    normalized_frames = normalize_simulation_frames(simulation)
+    frame_cache_key = f"_hmars_normalized_frames::{source}"
+    normalized_frames = st.session_state.get(frame_cache_key)
+    if not isinstance(normalized_frames, list):
+        normalized_frames = normalize_simulation_frames(simulation)
+        for key in list(st.session_state):
+            if str(key).startswith("_hmars_normalized_frames::") and key != frame_cache_key:
+                del st.session_state[key]
+        st.session_state[frame_cache_key] = normalized_frames
+    st.caption(f"数据读取与帧准备耗时：{(perf_counter() - page_started) * 1000:.0f} ms；后续图层切换复用当前仿真缓存。")
     render_simulation_playback(simulation, normalized_frames, warehouse_summary, SPEED_OPTIONS)
 
-    st.subheader("静态完整轨迹复盘")
-    st.caption("该图保留原有展示方式，将所有 frames 聚合成每个机器人的完整执行轨迹，便于复盘整体路径。")
-    robot_ids = sorted(
-        {
-            str(robot.get("robot_id"))
-            for frame in simulation.get("frames", [])
-            for robot in frame.get("robot_states", [])
-            if isinstance(robot, dict) and robot.get("robot_id")
-        }
-    )
-    show_all = st.checkbox("显示全部机器人轨迹", value=False, key="simulation_show_all_paths")
-    selected_ids = robot_ids if show_all else st.multiselect(
-        "选择复盘机器人",
-        robot_ids,
-        default=robot_ids[:5],
-        key="simulation_static_robot_selector",
-    )
-    st.plotly_chart(
-        make_robot_path_figure(simulation, warehouse_summary=warehouse_summary, selected_robot_ids=selected_ids),
-        use_container_width=True,
-        key="simulation_static_path_chart",
-    )
+    with st.expander("静态完整轨迹复盘（按需加载）", expanded=False):
+        st.caption("动态页默认不构建全量轨迹；需要整体路径复盘时再手动加载。")
+        load_static_paths = st.checkbox("加载静态完整轨迹", value=False, key="simulation_load_static_paths_v3")
+        if load_static_paths:
+            robot_ids = sorted(
+                {
+                    str(robot.get("robot_id"))
+                    for frame in simulation.get("frames", [])
+                    for robot in frame.get("robot_states", [])
+                    if isinstance(robot, dict) and robot.get("robot_id")
+                }
+            )
+            show_all = st.checkbox("显示全部机器人轨迹", value=False, key="simulation_show_all_paths_v3")
+            selected_ids = robot_ids if show_all else st.multiselect(
+                "选择复盘机器人", robot_ids, default=robot_ids[:3], key="simulation_static_robot_selector_v3",
+            )
+            static_started = perf_counter()
+            static_figure = make_robot_path_figure(simulation, warehouse_summary=warehouse_summary, selected_robot_ids=selected_ids)
+            st.plotly_chart(static_figure, use_container_width=True, key="simulation_static_path_chart_v3")
+            st.caption(
+                f"静态轨迹构图耗时：{(perf_counter() - static_started) * 1000:.0f} ms；"
+                f"机器人 {len(selected_ids)} 台；trace {len(static_figure.data)} 个。"
+            )
     st.plotly_chart(make_replan_timeline_figure(simulation), use_container_width=True, key="simulation_replan_timeline_chart")
 
     st.subheader("任务完成表")
@@ -117,14 +143,22 @@ def render_simulation_view(client: HmarsApiClient, limit: int = 20) -> None:
     st.subheader("重规划结果")
     st.dataframe(pd.DataFrame(simulation_replan_rows(simulation)), use_container_width=True)
     st.caption(f"Frame count: {len(simulation.get('frames', []))}")
-    render_json_expander("Simulation result JSON", simulation)
+    with st.expander("Simulation result JSON（按需加载）", expanded=False):
+        st.caption("完整仿真 JSON 体积较大，默认不发送到浏览器。")
+        if st.checkbox("加载完整 Simulation JSON", value=False, key="simulation_load_raw_json_v3"):
+            st.json(simulation)
 
 
 def _load_warehouse_summary(client: HmarsApiClient) -> dict[str, Any] | None:
+    cached = st.session_state.get("_hmars_simulation_warehouse_summary")
+    if isinstance(cached, dict):
+        return cached
     response = client.warehouse_summary("data/sample")
     if not response["success"]:
         return None
     summary = extract_warehouse_summary(response)
+    if summary:
+        st.session_state["_hmars_simulation_warehouse_summary"] = summary
     return summary if summary else None
 
 

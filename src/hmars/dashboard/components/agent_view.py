@@ -71,6 +71,33 @@ SOURCE_LABELS = {
     "None": "未知",
 }
 
+DECISION_EXPLANATIONS = {
+    "manual_review": "仍有未消解风险或质量门未通过，需要人工复核后才能执行。",
+    "acceptable": "已达到可接受阈值，但仍保留需要关注的风险或优化空间。",
+    "approved": "裁决记录表明方案已通过当前审批条件。",
+    "approve": "裁决记录表明方案已通过当前审批条件。",
+    "approve_with_conditions": "方案可继续进入优化或验证，但必须满足裁决中列出的附加条件。",
+}
+
+CONTRIBUTION_STATUS_LABELS = {
+    "direct_verified": "直接验证",
+    "joint_verified": "联合验证",
+    "proposed_not_adopted": "已提出但未采纳",
+    "rejected_by_validator": "被参数验证器拒绝",
+    "adopted_no_observed_gain": "已采纳但未观测到收益",
+}
+
+CONFLICT_OBJECTIVES = {
+    "DispatcherAgent": "全局调度",
+    "OrderPriorityAgent": "订单效率",
+    "RobotResourceAgent": "负载均衡",
+    "TrafficSafetyAgent": "交通安全",
+    "ChargingResourceAgent": "电量与充电安全",
+    "RuleRAGAgent": "规则合规",
+    "JudgeAgent": "多目标裁决",
+    "ReportAgent": "结果解释",
+}
+
 
 def render_agent_view(client: HmarsApiClient) -> None:
     """Render multi-agent collaboration, game conflicts, and LLM status."""
@@ -105,14 +132,19 @@ def render_agent_view(client: HmarsApiClient) -> None:
     messages = messages or _derive_fallback_messages(opinions)
     judge = _judge_decision()
     scheduling = _scheduling_summary()
+    debate_messages = _debate_messages(scheduling, messages)
+    simulation = _simulation_summary()
 
+    _render_candidate_ranking(scheduling, opinions, debate_messages)
     _render_flow_overview(opinions)
     _render_opinion_table(opinions)
     _render_collaboration_chain(messages)
-    _render_debate_rounds(scheduling)
-    _render_game_matrix(judge)
+    _render_debate_rounds(scheduling, debate_messages, judge)
+    _render_game_matrix(debate_messages, judge)
     _render_judge_panel(opinions, judge, scheduling)
+    _render_optimization_trajectory(scheduling, simulation)
     _render_optimization_advisor_panel(scheduling)
+    _render_contribution_evidence(scheduling)
     _render_llm_status(opinions)
 
     with st.expander("A2A artifact 读取信息", expanded=False):
@@ -152,11 +184,321 @@ def _current_run_artifact(client: HmarsApiClient, key: str, token: str) -> tuple
         if content["success"]:
             return content, f"current_run:{filename}"
         return None, f"current_run:{filename} 读取失败: {content.get('error')}"
+    current_run_id = (
+        result.get("run_id")
+        or scheduling.get("run_id")
+        or metadata.get("run_id")
+        if isinstance(result, dict)
+        else None
+    )
+    if current_run_id:
+        return (
+            None,
+            f"current_run:{current_run_id} 未记录 {key}；为避免跨 run 混配，未回退到 latest artifact",
+        )
     return _latest_matching(client, token)
 
 
+def _section(scheduling: dict[str, Any], key: str) -> Any:
+    """Return a scheduling section, with metadata used only as a compatibility fallback."""
+
+    if not isinstance(scheduling, dict):
+        return {}
+    direct = scheduling.get(key)
+    if direct not in (None, {}, []):
+        return direct
+    metadata = scheduling.get("metadata", {})
+    return metadata.get(key, {}) if isinstance(metadata, dict) else {}
+
+
+def _debate_messages(
+    scheduling: dict[str, Any],
+    artifact_messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Prefer the round-aware Debate messages embedded in the current scheduling result."""
+
+    debate = _section(scheduling, "a2a_debate")
+    embedded = debate.get("messages", []) if isinstance(debate, dict) else []
+    if isinstance(embedded, list) and embedded:
+        return [item for item in embedded if isinstance(item, dict)]
+    return [item for item in artifact_messages if isinstance(item, dict)]
+
+
+def _candidate_sources(scheduling: dict[str, Any]) -> list[dict[str, Any]]:
+    """Merge optional GameScoring records before overlaying Judge evaluations."""
+
+    by_plan: dict[str, dict[str, Any]] = {}
+    game = _section(scheduling, "game_scoring_result")
+    if not isinstance(game, dict):
+        game = _section(scheduling, "game_scoring")
+    if isinstance(game, dict):
+        for collection in ("scored_plans", "scores"):
+            for item in game.get(collection, []):
+                if not isinstance(item, dict) or not item.get("plan_id"):
+                    continue
+                plan_id = str(item["plan_id"])
+                by_plan.setdefault(plan_id, {}).update(item)
+        comparison = game.get("comparison", {})
+        ranked = comparison.get("ranked_plans", []) if isinstance(comparison, dict) else []
+        for item in ranked:
+            if not isinstance(item, dict) or not item.get("plan_id"):
+                continue
+            plan_id = str(item["plan_id"])
+            by_plan.setdefault(plan_id, {}).update(item)
+        for item in game.get("hard_constraint_results", []):
+            if not isinstance(item, dict) or not item.get("plan_id"):
+                continue
+            plan_id = str(item["plan_id"])
+            by_plan.setdefault(plan_id, {}).update(
+                {
+                    "feasible": item.get("feasible"),
+                    "hard_violations": item.get("hard_violations", []),
+                }
+            )
+
+    judge = _section(scheduling, "judge_decision")
+    evaluations = judge.get("candidate_evaluations", []) if isinstance(judge, dict) else []
+    if not evaluations:
+        evaluations = scheduling.get("candidate_evaluations", []) if isinstance(scheduling, dict) else []
+    for item in evaluations:
+        if not isinstance(item, dict) or not item.get("plan_id"):
+            continue
+        plan_id = str(item["plan_id"])
+        merged = by_plan.setdefault(plan_id, {})
+        metrics = merged.get("metrics", {})
+        evidence = merged.get("evidence", {})
+        merged.update(item)
+        if metrics and not merged.get("metrics"):
+            merged["metrics"] = metrics
+        if evidence and not merged.get("evidence"):
+            merged["evidence"] = evidence
+    return list(by_plan.values())
+
+
+def _candidate_stances(
+    opinions: list[dict[str, Any]],
+    messages: list[dict[str, Any]],
+) -> dict[str, dict[str, set[str]]]:
+    """Count unique agents with explicit support/oppose positions for each candidate."""
+
+    stances: dict[str, dict[str, set[str]]] = {}
+
+    def collect(agent: object, candidate: object, position: object) -> None:
+        if not agent or not candidate or str(position) not in {"support", "oppose"}:
+            return
+        bucket = stances.setdefault(str(candidate), {"support": set(), "oppose": set()})
+        bucket[str(position)].add(str(agent))
+
+    for opinion in opinions:
+        if not isinstance(opinion, dict):
+            continue
+        collect(
+            opinion.get("agent_name"),
+            opinion.get("candidate_id") or opinion.get("plan_id"),
+            opinion.get("position"),
+        )
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        payload = message.get("payload", {}) if isinstance(message.get("payload"), dict) else {}
+        metadata = message.get("metadata", {}) if isinstance(message.get("metadata"), dict) else {}
+        collect(
+            message.get("from_agent") or message.get("sender_agent"),
+            payload.get("candidate_id")
+            or payload.get("plan_id")
+            or metadata.get("candidate_id"),
+            payload.get("position") or message.get("position"),
+        )
+    return stances
+
+
+def _nested_value(item: dict[str, Any], key: str) -> Any:
+    if key in item and item.get(key) is not None:
+        return item.get(key)
+    for container_key in ("metrics", "evidence"):
+        container = item.get(container_key, {})
+        if isinstance(container, dict) and container.get(key) is not None:
+            return container.get(key)
+    return None
+
+
+def _score_value(item: dict[str, Any], keys: tuple[str, ...]) -> float | str:
+    for key in keys:
+        value = _nested_value(item, key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return round(float(value), 4)
+    return "-"
+
+
+def _build_candidate_ranking_rows(
+    scheduling: dict[str, Any],
+    opinions: list[dict[str, Any]],
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build candidate ranking rows without substituting missing metrics."""
+
+    judge = _section(scheduling, "judge_decision")
+    selected_plan_id = judge.get("selected_plan_id") if isinstance(judge, dict) else None
+    stances = _candidate_stances(opinions, messages)
+    candidates = _candidate_sources(scheduling)
+
+    def ranking_key(item: dict[str, Any]) -> float:
+        value = _score_value(
+            item,
+            ("canonical_score", "initial_score", "base_score", "objective_score", "total_score"),
+        )
+        return float(value) if isinstance(value, (int, float)) else float("-inf")
+
+    rows: list[dict[str, Any]] = []
+    for rank, item in enumerate(sorted(candidates, key=ranking_key, reverse=True), start=1):
+        plan_id = str(item.get("plan_id") or "-")
+        feasible = _nested_value(item, "feasible")
+        if feasible is None:
+            feasible = _nested_value(item, "hard_constraint_feasible")
+        candidate_stance = stances.get(plan_id, {"support": set(), "oppose": set()})
+        rows.append(
+            {
+                "排名": rank,
+                "plan_id": plan_id,
+                "中文名称": plan_display_fields(plan_id)["方案名称"],
+                "初始得分": _score_value(
+                    item,
+                    ("initial_score", "base_score", "objective_score", "total_score"),
+                ),
+                "canonical score": _score_value(item, ("canonical_score",)),
+                "硬约束状态": (
+                    "通过" if feasible is True else "未通过" if feasible is False else "-"
+                ),
+                "支持数": len(candidate_stance["support"]),
+                "反对数": len(candidate_stance["oppose"]),
+                "Judge 选中": (
+                    "是" if selected_plan_id and plan_id == str(selected_plan_id) else "否"
+                    if selected_plan_id
+                    else "-"
+                ),
+            }
+        )
+    return rows
+
+
+def _render_candidate_ranking(
+    scheduling: dict[str, Any],
+    opinions: list[dict[str, Any]],
+    messages: list[dict[str, Any]],
+) -> None:
+    st.subheader("候选方案排名与裁决")
+    rows = _build_candidate_ranking_rows(scheduling, opinions, messages)
+    if not rows:
+        st.info("本次运行未提供结构化 candidate_evaluations，候选排名暂不可用。")
+        return
+    frame = pd.DataFrame(rows)
+    for column in ("初始得分", "canonical score"):
+        frame[column] = frame[column].map(str)
+    st.dataframe(frame, use_container_width=True, hide_index=True)
+    st.caption(
+        "初始得分、canonical score 与硬约束状态只展示 artifact 中的真实字段；"
+        "支持数/反对数仅统计明确标记为 support/oppose 的不同 Agent，suggest 不计为支持。"
+    )
+
+
+def _message_round(message: dict[str, Any]) -> int | None:
+    payload = message.get("payload", {}) if isinstance(message.get("payload"), dict) else {}
+    metadata = message.get("metadata", {}) if isinstance(message.get("metadata"), dict) else {}
+    value = payload.get("round_id", metadata.get("round_id"))
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _explicit_conflict_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    explicit = []
+    for message in messages:
+        payload = message.get("payload", {}) if isinstance(message.get("payload"), dict) else {}
+        position = payload.get("position") or message.get("position")
+        if position in {"oppose", "warning"}:
+            explicit.append(message)
+    round_one = [item for item in explicit if _message_round(item) == 1]
+    return round_one or explicit
+
+
+def _conflict_theme(sender: object, receiver: object) -> str:
+    sender_name = str(sender or "")
+    receiver_name = str(receiver or "")
+    sender_objective = CONFLICT_OBJECTIVES.get(sender_name, sender_name or "未知目标")
+    receiver_objective = CONFLICT_OBJECTIVES.get(receiver_name, receiver_name or "未知目标")
+    return f"{sender_objective} vs {receiver_objective}"
+
+
+def _cluster_conflict_topics(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Cluster only explicit Debate conflicts, preserving their real message evidence."""
+
+    clusters: dict[str, dict[str, Any]] = {}
+    for message in _explicit_conflict_messages(messages):
+        payload = message.get("payload", {}) if isinstance(message.get("payload"), dict) else {}
+        metadata = message.get("metadata", {}) if isinstance(message.get("metadata"), dict) else {}
+        sender = message.get("from_agent") or message.get("sender_agent")
+        receiver = message.get("to_agent") or message.get("receiver_agent")
+        theme = _conflict_theme(sender, receiver)
+        cluster = clusters.setdefault(
+            theme,
+            {
+                "theme": theme,
+                "agents": set(),
+                "count": 0,
+                "candidate_ids": set(),
+                "evidence": [],
+            },
+        )
+        cluster["count"] += 1
+        cluster["agents"].update(str(item) for item in (sender, receiver) if item)
+        candidate_id = (
+            payload.get("candidate_id")
+            or payload.get("plan_id")
+            or metadata.get("candidate_id")
+        )
+        if candidate_id:
+            cluster["candidate_ids"].add(str(candidate_id))
+        argument = payload.get("argument") or payload.get("reason")
+        if argument:
+            cluster["evidence"].append(str(argument))
+
+    rows = []
+    for cluster in clusters.values():
+        rows.append(
+            {
+                "theme": cluster["theme"],
+                "agents": sorted(cluster["agents"]),
+                "count": cluster["count"],
+                "candidate_ids": sorted(cluster["candidate_ids"]),
+                "evidence": cluster["evidence"],
+            }
+        )
+    return sorted(rows, key=lambda item: (-int(item["count"]), str(item["theme"])))
+
+
+def _build_debate_summary(
+    scheduling: dict[str, Any],
+    messages: list[dict[str, Any]],
+    judge: dict[str, Any],
+) -> dict[str, Any]:
+    debate = _section(scheduling, "a2a_debate")
+    debate = debate if isinstance(debate, dict) else {}
+    topics = _cluster_conflict_topics(messages)
+    conflicts = _explicit_conflict_messages(messages)
+    return {
+        "conflict_count": len(conflicts) if messages else debate.get("conflict_count", "-"),
+        "artifact_conflict_count": debate.get("conflict_count", "-"),
+        "topics": [item["theme"] for item in topics],
+        "compromise_candidate": debate.get("recommended_candidate_id") or "-",
+        "debate_status": debate.get("status") or "-",
+        "judge_decision": judge.get("decision") or "-",
+        "judge_selected_plan_id": judge.get("selected_plan_id") or "-",
+    }
+
+
 def _render_flow_overview(opinions: list[dict[str, Any]]) -> None:
-    st.subheader("1. 多智能体流程总览")
+    st.subheader("多智能体流程总览")
     opinions_by_agent = {item.get("agent_name"): item for item in opinions}
     rows = []
     for agent in AGENT_ORDER:
@@ -176,7 +518,7 @@ def _render_flow_overview(opinions: list[dict[str, Any]]) -> None:
 
 
 def _render_opinion_table(opinions: list[dict[str, Any]]) -> None:
-    st.subheader("2. 多智能体协作意见表")
+    st.subheader("多智能体协作意见表")
     rows = []
     for opinion in opinions:
         metadata = opinion.get("metadata", {}) if isinstance(opinion, dict) else {}
@@ -200,7 +542,7 @@ def _render_opinion_table(opinions: list[dict[str, Any]]) -> None:
 
 
 def _render_collaboration_chain(messages: list[dict[str, Any]]) -> None:
-    st.subheader("3. 合作链路展示")
+    st.subheader("合作链路展示")
     chain_rows = [
         ("DispatcherAgent", "向所有 Agent 分发用户目标和调度上下文。"),
         ("OrderPriorityAgent", "向 JudgeAgent 提供订单优先级证据。"),
@@ -237,20 +579,35 @@ def _render_collaboration_chain(messages: list[dict[str, Any]]) -> None:
             st.dataframe(pd.DataFrame(message_rows), use_container_width=True, hide_index=True)
 
 
-def _render_debate_rounds(scheduling: dict[str, Any]) -> None:
+def _render_debate_rounds(
+    scheduling: dict[str, Any],
+    messages: list[dict[str, Any]],
+    judge: dict[str, Any],
+) -> None:
     """Render real analysis, challenge, compromise, and Judge evidence."""
 
-    debate = scheduling.get("a2a_debate", {}) if isinstance(scheduling, dict) else {}
-    if not isinstance(debate, dict) or not debate:
+    debate = _section(scheduling, "a2a_debate")
+    debate = debate if isinstance(debate, dict) else {}
+    if not debate and not messages:
         return
-    st.subheader("4. 真实 A2A Debate 轮次")
-    cols = st.columns(4)
+    summary = _build_debate_summary(scheduling, messages, judge)
+    st.subheader("真实 A2A Debate 摘要")
+    cols = st.columns(5)
     cols[0].metric("Debate 轮数", debate.get("round_count", 0))
-    cols[1].metric("冲突意见数", debate.get("conflict_count", 0))
-    cols[2].metric("折中候选", debate.get("recommended_candidate_id", "-"))
-    cols[3].metric("状态", debate.get("status", "-"))
+    cols[1].metric("Round1 冲突数", summary["conflict_count"])
+    cols[2].metric("冲突主题数", len(summary["topics"]))
+    cols[3].metric("折中候选", summary["compromise_candidate"])
+    cols[4].metric("Debate 状态", summary["debate_status"])
+    judge_cols = st.columns(2)
+    judge_cols[0].metric("Judge 状态", summary["judge_decision"])
+    judge_cols[1].metric("最终裁决候选", summary["judge_selected_plan_id"])
+    st.write("冲突主题：" + ("；".join(summary["topics"]) if summary["topics"] else "-"))
+    st.caption(
+        f"冲突数按真实 Round1 oppose/warning 消息计数；artifact 记录值："
+        f"{summary['artifact_conflict_count']}。"
+    )
     rows = []
-    for message in debate.get("messages", []):
+    for message in messages:
         payload = message.get("payload", {}) if isinstance(message, dict) else {}
         rows.append(
             {
@@ -265,7 +622,8 @@ def _render_debate_rounds(scheduling: dict[str, Any]) -> None:
             }
         )
     if rows:
-        st.dataframe(pd.DataFrame(rows).sort_values("round"), use_container_width=True, hide_index=True)
+        with st.expander("查看三轮 Debate 消息明细", expanded=False):
+            st.dataframe(pd.DataFrame(rows).sort_values("round"), use_container_width=True, hide_index=True)
     utility = debate.get("utility_change_by_candidate", {})
     if utility:
         utility_frame = pd.DataFrame(
@@ -274,97 +632,352 @@ def _render_debate_rounds(scheduling: dict[str, Any]) -> None:
         st.bar_chart(utility_frame)
 
 
-def _render_game_matrix(judge: dict[str, Any]) -> None:
-    st.subheader("4. 博弈冲突矩阵")
-    decision = judge.get("decision", "manual_review") if isinstance(judge, dict) else "manual_review"
-    reason = (
-        judge.get("reason", "基于现有规则、交通、电量和订单目标综合权衡。")
-        if isinstance(judge, dict)
-        else "-"
-    )
-    rows = [
-        {
-            "博弈主题": "订单效率 vs 交通安全",
-            "参与智能体": "OrderPriorityAgent / TrafficSafetyAgent",
-            "冲突描述": "紧急订单希望优先完成，但交通安全可能反对高拥堵或窄通道路径。",
-            "风险等级": "高" if decision == "manual_review" else "中",
-            "JudgeAgent 裁决结果": decision,
-            "裁决理由": reason,
-        },
-        {
-            "博弈主题": "订单效率 vs 电量安全",
-            "参与智能体": "OrderPriorityAgent / ChargingResourceAgent",
-            "冲突描述": "紧急任务追求时效，低电量机器人执行远距离任务会增加失败风险。",
-            "风险等级": "中",
-            "JudgeAgent 裁决结果": decision,
-            "裁决理由": reason,
-        },
-        {
-            "博弈主题": "路径最短 vs 规则合规",
-            "参与智能体": "TrafficSafetyAgent / RuleRAGAgent",
-            "冲突描述": "短路径可能穿过窄通道、拥堵区域或触发规则违规。",
-            "风险等级": "高",
-            "JudgeAgent 裁决结果": decision,
-            "裁决理由": reason,
-        },
-        {
-            "博弈主题": "负载均衡 vs 最快完成",
-            "参与智能体": "RobotResourceAgent / OrderPriorityAgent",
-            "冲突描述": "最近最快机器人可能承担过多任务，机器人资源智能体会关注负载均衡。",
-            "风险等级": "中",
-            "JudgeAgent 裁决结果": decision,
-            "裁决理由": reason,
-        },
-        {
-            "博弈主题": "充电资源占用 vs 当前任务完成",
-            "参与智能体": "ChargingResourceAgent / DispatcherAgent / JudgeAgent",
-            "冲突描述": "低电量机器人需要充电，但任务执行可能要求暂缓充电或重新分配。",
-            "风险等级": "中",
-            "JudgeAgent 裁决结果": decision,
-            "裁决理由": reason,
-        },
-    ]
+def _render_game_matrix(messages: list[dict[str, Any]], judge: dict[str, Any]) -> None:
+    st.subheader("真实冲突主题聚类")
+    topics = _cluster_conflict_topics(messages)
+    if not topics:
+        st.info("真实 Debate 消息中未记录明确的 oppose/warning 冲突，未生成推测性冲突主题。")
+        return
+    rows = []
+    for topic in topics:
+        rows.append(
+            {
+                "博弈主题": topic["theme"],
+                "参与智能体": " / ".join(topic["agents"]) or "-",
+                "冲突消息数": topic["count"],
+                "涉及候选": ", ".join(topic["candidate_ids"]) or "-",
+                "真实论据摘录": _short_error(topic["evidence"][0], 180)
+                if topic["evidence"]
+                else "-",
+                "Judge 最终裁决": judge.get("decision") or "-",
+            }
+        )
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.caption("聚类依据仅来自真实 Debate 的 Round1 oppose/warning 消息与发送方/接收方目标。")
+
+
+def _build_judge_explanation(
+    scheduling: dict[str, Any],
+    judge: dict[str, Any],
+) -> dict[str, Any]:
+    selected_plan_id = judge.get("selected_plan_id") or "-"
+    trace = _section(scheduling, "optimization_trace")
+    trace = trace if isinstance(trace, dict) else {}
+    final_plan_id = trace.get("final_plan_id") or scheduling.get("best_plan_id") or "-"
+    selected_evaluation = next(
+        (
+            item
+            for item in _candidate_sources(scheduling)
+            if str(item.get("plan_id")) == str(selected_plan_id)
+        ),
+        {},
+    )
+    feasible = _nested_value(selected_evaluation, "feasible") if selected_evaluation else None
+    if feasible is None and selected_evaluation:
+        feasible = _nested_value(selected_evaluation, "hard_constraint_feasible")
+
+    if selected_plan_id == "-":
+        execution_explanation = "-"
+    elif final_plan_id != "-" and str(final_plan_id) != str(selected_plan_id):
+        execution_explanation = (
+            f"Judge 选择的是候选 {selected_plan_id}，但未直接作为最终执行方案；"
+            f"OptimizationLoop 随后生成并校验了新方案 {final_plan_id}。"
+        )
+    elif judge.get("plan_replaced") is True:
+        execution_explanation = "Judge artifact 记录 plan_replaced=true，候选已被替换为裁决方案。"
+    elif judge.get("plan_replaced") is False:
+        execution_explanation = (
+            "Judge artifact 记录 plan_replaced=false；该候选作为后续优化/验证的起点，"
+            "没有被 Judge 直接改写。"
+        )
+    else:
+        execution_explanation = "-"
+
+    if feasible is True:
+        guard_explanation = "候选评估记录 feasible=true，硬约束守卫允许其继续进入后续流程。"
+    elif feasible is False:
+        guard_explanation = (
+            "候选评估记录 feasible=false，硬约束守卫不允许把该候选直接视为可执行终态；"
+            "必须继续优化、验证或人工复核。"
+        )
+    else:
+        guard_explanation = "候选评估中未提供 feasible/hard_constraint_feasible 字段。"
+
+    decision = str(judge.get("decision") or "-")
+    llm_metadata = judge.get("llm_metadata", {})
+    llm_metadata = llm_metadata if isinstance(llm_metadata, dict) else {}
+    return {
+        "selected_plan_id": selected_plan_id,
+        "final_plan_id": final_plan_id,
+        "decision": decision,
+        "decision_source": judge.get("decision_source")
+        or llm_metadata.get("llm_source")
+        or "-",
+        "selection_reason": judge.get("reason") or judge.get("selection_reason") or "-",
+        "selection_mechanism": judge.get("selection_reason") or "-",
+        "not_directly_executed_reason": execution_explanation,
+        "status_explanation": DECISION_EXPLANATIONS.get(
+            decision,
+            "该状态没有预设解释，请以 Judge 原始裁决字段为准。",
+        ),
+        "feasibility_guard": guard_explanation,
+        "other_candidates": judge.get("rejected_reason")
+        or "未记录逐候选拒绝理由；请结合候选排名、硬约束状态和 Judge 原始理由查看。",
+    }
+
+
+def _selected_candidate_opinion_agents(
+    opinions: list[dict[str, Any]],
+    selected_plan_id: object,
+) -> dict[str, list[str]]:
+    """Group only opinions explicitly attached to the Judge-selected candidate."""
+
+    selected = str(selected_plan_id or "")
+    grouped: dict[str, set[str]] = {
+        "support": set(),
+        "risk": set(),
+        "suggest": set(),
+    }
+    if not selected or selected == "-":
+        return {key: [] for key in grouped}
+    for opinion in opinions:
+        if not isinstance(opinion, dict):
+            continue
+        candidate = (
+            opinion.get("candidate_id")
+            or opinion.get("selected_plan_id")
+            or opinion.get("plan_id")
+        )
+        if not candidate or str(candidate) != selected:
+            continue
+        agent = opinion.get("agent_name")
+        if not agent:
+            continue
+        position = str(opinion.get("position") or "")
+        if position == "support":
+            grouped["support"].add(str(agent))
+        if position in {"oppose", "warning"} or opinion.get("risks"):
+            grouped["risk"].add(str(agent))
+        if position == "suggest":
+            grouped["suggest"].add(str(agent))
+    return {key: sorted(values) for key, values in grouped.items()}
 
 
 def _render_judge_panel(opinions: list[dict[str, Any]], judge: dict[str, Any], scheduling: dict[str, Any]) -> None:
-    st.subheader("5. JudgeAgent 裁决面板")
-    metrics = scheduling.get("metrics", {}) if isinstance(scheduling, dict) else {}
-    selected_plan_id = judge.get("selected_plan_id") or scheduling.get("best_plan_id") or "-"
-    plan_fields = plan_display_fields(selected_plan_id)
-    supporting = [item.get("agent_name") for item in opinions if item.get("position") in {"support", "decide", "report"}]
-    risky = [
-        item.get("agent_name")
-        for item in opinions
-        if item.get("position") in {"oppose", "suggest", "warning"} or item.get("risks")
-    ]
-    cols = st.columns(4)
-    cols[0].metric("最终方案名称", plan_fields["方案名称"])
-    cols[1].metric("综合得分", scheduling.get("best_score") or metrics.get("game_total_score", "-"))
-    cols[2].metric("裁决结果", judge.get("decision", "-"))
-    cols[3].metric("是否需要人工复核", "是" if judge.get("decision") == "manual_review" else "否")
-    st.caption(f"方案编号：{plan_fields['方案编号']}")
-    st.write(f"支持该方案的 Agent：{', '.join(filter(None, supporting)) or '-'}")
-    st.write(f"反对或提醒风险的 Agent：{', '.join(filter(None, risky)) or '-'}")
-    st.write(
-        "关键裁决依据："
-        + str(judge.get("reason", "暂无裁决原因，使用现有调度指标生成 fallback 裁决摘要。"))
+    st.subheader("JudgeAgent 裁决解释")
+    explanation = _build_judge_explanation(scheduling, judge)
+    plan_fields = plan_display_fields(explanation["selected_plan_id"])
+    selected_evaluation = next(
+        (
+            item
+            for item in _candidate_sources(scheduling)
+            if str(item.get("plan_id")) == str(explanation["selected_plan_id"])
+        ),
+        {},
     )
+    selected_score = _score_value(
+        selected_evaluation,
+        ("initial_score", "base_score", "objective_score", "total_score"),
+    )
+    selected_agents = _selected_candidate_opinion_agents(
+        opinions,
+        explanation["selected_plan_id"],
+    )
+    supporting = selected_agents["support"]
+    risky = selected_agents["risk"]
+    suggesting = selected_agents["suggest"]
+    cols = st.columns(4)
+    cols[0].metric("Judge 选择候选", plan_fields["方案名称"])
+    cols[1].metric("候选初始得分", selected_score)
+    cols[2].metric("裁决结果", explanation["decision"])
+    cols[3].metric("裁决来源", explanation["decision_source"])
+    st.caption(f"方案编号：{plan_fields['方案编号']}")
+    st.write(f"明确支持该方案的 Agent：{', '.join(filter(None, supporting)) or '-'}")
+    st.write(f"反对或提供风险证据的 Agent：{', '.join(filter(None, risky)) or '-'}")
+    st.write(f"提出条件性建议的 Agent：{', '.join(filter(None, suggesting)) or '-'}")
+    st.markdown(f"**为什么选择这个候选：** {explanation['selection_reason']}")
+    st.markdown(f"**选择机制记录：** {explanation['selection_mechanism']}")
+    st.markdown(f"**为什么没有直接执行：** {explanation['not_directly_executed_reason']}")
+    st.markdown(f"**当前裁决状态含义：** {explanation['status_explanation']}")
+    st.markdown(f"**Feasibility guard：** {explanation['feasibility_guard']}")
+    st.markdown(f"**其他候选：** {explanation['other_candidates']}")
     if judge.get("key_risks"):
         st.warning("保留风险点：" + "；".join(str(item) for item in judge.get("key_risks", [])))
-    st.info(
-        "为什么没有选择其他候选方案：当前页面基于 best_plan、GameScoring、规则风险、交通风险和电量风险展示裁决依据；"
-        "若候选方案明细不足，则以最终 best_plan 的综合评分和风险指标作为 fallback 说明。"
-    )
+    with st.expander("裁决状态口径", expanded=False):
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {"状态": status, "含义": DECISION_EXPLANATIONS[status]}
+                    for status in ("manual_review", "acceptable", "approved", "approve_with_conditions")
+                ]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
     render_json_expander("JudgeAgent 原始裁决 JSON", judge)
 
 
+def _last_round_score(trace: dict[str, Any]) -> float | str:
+    rounds = trace.get("rounds", []) if isinstance(trace, dict) else []
+    for item in reversed(rounds):
+        if isinstance(item, dict) and isinstance(item.get("best_score"), (int, float)):
+            return round(float(item["best_score"]), 4)
+    return "-"
+
+
+def _first_round_score(trace: dict[str, Any]) -> float | str:
+    rounds = trace.get("rounds", []) if isinstance(trace, dict) else []
+    for item in rounds:
+        if isinstance(item, dict) and isinstance(item.get("best_score"), (int, float)):
+            return round(float(item["best_score"]), 4)
+    return "-"
+
+
+def _directive_summary(judge: dict[str, Any], scheduling: dict[str, Any]) -> tuple[int, str, str]:
+    actions = judge.get("optimization_actions", []) if isinstance(judge, dict) else []
+    source = "JudgeAgent"
+    if not isinstance(actions, list) or not actions:
+        advice = _section(scheduling, "llm_optimization_advice")
+        actions = advice.get("optimization_directives", []) if isinstance(advice, dict) else []
+        source = "LLMOptimizationAdvisor"
+    actions = [item for item in actions if isinstance(item, dict)]
+    parameters = []
+    for item in actions:
+        target = item.get("target")
+        parameter = item.get("parameter")
+        if parameter:
+            parameters.append(f"{target}.{parameter}" if target else str(parameter))
+    summary = "、".join(dict.fromkeys(parameters)) if parameters else "-"
+    return len(actions), summary, source if actions else "-"
+
+
+def _build_optimization_trajectory(
+    scheduling: dict[str, Any],
+    simulation: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Build the complete evidence chain from recorded scheduling/simulation fields."""
+
+    trace = _section(scheduling, "optimization_trace")
+    trace = trace if isinstance(trace, dict) else {}
+    debate = _section(scheduling, "a2a_debate")
+    debate = debate if isinstance(debate, dict) else {}
+    judge = _section(scheduling, "judge_decision")
+    judge = judge if isinstance(judge, dict) else {}
+    baseline = scheduling.get("baseline_plan", {}) if isinstance(scheduling, dict) else {}
+    baseline = baseline if isinstance(baseline, dict) else {}
+    initial_plan_id = baseline.get("plan_id") or trace.get("initial_plan_id") or "-"
+    initial_score = baseline.get("score")
+    if not isinstance(initial_score, (int, float)):
+        initial_score = _first_round_score(trace)
+    final_plan_id = trace.get("final_plan_id") or scheduling.get("best_plan_id") or "-"
+    final_score = scheduling.get("best_score")
+    if not isinstance(final_score, (int, float)):
+        final_score = _last_round_score(trace)
+    directive_count, parameters, directive_source = _directive_summary(judge, scheduling)
+
+    sim_metadata = simulation.get("metadata", {}) if isinstance(simulation, dict) else {}
+    sim_metadata = sim_metadata if isinstance(sim_metadata, dict) else {}
+    sim_gate = simulation.get("quality_gate", {}) if isinstance(simulation, dict) else {}
+    sim_gate = sim_gate if isinstance(sim_gate, dict) else {}
+    sim_plan_id = sim_metadata.get("final_plan_id") or "-"
+    sim_status = (
+        "通过" if sim_gate.get("accepted") is True else "未通过"
+        if sim_gate.get("accepted") is False
+        else "-"
+    )
+    sim_evidence = "-"
+    if simulation:
+        sim_evidence = (
+            f"完成率={_value_or_dash(simulation.get('completion_rate'))}，"
+            f"完成={_value_or_dash(simulation.get('completed_task_count'))}，"
+            f"失败={_value_or_dash(simulation.get('failed_task_count'))}"
+        )
+
+    return [
+        {
+            "阶段": "初始方案",
+            "plan_id": initial_plan_id,
+            "状态/结果": trace.get("initial_quality_level") or "-",
+            "得分/数量": round(float(initial_score), 4)
+            if isinstance(initial_score, (int, float))
+            else "-",
+            "真实依据": "baseline_plan / optimization_trace",
+        },
+        {
+            "阶段": "Debate 折中候选",
+            "plan_id": debate.get("recommended_candidate_id") or "-",
+            "状态/结果": debate.get("status") or "-",
+            "得分/数量": _value_or_dash(
+                (debate.get("utility_change_by_candidate") or {}).get(
+                    debate.get("recommended_candidate_id")
+                )
+                if isinstance(debate.get("utility_change_by_candidate"), dict)
+                else None
+            ),
+            "真实依据": "a2a_debate.recommended_candidate_id",
+        },
+        {
+            "阶段": "Judge 选择",
+            "plan_id": judge.get("selected_plan_id") or "-",
+            "状态/结果": judge.get("decision") or "-",
+            "得分/数量": "-",
+            "真实依据": f"decision_source={judge.get('decision_source') or '-'}",
+        },
+        {
+            "阶段": "OptimizationDirective",
+            "plan_id": "-",
+            "状态/结果": directive_source,
+            "得分/数量": directive_count if directive_count else "-",
+            "真实依据": parameters,
+        },
+        {
+            "阶段": "新方案",
+            "plan_id": final_plan_id,
+            "状态/结果": trace.get("final_quality_level")
+            or scheduling.get("quality_level")
+            or "-",
+            "得分/数量": round(float(final_score), 4)
+            if isinstance(final_score, (int, float))
+            else "-",
+            "真实依据": f"stopped_reason={trace.get('stopped_reason') or '-'}",
+        },
+        {
+            "阶段": "最终仿真",
+            "plan_id": sim_plan_id,
+            "状态/结果": sim_status,
+            "得分/数量": _value_or_dash(simulation.get("completion_rate"))
+            if isinstance(simulation, dict)
+            else "-",
+            "真实依据": sim_evidence,
+        },
+    ]
+
+
+def _render_optimization_trajectory(
+    scheduling: dict[str, Any],
+    simulation: dict[str, Any],
+) -> None:
+    st.subheader("从候选到执行的完整优化轨迹")
+    rows = _build_optimization_trajectory(scheduling, simulation)
+    frame = pd.DataFrame(rows)
+    frame["得分/数量"] = frame["得分/数量"].map(str)
+    st.dataframe(frame, use_container_width=True, hide_index=True)
+    st.caption(
+        "该链只连接 artifact 中已有的方案 ID、指令数量和仿真结果；"
+        "缺失节点显示“-”，不会推断未记录的执行步骤。"
+    )
+
+
 def _render_optimization_advisor_panel(scheduling: dict[str, Any]) -> None:
-    st.subheader("6. LLMOptimizationAdvisor 优化建议")
-    advice = scheduling.get("llm_optimization_advice", {}) if isinstance(scheduling, dict) else {}
-    trace = scheduling.get("optimization_trace", {}) if isinstance(scheduling, dict) else {}
-    adjustments = scheduling.get("llm_score_adjustments", []) if isinstance(scheduling, dict) else []
-    gate = scheduling.get("plan_quality_gate", {}) if isinstance(scheduling, dict) else {}
+    st.subheader("LLMOptimizationAdvisor 优化建议")
+    advice = _section(scheduling, "llm_optimization_advice")
+    trace = _section(scheduling, "optimization_trace")
+    adjustments = _section(scheduling, "llm_score_adjustments")
+    gate = _section(scheduling, "plan_quality_gate")
+    advice = advice if isinstance(advice, dict) else {}
+    trace = trace if isinstance(trace, dict) else {}
+    adjustments = adjustments if isinstance(adjustments, list) else []
+    gate = gate if isinstance(gate, dict) else {}
     if not any([advice, trace, adjustments, gate]):
         st.info("本次运行尚未读取到优化闭环 artifact。系统仍可展示多智能体协作与裁决过程。")
         return
@@ -393,8 +1006,82 @@ def _render_optimization_advisor_panel(scheduling: dict[str, Any]) -> None:
     st.caption("边界说明：大模型只提出优化指令和受限评分修正，最终方案仍来自 MRTA、MAPF、Traffic、Charging、RuleRAG、GameScoring 校验后的候选方案。")
 
 
+def _contribution_status(item: dict[str, Any]) -> str:
+    for key in ("verification_status", "contribution_status", "status"):
+        value = item.get(key)
+        if value in CONTRIBUTION_STATUS_LABELS:
+            return str(value)
+    accepted = item.get("accepted_directive_count")
+    effective = item.get("effective")
+    if isinstance(accepted, (int, float)) and accepted > 0:
+        if effective is True:
+            return "direct_verified"
+        if effective is False:
+            return "adopted_no_observed_gain"
+    if item.get("validator_rejected") is True:
+        return "rejected_by_validator"
+    if item.get("adopted") is False:
+        return "proposed_not_adopted"
+    return "-"
+
+
+def _build_contribution_rows(scheduling: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expose evidence-backed contribution states without inventing percentages."""
+
+    report = _section(scheduling, "agent_contribution_report")
+    contributions = report.get("contributions", []) if isinstance(report, dict) else []
+    rows = []
+    for item in contributions:
+        if not isinstance(item, dict):
+            continue
+        status = _contribution_status(item)
+        parameters = item.get("accepted_parameters", [])
+        rows.append(
+            {
+                "智能体": item.get("agent_name") or "-",
+                "目标指标": item.get("objective") or "-",
+                "贡献证据状态": CONTRIBUTION_STATUS_LABELS.get(status, "-"),
+                "证据状态代码": status,
+                "优化前": _value_or_dash(item.get("before")),
+                "优化后": _value_or_dash(item.get("after")),
+                "采纳指令数": _value_or_dash(item.get("accepted_directive_count")),
+                "采纳参数": "、".join(str(value) for value in parameters)
+                if isinstance(parameters, list) and parameters
+                else "-",
+                "系统证据声明": item.get("claim") or "-",
+            }
+        )
+    return rows
+
+
+def _render_contribution_evidence(scheduling: dict[str, Any]) -> None:
+    report = _section(scheduling, "agent_contribution_report")
+    if not isinstance(report, dict) or not report:
+        return
+    st.subheader("Agent 贡献证据")
+    rows = _build_contribution_rows(scheduling)
+    cols = st.columns(4)
+    cols[0].metric("初始方案", report.get("baseline_plan_id") or "-")
+    cols[1].metric("最终方案", report.get("final_plan_id") or "-")
+    structural_change = report.get("plan_structurally_changed")
+    cols[2].metric(
+        "结构是否变化",
+        "是" if structural_change is True else "否" if structural_change is False else "-",
+    )
+    cols[3].metric("直接有效 Agent 数", _value_or_dash(report.get("effective_agent_count")))
+    if rows:
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("贡献报告存在，但未包含逐 Agent contributions。")
+    st.caption(
+        "贡献状态只依据已记录的指令采纳和指标前后值；不展示或补造 Agent 提升百分比。"
+        f"联合结果：{report.get('joint_outcome') or '-'}。"
+        f"证据策略：{report.get('evidence_policy') or '-'}"
+    )
+
+
 def _render_llm_status(opinions: list[dict[str, Any]]) -> None:
-    st.subheader("7. LLM 调用状态与可信度说明")
+    st.subheader("LLM 调用状态与可信度说明")
     rows = []
     failed = []
     fallback = []
@@ -515,9 +1202,15 @@ def _scheduling_summary() -> dict[str, Any]:
     return scheduling if isinstance(scheduling, dict) else {}
 
 
+def _simulation_summary() -> dict[str, Any]:
+    result = get_last_full_run_result() or {}
+    simulation = result.get("simulation", {}) if isinstance(result, dict) else {}
+    return simulation if isinstance(simulation, dict) else {}
+
+
 def _judge_decision() -> dict[str, Any]:
     scheduling = _scheduling_summary()
-    judge = scheduling.get("judge_decision", {}) if isinstance(scheduling, dict) else {}
+    judge = _section(scheduling, "judge_decision")
     return judge if isinstance(judge, dict) else {}
 
 
@@ -534,6 +1227,14 @@ def _short_error(error: object, limit: int = 120) -> str:
         return ""
     text = str(error)
     return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _value_or_dash(value: object) -> object:
+    if value is None or value == "":
+        return "-"
+    if isinstance(value, float):
+        return round(value, 4)
+    return value
 
 
 def _evidence_summary(opinion: dict[str, Any]) -> str:

@@ -94,8 +94,215 @@ def test_simulation_sampling_preserves_late_event_frame():
             }
         )
     figure = make_simulation_animation_figure({"frames": frames})
-    assert len(figure.frames) <= 300
+    assert len(figure.frames) <= 120
     assert any(frame.name == "310" for frame in figure.frames)
+
+
+def test_lightweight_playback_focuses_one_robot_path_and_disables_full_redraw():
+    simulation = {
+        "frames": [
+            {
+                "time_step": 1,
+                "robot_states": [
+                    {"robot_id": "robot_001", "position": {"x": 1, "y": 1}, "status": "busy", "current_task_id": "t1", "next_target": {"x": 2, "y": 1}},
+                    {"robot_id": "robot_002", "position": {"x": 1, "y": 2}, "status": "busy", "current_task_id": "t2", "next_target": {"x": 2, "y": 2}},
+                ],
+                "task_states": [],
+                "active_events": [],
+            }
+        ]
+    }
+
+    figure = make_simulation_animation_figure(simulation)
+
+    assert figure.layout.meta["selected_robot_count"] == 1
+    assert len(figure.frames[0].data[3].x) == 3
+    assert figure.layout.updatemenus[0].buttons[0].args[1]["frame"]["redraw"] is False
+
+
+def test_advanced_all_paths_can_show_every_robot_without_changing_default():
+    simulation = {
+        "frames": [
+            {
+                "time_step": 1,
+                "robot_states": [
+                    {"robot_id": "robot_001", "position": {"x": 1, "y": 1}, "status": "busy", "current_task_id": "t1", "next_target": {"x": 2, "y": 1}},
+                    {"robot_id": "robot_002", "position": {"x": 1, "y": 2}, "status": "busy", "current_task_id": "t2", "next_target": {"x": 2, "y": 2}},
+                ],
+                "task_states": [],
+                "active_events": [],
+            }
+        ]
+    }
+
+    figure = make_simulation_animation_figure(
+        simulation,
+        layer_options={"lightweight_mode": False, "path_scope": "all", "show_all_paths": True},
+    )
+
+    assert figure.layout.meta["selected_robot_count"] == 2
+    assert figure.layout.meta["show_all_paths"] is True
+    assert len(figure.frames[0].data[3].x) == 6
+
+
+def test_sampling_preserves_late_robot_state_change():
+    frames = []
+    for time_step in range(200):
+        frames.append(
+            {
+                "time_step": time_step,
+                "robot_states": [
+                    {
+                        "robot_id": "robot_001",
+                        "position": {"x": time_step % 10, "y": 1},
+                        "status": "fault" if time_step == 190 else "busy",
+                        "current_task_id": "task_001",
+                        "battery": 80,
+                    }
+                ],
+                "task_states": [],
+                "active_events": [],
+            }
+        )
+
+    figure = make_simulation_animation_figure({"frames": frames})
+
+    assert any(frame.name == "190" for frame in figure.frames)
+
+
+def test_lightweight_sampling_hard_caps_frequent_state_changes():
+    frames = [
+        {
+            "time_step": time_step,
+            "robot_states": [
+                {
+                    "robot_id": "robot_001",
+                    "position": {"x": time_step % 10, "y": 1},
+                    "status": "busy",
+                    "current_task_id": f"task_{time_step}",
+                    "battery": 80,
+                }
+            ],
+            "task_states": [],
+            "active_events": [],
+        }
+        for time_step in range(200)
+    ]
+
+    figure = make_simulation_animation_figure({"frames": frames})
+
+    assert len(figure.frames) <= 120
+    assert figure.frames[0].name == "0"
+    assert figure.frames[-1].name == "199"
+
+
+def test_hidden_labels_remove_robot_text():
+    figure = make_simulation_animation_figure(
+        {
+            "frames": [
+                {
+                    "time_step": 1,
+                    "robot_states": [
+                        {
+                            "robot_id": "robot_001",
+                            "position": {"x": 1, "y": 1},
+                            "status": "busy",
+                            "current_task_id": "task_001",
+                        }
+                    ],
+                    "task_states": [],
+                    "active_events": [],
+                }
+            ]
+        },
+        layer_options={"show_labels": False},
+    )
+
+    robot_trace = figure.frames[0].data[0]
+    assert robot_trace.mode == "markers"
+    assert robot_trace.text is None
+
+
+def test_replan_path_highlight_and_history_never_reveal_future():
+    simulation = {
+        "frames": [
+            {
+                "time_step": 0,
+                "plan_id": "plan_a",
+                "robot_states": [
+                    {
+                        "robot_id": "robot_001",
+                        "position": {"x": 0, "y": 0},
+                        "status": "busy",
+                        "current_task_id": "task_001",
+                        "next_target": {"x": 1, "y": 0},
+                    }
+                ],
+                "task_states": [],
+                "active_events": [],
+            },
+            {
+                "time_step": 1,
+                "plan_id": "plan_b",
+                "robot_states": [
+                    {
+                        "robot_id": "robot_001",
+                        "position": {"x": 1, "y": 0},
+                        "status": "busy",
+                        "current_task_id": "task_001",
+                        "next_target": {"x": 1, "y": 1},
+                    }
+                ],
+                "task_states": [],
+                "active_events": [],
+            },
+            {
+                "time_step": 2,
+                "plan_id": "plan_b",
+                "robot_states": [
+                    {
+                        "robot_id": "robot_001",
+                        "position": {"x": 1, "y": 1},
+                        "status": "busy",
+                        "current_task_id": "task_001",
+                        "next_target": {"x": 2, "y": 1},
+                    }
+                ],
+                "task_states": [],
+                "active_events": [],
+            },
+        ],
+        "replan_triggers": [
+            {
+                "time_step": 1,
+                "event_id": "event_1",
+                "reason": "blocked aisle",
+                "affected_robot_ids": ["robot_001"],
+            }
+        ],
+        "replan_results": [
+            {
+                "success": True,
+                "old_plan_id": "plan_a",
+                "new_plan_id": "plan_b",
+                "metadata": {
+                    "time_step": 1,
+                    "event_id": "event_1",
+                    "execution_plan_applied": True,
+                },
+            }
+        ],
+    }
+
+    figure = make_simulation_animation_figure(
+        simulation,
+        layer_options={"show_history_paths": True},
+    )
+
+    assert figure.frames[1].data[3].line.color == "#f97316"
+    assert figure.frames[1].data[3].line.dash == "dash"
+    assert len(figure.frames[0].data[-1].x) == 0
+    assert len(figure.frames[1].data[-1].x) > 0
 
 
 def test_warehouse_map_uses_block_shapes_and_auto_viewport():

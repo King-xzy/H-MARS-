@@ -15,10 +15,12 @@ DEFAULT_LAYER_OPTIONS: dict[str, Any] = {
     "show_chargers": True, "show_workstations": True, "show_delivery": True,
     "show_charging_zones": True, "show_congestion": False,
     "show_narrow_aisles": False, "show_tasks": False, "show_paths": False,
-    "show_history_paths": True, "show_current_path": True,
+    "show_history_paths": False, "show_current_path": True,
     "show_next_targets": True, "show_all_paths": False,
     "show_events": True, "show_replans": True, "show_labels": True,
     "show_all_labels": False, "selected_robot_id": None,
+    "selected_robot_ids": [], "path_scope": "active",
+    "lightweight_mode": True, "max_animation_frames": 120,
 }
 
 
@@ -46,31 +48,38 @@ def make_warehouse_map_figure(summary: dict[str, Any], layer_options: dict[str, 
 def make_simulation_animation_figure(
     simulation: dict[str, Any], layer_options: dict[str, Any] | None = None,
     frame_duration_ms: int = 600, warehouse_summary: dict[str, Any] | None = None,
+    normalized_frames: list[dict[str, Any]] | None = None,
 ) -> go.Figure:
     """Render an event-preserving digital-twin playback."""
     options = _options(layer_options)
-    all_frames = normalize_simulation_frames(simulation)
+    all_frames = normalized_frames if normalized_frames is not None else normalize_simulation_frames(simulation)
     fig = go.Figure()
     if not all_frames:
         fig.add_annotation(text="当前仿真结果没有逐时间步 frames。", x=.5, y=.5, showarrow=False)
         fig.update_xaxes(visible=False); fig.update_yaxes(visible=False)
         return fig
-    frames = _sample_frames(all_frames, 300)
+    maximum = max(20, _positive_int(options.get("max_animation_frames"), 120))
+    frames = _sample_frames(all_frames, maximum)
     viewport = _warehouse_viewport(warehouse_summary) if warehouse_summary else _frames_viewport(frames)
     if warehouse_summary:
         _add_warehouse_layers(fig, warehouse_summary, options, viewport, include_robots=False)
+        if options.get("lightweight_mode", True):
+            for trace in fig.data:
+                trace.showlegend = False
     start = len(fig.data)
-    dynamic = _dynamic_traces(frames[0], options)
+    dynamic = _dynamic_traces(frames[0], options, frames[:1])
     fig.add_traces(dynamic)
     indices = list(range(start, start + len(dynamic)))
-    _add_path_history(fig, frames, options)
     fig.frames = [
-        go.Frame(name=str(frame["time_step"]), data=_dynamic_traces(frame, options), traces=indices,
+        go.Frame(
+            name=str(frame["time_step"]),
+            data=_dynamic_traces(frame, options, frames[:index + 1]),
+            traces=indices,
                  layout=go.Layout(title={"text": _simulation_title(frame)}))
-        for frame in frames
+        for index, frame in enumerate(frames)
     ]
     steps = [{
-        "args": [[str(frame["time_step"])], {"frame": {"duration": 0, "redraw": True}, "mode": "immediate"}],
+        "args": [[str(frame["time_step"])], {"frame": {"duration": 0, "redraw": False}, "mode": "immediate"}],
         "label": str(frame["time_step"]), "method": "animate",
     } for frame in frames]
     _style_map(fig, _simulation_title(frames[0]), viewport)
@@ -81,6 +90,16 @@ def make_simulation_animation_figure(
             {"label": "暂停", "method": "animate", "args": [[None], {"frame": {"duration": 0, "redraw": False}, "mode": "immediate"}]},
         ]}],
         sliders=[{"active": 0, "currentvalue": {"prefix": "时间步："}, "pad": {"t": 52}, "steps": steps}],
+        meta={
+            "source_frame_count": len(all_frames),
+            "rendered_frame_count": len(frames),
+            "static_trace_count": len(fig.data),
+            "dynamic_trace_count": len(dynamic),
+            "frame_trace_count": len(frames) * len(dynamic),
+            "selected_robot_count": len(_path_robot_ids(frames[0], options)),
+            "show_all_paths": options.get("path_scope") == "all" or bool(options.get("show_all_paths")),
+            "lightweight_mode": bool(options.get("lightweight_mode")),
+        },
     )
     if len(frames) < len(all_frames):
         fig.add_annotation(
@@ -226,46 +245,160 @@ def _add_task_targets(fig: go.Figure, orders: list[dict[str, Any]], show_text: b
     _point_layer(fig, delivery, "任务交付目标", "#16a34a", "diamond-open", 11, prefix="T", show_text=show_text)
 
 
-def _dynamic_traces(frame: dict[str, Any], options: dict[str, Any]) -> list[go.Scatter]:
+def _dynamic_traces(
+    frame: dict[str, Any],
+    options: dict[str, Any],
+    history_frames: list[dict[str, Any]] | None = None,
+) -> list[go.Scatter]:
     robots = frame.get("robots", []) if options["show_robots"] else []
     event_robot_ids = {str(rid) for event in frame.get("active_events", []) if isinstance(event, dict) for rid in event.get("affected_robot_ids", [])}
-    selected = str(options.get("selected_robot_id") or "")
+    path_robot_ids = set(_path_robot_ids(frame, options))
+    selected_robot_ids = _selected_robot_ids(options)
+    show_robot_labels = bool(options.get("show_labels", True))
     rx, ry, labels, hover, colors, symbols, sizes, borders = [], [], [], [], [], [], [], []
     for robot in robots:
         if robot.get("x") is None or robot.get("y") is None: continue
         robot_id = str(robot.get("robot_id")); status = str(robot.get("status", "")).lower()
-        important = robot_id in event_robot_ids or robot_id == selected or status in {"busy", "moving", "fault", "blocked"}
-        rx.append(robot["x"]); ry.append(robot["y"]); labels.append(_short_robot(robot_id) if important or options["show_all_labels"] else "")
+        important = robot_id in event_robot_ids or robot_id in selected_robot_ids or robot_id in path_robot_ids
+        rx.append(robot["x"]); ry.append(robot["y"]); labels.append(
+            _short_robot(robot_id)
+            if show_robot_labels and (important or options["show_all_labels"])
+            else ""
+        )
         hover.append(f"robot_id: {robot_id}<br>status: {robot.get('status')}<br>task: {robot.get('task_id') or '-'}<br>phase: {_task_phase(robot.get('task_phase'))}<br>battery: {robot.get('battery')}<br>next: {_target(robot.get('next_target'))}<br>plan_id: {frame.get('plan_id')}")
         fault = robot.get("blocked") or status == "fault"; colors.append(_robot_color(robot)); symbols.append("x" if fault else "triangle-up" if status in {"busy", "moving"} else "circle"); sizes.append(23 if important else 17); borders.append("#dc2626" if fault or robot_id in event_robot_ids else "white")
     events = _event_points(frame) if options["show_events"] else ([], [], [], [])
     replans = _replan_points(frame) if options["show_replans"] else ([], [], [], [])
-    pickup, delivery = _task_points(frame); affected = (events[0], events[1], [f"受影响区域<br>{item}" for item in events[3]])
-    return [
-        go.Scatter(x=rx, y=ry, mode="markers+text", name="机器人", text=labels, textposition=_label_positions(len(rx)), customdata=hover, hovertemplate="%{customdata}<extra></extra>", marker={"size": sizes, "color": colors, "symbol": symbols, "line": {"width": 2.5, "color": borders}}),
-        go.Scatter(x=events[0], y=events[1], mode="markers+text", name="异常事件", text=events[2], textposition="top center", hovertext=events[3], hoverinfo="text", marker={"size": 25, "color": "#ef4444", "symbol": "star", "line": {"width": 2, "color": "#7f1d1d"}}),
-        go.Scatter(x=replans[0], y=replans[1], mode="markers+text", name="重规划", text=replans[2], textposition="bottom center", hovertext=replans[3], hoverinfo="text", marker={"size": 25, "color": "#f97316", "symbol": "diamond-open", "line": {"width": 3, "color": "#9a3412"}}),
-        _current_path_trace(robots, options),
+    path_robots = [robot for robot in robots if str(robot.get("robot_id")) in path_robot_ids]
+    pickup, delivery = _task_points(frame, options, path_robots); affected = (events[0], events[1], [f"受影响区域<br>{item}" for item in events[3]])
+    show_event_text = options.get("show_labels", True) and not options.get("lightweight_mode", True)
+    traces = [
+        go.Scatter(x=rx, y=ry, mode="markers+text" if show_robot_labels else "markers", name="机器人", text=labels if show_robot_labels else None, textposition=_label_positions(len(rx)), customdata=hover, hovertemplate="%{customdata}<extra></extra>", marker={"size": sizes, "color": colors, "symbol": symbols, "line": {"width": 2.5, "color": borders}}),
+        go.Scatter(x=events[0], y=events[1], mode="markers+text" if show_event_text else "markers", name="异常事件", text=events[2] if show_event_text else None, textposition="top center", hovertext=events[3], hoverinfo="text", marker={"size": 22, "color": "#dc2626", "symbol": "star", "line": {"width": 1.5, "color": "#7f1d1d"}}),
+        go.Scatter(x=replans[0], y=replans[1], mode="markers+text" if show_event_text else "markers", name="重规划", text=replans[2] if show_event_text else None, textposition="bottom center", hovertext=replans[3], hoverinfo="text", marker={"size": 20, "color": "#f97316", "symbol": "diamond-open", "line": {"width": 2, "color": "#9a3412"}}),
+        _current_path_trace(path_robots, options, frame),
         go.Scatter(x=pickup[0], y=pickup[1], mode="markers", name="当前取货点", marker={"size": 11, "symbol": "square-open", "color": "#0284c7", "line": {"width": 2}}, hovertext=pickup[2], hoverinfo="text"),
         go.Scatter(x=delivery[0], y=delivery[1], mode="markers", name="当前交付点", marker={"size": 12, "symbol": "diamond-open", "color": "#16a34a", "line": {"width": 2}}, hovertext=delivery[2], hoverinfo="text"),
-        go.Scatter(x=affected[0], y=affected[1], mode="markers", name="事件影响区", marker={"size": 48, "color": "#ef4444", "opacity": .16, "line": {"width": 2, "color": "#ef4444"}}, hovertext=affected[2], hoverinfo="text"),
+        go.Scatter(x=affected[0], y=affected[1], mode="markers", name="事件影响区", showlegend=False, marker={"size": 42, "color": "#ef4444", "opacity": .13, "line": {"width": 1, "color": "#ef4444"}}, hoverinfo="skip"),
     ]
+    if options.get("show_history_paths"):
+        traces.extend(_rolling_history_traces(history_frames or [frame], options))
+    return traces
 
 
-def _current_path_trace(robots: list[dict[str, Any]], options: dict[str, Any]) -> go.Scatter:
+def _current_path_trace(
+    robots: list[dict[str, Any]],
+    options: dict[str, Any],
+    frame: dict[str, Any] | None = None,
+) -> go.Scatter:
     xs, ys, hover = [], [], []
+    frame = frame or {}
+    replan_result = frame.get("active_replan_result") or {}
+    replan_highlight = bool(
+        frame.get("replan_triggered")
+        and isinstance(replan_result, dict)
+        and replan_result.get("success")
+        and not replan_result.get("skipped")
+    )
     if options["show_next_targets"] or options["show_current_path"]:
         for robot in robots:
             target = robot.get("next_target")
             if not isinstance(target, dict) or target.get("x") is None or target.get("y") is None: continue
-            xs.extend([robot.get("x"), target["x"], None]); ys.extend([robot.get("y"), target["y"], None]); label = f"{_short_robot(str(robot.get('robot_id')))} → {_target(target)}"; hover.extend([label, label, ""])
-    return go.Scatter(x=xs, y=ys, mode="lines+markers", name="当前执行路径", line={"width": 3, "color": "#0f766e"}, marker={"size": 8, "symbol": "diamond", "color": "#0f766e"}, customdata=hover, hovertemplate="%{customdata}<extra></extra>")
+            xs.extend([robot.get("x"), target["x"], None]); ys.extend([robot.get("y"), target["y"], None]); label = f"{_short_robot(str(robot.get('robot_id')))} → {_target(target)}"
+            if replan_highlight:
+                label += (
+                    f"<br>replan: {replan_result.get('old_plan_id', '-')} "
+                    f"-> {replan_result.get('new_plan_id', '-')}"
+                )
+            hover.extend([label, label, ""])
+    if options["show_current_path"]:
+        mode = "lines+markers" if options["show_next_targets"] else "lines"
+    else:
+        mode = "markers"
+        xs = [xs[index] for index in range(1, len(xs), 3)]
+        ys = [ys[index] for index in range(1, len(ys), 3)]
+        hover = [hover[index] for index in range(1, len(hover), 3)]
+    color = "#f97316" if replan_highlight else "#0f766e"
+    return go.Scatter(
+        x=xs,
+        y=ys,
+        mode=mode,
+        name="重规划后当前路径" if replan_highlight else "当前执行路径",
+        line={"width": 2.5, "color": color, "dash": "dash" if replan_highlight else "solid"},
+        marker={"size": 7, "symbol": "diamond", "color": color},
+        customdata=hover,
+        hovertemplate="%{customdata}<extra></extra>",
+    )
 
 
-def _task_points(frame: dict[str, Any]):
+def _rolling_history_traces(
+    frames: list[dict[str, Any]],
+    options: dict[str, Any],
+) -> list[go.Scatter]:
+    """Build bounded past-only trails so animation never reveals future routes."""
+
+    paths = _paths(frames)
+    selected = (
+        set(_path_robot_ids(frames[-1], options))
+        if frames and options.get("path_scope") != "all" and not options.get("show_all_paths")
+        else set(paths)
+    )
+    grouped: dict[bool, tuple[list[Any], list[Any], list[Any]]] = {
+        False: ([], [], []),
+        True: ([], [], []),
+    }
+    for robot_id, full_points in paths.items():
+        if robot_id not in selected or len(full_points) < 2:
+            continue
+        initial_plan = full_points[0][4]
+        points = full_points[-40:]
+        for segment in _path_segments(points):
+            replanned = segment[-1][4] != initial_plan
+            xs, ys, history_hover = grouped[replanned]
+            xs.extend([point[1] for point in segment] + [None])
+            ys.extend([point[2] for point in segment] + [None])
+            history_hover.extend(
+                [
+                    f"{robot_id}<br>t={point[0]}<br>plan_id={point[4]}<br>task={point[3] or '-'}"
+                    for point in segment
+                ]
+                + [""]
+            )
+    traces = []
+    for replanned, name, color, width, dash, opacity in [
+        (False, "历史路径参考", "#94a3b8", 1.0, "dot", .22),
+        (True, "重规划新路径", "#f97316", 2.0, "dash", .72),
+    ]:
+        xs, ys, history_hover = grouped[replanned]
+        traces.append(
+            go.Scatter(
+                x=xs,
+                y=ys,
+                mode="lines",
+                name=name,
+                legendgroup="replanned_paths" if replanned else "history_paths",
+                line={"width": width, "dash": dash, "color": color},
+                opacity=opacity,
+                customdata=history_hover,
+                hovertemplate="%{customdata}<extra></extra>" if replanned else None,
+                hoverinfo=None if replanned else "skip",
+            )
+        )
+    return traces
+
+
+def _task_points(frame: dict[str, Any], options: dict[str, Any], path_robots: list[dict[str, Any]]):
     pickup = ([], [], []); delivery = ([], [], [])
+    if not options.get("show_next_targets", True):
+        return pickup, delivery
+    robot_ids = {str(robot.get("robot_id")) for robot in path_robots}
+    task_ids = {str(robot.get("task_id")) for robot in path_robots if robot.get("task_id")}
     for task in frame.get("task_states", []):
         if str(task.get("status", "")).lower() in {"completed", "failed"}: continue
+        if options.get("lightweight_mode", True) and options.get("path_scope") != "all":
+            assigned = str(task.get("assigned_robot_id") or task.get("robot_id") or "")
+            if assigned not in robot_ids and str(task.get("task_id")) not in task_ids:
+                continue
         for target, key, label in [(pickup, "pickup_location", "取货"), (delivery, "delivery_location", "交付")]:
             pos = task.get(key)
             if isinstance(pos, dict) and pos.get("x") is not None and pos.get("y") is not None:
@@ -275,7 +408,28 @@ def _task_points(frame: dict[str, Any]):
 
 def _add_path_history(fig: go.Figure, frames: list[dict[str, Any]], options: dict[str, Any]) -> None:
     if not (options["show_paths"] or options["show_history_paths"] or options["show_all_paths"]): return
-    for robot_id, points in _paths(frames).items(): _add_path_segments(fig, robot_id, points, False)
+    paths = _paths(frames)
+    selected = set(_path_robot_ids(frames[0], options)) if frames and options.get("path_scope") != "all" and not options.get("show_all_paths") else set(paths)
+    grouped: dict[bool, tuple[list[Any], list[Any], list[Any]]] = {
+        False: ([], [], []), True: ([], [], []),
+    }
+    for robot_id, points in paths.items():
+        if robot_id not in selected or len(points) < 2:
+            continue
+        initial_plan = points[0][4]
+        for segment in _path_segments(points):
+            replanned = segment[-1][4] != initial_plan
+            xs, ys, hover = grouped[replanned]
+            xs.extend([p[1] for p in segment] + [None])
+            ys.extend([p[2] for p in segment] + [None])
+            hover.extend([f"{robot_id}<br>t={p[0]}<br>plan_id={p[4]}<br>task={p[3] or '-'}" for p in segment] + [""])
+    for replanned, name, color, width, dash, opacity in [
+        (False, "历史路径参考", "#94a3b8", 1.0, "dot", .22),
+        (True, "重规划新路径", "#f97316", 2.0, "dash", .72),
+    ]:
+        xs, ys, hover = grouped[replanned]
+        if xs:
+            fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", name=name, legendgroup="replanned_paths" if replanned else "history_paths", line={"width": width, "dash": dash, "color": color}, opacity=opacity, customdata=hover, hovertemplate="%{customdata}<extra></extra>" if replanned else None, hoverinfo=None if replanned else "skip"))
 
 
 def _paths(frames: list[dict[str, Any]]) -> dict[str, list[tuple[int, float, float, str | None, str | None]]]:
@@ -288,13 +442,20 @@ def _paths(frames: list[dict[str, Any]]) -> dict[str, list[tuple[int, float, flo
 
 def _add_path_segments(fig: go.Figure, robot_id: str, points: list[tuple[int, float, float, str | None, str | None]], show_legend: bool) -> None:
     if len(points) < 2: return
-    initial_plan = points[0][4]; segments = [[points[0]]]
-    for point in points[1:]:
-        if point[4] != segments[-1][-1][4]: segments.append([segments[-1][-1], point])
-        else: segments[-1].append(point)
-    for index, segment in enumerate(segments):
+    initial_plan = points[0][4]
+    for index, segment in enumerate(_path_segments(points)):
         replanned = segment[-1][4] != initial_plan
-        fig.add_trace(go.Scatter(x=[p[1] for p in segment], y=[p[2] for p in segment], mode="lines", name=f"{_short_robot(robot_id)} {'重规划路径' if replanned else '历史路径'}", legendgroup="replanned_paths" if replanned else "history_paths", showlegend=show_legend and index == 0, line={"width": 3 if replanned else 1.4, "dash": "dash" if replanned else "solid", "color": "#f97316" if replanned else "#94a3b8"}, opacity=.92 if replanned else .32, hovertext=[f"{robot_id}<br>t={p[0]}<br>plan_id={p[4]}<br>task={p[3] or '-'}" for p in segment], hoverinfo="text"))
+        fig.add_trace(go.Scatter(x=[p[1] for p in segment], y=[p[2] for p in segment], mode="lines", name=f"{_short_robot(robot_id)} {'重规划路径' if replanned else '历史路径'}", legendgroup="replanned_paths" if replanned else "history_paths", showlegend=show_legend and index == 0, line={"width": 2.2 if replanned else 1.1, "dash": "dash" if replanned else "dot", "color": "#f97316" if replanned else "#94a3b8"}, opacity=.78 if replanned else .28, hovertext=[f"{robot_id}<br>t={p[0]}<br>plan_id={p[4]}<br>task={p[3] or '-'}" for p in segment], hoverinfo="text"))
+
+
+def _path_segments(points: list[tuple[int, float, float, str | None, str | None]]) -> list[list[tuple[int, float, float, str | None, str | None]]]:
+    segments = [[points[0]]]
+    for point in points[1:]:
+        if point[4] != segments[-1][-1][4]:
+            segments.append([segments[-1][-1], point])
+        else:
+            segments[-1].append(point)
+    return segments
 
 
 def _add_event_replan_points(fig: go.Figure, frames: list[dict[str, Any]]) -> None:
@@ -387,19 +548,100 @@ def _path_viewport(paths):
 
 def _sample_frames(frames, maximum):
     if len(frames) <= maximum: return frames
-    critical = {0, len(frames)-1}; previous_completed = previous_failed = ()
+    required = {0, len(frames)-1}
+    task_changes: set[int] = set()
+    robot_changes: set[int] = set()
+    previous_completed = previous_failed = previous_robot_state = ()
     for index, frame in enumerate(frames):
         completed = tuple(sorted(map(str, frame.get("completed_tasks", [])))); failed = tuple(sorted(map(str, frame.get("failed_tasks", []))))
-        if frame.get("active_events") or frame.get("replan_triggered") or completed != previous_completed or failed != previous_failed: critical.add(index)
-        previous_completed, previous_failed = completed, failed
-    selected = set(critical); stride = max(1, len(frames)//max(maximum-len(selected), 1)); selected.update(range(0, len(frames), stride))
-    if len(selected) > maximum:
-        removable = [i for i in sorted(selected) if i not in critical]
-        for i in removable[:len(selected)-maximum]: selected.discard(i)
+        robot_state = tuple(sorted(
+            (
+                str(robot.get("robot_id")), str(robot.get("status")), str(robot.get("task_id")),
+                str(robot.get("task_phase")), bool(robot.get("blocked")), bool(robot.get("task_replanned")),
+            )
+            for robot in frame.get("robots", [])
+            if isinstance(robot, dict)
+        ))
+        if frame.get("active_events") or frame.get("replan_triggered"):
+            required.add(index)
+        if completed != previous_completed or failed != previous_failed:
+            task_changes.add(index)
+        if robot_state != previous_robot_state:
+            robot_changes.add(index)
+        previous_completed, previous_failed, previous_robot_state = completed, failed, robot_state
+    target = min(
+        maximum,
+        max(len(required), maximum if maximum <= 40 else round(maximum * .92)),
+    )
+    selected = set(_evenly_pick(sorted(required), min(target, len(required))))
+    for priority_group in (task_changes, robot_changes, set(range(len(frames)))):
+        remaining = target - len(selected)
+        if remaining <= 0:
+            break
+        candidates = sorted(priority_group - selected)
+        selected.update(_evenly_pick(candidates, min(remaining, len(candidates))))
     return [frames[index] for index in sorted(selected)]
 
 
-def _play_button(label, duration): return {"label": label, "method": "animate", "args": [None, {"frame": {"duration": duration, "redraw": True}, "fromcurrent": True, "transition": {"duration": min(100, duration//3)}}]}
+def _evenly_pick(indices: list[int], count: int) -> list[int]:
+    if count <= 0 or not indices:
+        return []
+    if count >= len(indices):
+        return indices
+    if count == 1:
+        return [indices[0]]
+    positions = {
+        round(step * (len(indices) - 1) / (count - 1))
+        for step in range(count)
+    }
+    return [indices[position] for position in sorted(positions)]
+
+
+def _play_button(label, duration): return {"label": label, "method": "animate", "args": [None, {"frame": {"duration": duration, "redraw": False}, "fromcurrent": True, "transition": {"duration": min(100, duration//3)}}]}
+
+
+def _path_robot_ids(frame: dict[str, Any], options: dict[str, Any]) -> list[str]:
+    robots = [robot for robot in frame.get("robots", []) if isinstance(robot, dict) and robot.get("robot_id")]
+    all_ids = [str(robot.get("robot_id")) for robot in robots]
+    selected = [robot_id for robot_id in _selected_robot_ids(options) if robot_id in all_ids]
+    event_ids = []
+    for event in frame.get("active_events", []):
+        if not isinstance(event, dict):
+            continue
+        for robot_id in event.get("affected_robot_ids", []):
+            value = str(robot_id)
+            if value in all_ids and value not in event_ids:
+                event_ids.append(value)
+    active_ids = [
+        str(robot.get("robot_id"))
+        for robot in robots
+        if robot.get("task_id") or str(robot.get("status", "")).lower() in {"busy", "moving", "executing", "charging", "fault", "blocked"}
+    ]
+    scope = str(options.get("path_scope") or "active")
+    if scope == "all" or options.get("show_all_paths"):
+        return all_ids
+    if scope == "selected":
+        return selected or event_ids[:1] or active_ids[:1] or all_ids[:1]
+    if scope == "event":
+        return event_ids or selected[:1] or active_ids[:1] or all_ids[:1]
+    return event_ids or selected[:1] or active_ids[:1] or all_ids[:1]
+
+
+def _selected_robot_ids(options: dict[str, Any]) -> list[str]:
+    values = options.get("selected_robot_ids")
+    selected = [str(value) for value in values if value] if isinstance(values, (list, tuple, set)) else []
+    single = options.get("selected_robot_id")
+    if single and str(single) not in selected:
+        selected.append(str(single))
+    return selected
+
+
+def _positive_int(value: Any, default: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
 
 
 def _simulation_title(frame):
