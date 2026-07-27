@@ -90,6 +90,17 @@ class JudgeAgent(BaseAgent):
             decision.setdefault("key_risks", []).append("critical safety or rule risk present")
             decision["reason"] = f"{decision.get('reason', '')} Critical rule or traffic risk is present.".strip()
         state["judge_decision"] = decision
+        state.setdefault("metadata", {})["judge_selected_candidate_id"] = best_plan.plan_id
+        debate = state.get("a2a_debate")
+        if isinstance(debate, dict):
+            debate.update(
+                {
+                    "status": "judge_resolved",
+                    "judge_round": 3,
+                    "judge_selected_candidate_id": best_plan.plan_id,
+                }
+            )
+            state["metadata"]["a2a_debate"] = debate
         self.record_llm_analysis(state, "judge_llm_analysis", {**analysis, "decision": decision})
         payload = A2AMessagePayload(
             objective="global_game_balance",

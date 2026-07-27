@@ -33,6 +33,11 @@ class HMARSGraphState(TypedDict, total=False):
     judge_decision: dict[str, Any]
     report_markdown: str | None
     initial_best_plan: dict[str, Any] | None
+    initial_candidate_plan_ids: list[str]
+    initial_candidate_plans: list[dict[str, Any]]
+    judge_selected_candidate_id: str | None
+    adopted_optimized_plan_id: str | None
+    final_executed_plan_id: str | None
     algorithmic_best_plan: dict[str, Any] | None
     agent_contribution_report: dict[str, Any]
     plan_quality_gate: dict[str, Any]
@@ -60,11 +65,15 @@ class HMARSGraphState(TypedDict, total=False):
     metadata: dict[str, Any]
 
 
-def create_initial_state(data_dir: str, user_goal: str) -> HMARSGraphState:
+def create_initial_state(
+    data_dir: str,
+    user_goal: str,
+    run_id: str | None = None,
+) -> HMARSGraphState:
     """Create a JSON-serializable initial graph state."""
 
     return HMARSGraphState(
-        run_id=str(uuid.uuid4()),
+        run_id=str(run_id or uuid.uuid4()),
         user_goal=user_goal,
         data_dir=data_dir,
         current_step="initialized",
@@ -85,6 +94,11 @@ def create_initial_state(data_dir: str, user_goal: str) -> HMARSGraphState:
         judge_decision={},
         report_markdown=None,
         initial_best_plan=None,
+        initial_candidate_plan_ids=[],
+        initial_candidate_plans=[],
+        judge_selected_candidate_id=None,
+        adopted_optimized_plan_id=None,
+        final_executed_plan_id=None,
         algorithmic_best_plan=None,
         agent_contribution_report={},
         plan_quality_gate={},

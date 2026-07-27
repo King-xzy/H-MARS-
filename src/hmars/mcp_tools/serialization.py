@@ -8,6 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
 from hmars.mcp_tools.schemas import ToolCallLog
 from hmars.utils.time_utils import utc_now_str
 
@@ -50,7 +51,7 @@ def summarize_payload(payload: dict[str, Any], max_items: int = 5) -> dict[str, 
 def save_tool_logs(logs: list[ToolCallLog], output_dir: str = "outputs/agent_traces") -> str:
     """Save tool call logs to a JSON file and return its path."""
 
-    target_dir = Path(output_dir)
+    target_dir = resolve_output_path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     output_path = target_dir / f"tool_calls_{timestamp}.json"

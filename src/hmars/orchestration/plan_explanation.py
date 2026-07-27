@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
 from hmars.rag.serialization import to_jsonable
 from hmars.utils.time_utils import utc_now_str
 
@@ -104,11 +105,10 @@ def build_final_plan_explanation(state: dict[str, Any]) -> dict[str, Any]:
 
 
 def save_final_plan_explanation(explanation: dict[str, Any], output_dir: str = "outputs/schedules") -> str:
-    target_dir = Path(output_dir)
+    target_dir = resolve_output_path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     path = target_dir / f"final_plan_explanation_{timestamp}.json"
     payload = {**explanation, "path": str(path)}
     path.write_text(json.dumps(to_jsonable(payload), ensure_ascii=False, indent=2), encoding="utf-8")
     return str(path)
-

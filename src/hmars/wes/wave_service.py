@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from hmars.core.models import Task, TaskWave, WarehouseState
+from hmars.core.output_paths import resolve_output_path
 from hmars.utils.time_utils import utc_now_str
 from hmars.wes.task_builder import TaskBuilder, build_task_summary
 from hmars.wes.wave_planner import WavePlanner, WavePlanningConfig
@@ -50,7 +51,7 @@ class WESService:
 def save_wes_result(result: dict[str, Any], output_dir: str = "outputs/schedules") -> str:
     """Save WES result as JSON and return the generated file path."""
 
-    target_dir = Path(output_dir)
+    target_dir = resolve_output_path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     output_path = target_dir / f"wes_result_{timestamp}.json"

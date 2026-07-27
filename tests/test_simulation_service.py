@@ -1,5 +1,6 @@
 """Tests for SimulationService."""
 
+import json
 from pathlib import Path
 
 from hmars.algorithms.path_planning_service import PathPlanningService
@@ -19,8 +20,20 @@ def test_simulation_service_run_and_save(tmp_path) -> None:
 
     assert result.frames
     assert "completed_task_count" in result.metrics
+    assert "runtime_collision_events" in result.runtime_conflict_report
+    assert result.quality_report["collision_count_deprecated"] is True
+    assert result.quality_report["collision_count"] == (
+        result.runtime_conflict_report["runtime_collision_events"]
+        + result.runtime_conflict_report["edge_swap_events"]
+    )
+    assert result.task_metrics["simulated_tasks"] == len(result.frames[-1].task_states)
+    assert "deadline_satisfaction_normalized" in result.deadline_metrics
+    assert "robots_below_warning_threshold" in result.energy_metrics
     assert result.report
     assert Path(saved).exists()
+    payload = json.loads(Path(saved).read_text(encoding="utf-8"))
+    assert payload["runtime_conflict_report"]["collision_count_deprecated"] is True
+    assert payload["task_metrics"] == result.task_metrics
 
 
 def test_simulation_records_skipped_replan_when_limit_reached() -> None:

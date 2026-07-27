@@ -6,7 +6,10 @@ from hmars.orchestration.graph_runner import HMARSLangGraphRunner
 
 
 def test_langgraph_final_state_contains_all_agent_llm_analysis():
-    final_state = HMARSLangGraphRunner().run()
+    final_state = HMARSLangGraphRunner(
+        use_real_llm_if_available=False,
+        llm_execution_mode="mock",
+    ).run()
     expected_fields = [
         "dispatcher_llm_analysis",
         "order_priority_llm_analysis",

@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 import time
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from hmars.core.enums import EventType, OrderStatus, OrderType, TaskStatus
 from hmars.core.models import Order, ReplanResult, SchedulePlan, WarehouseState
@@ -14,6 +14,7 @@ from hmars.simulation.event_injector import EventInjector
 from hmars.simulation.execution_engine import ExecutionEngine
 from hmars.simulation.replan_service import ReplanService
 from hmars.simulation.quality import SimulationQualityGate, build_simulation_quality_report
+from hmars.simulation.runtime_conflicts import RuntimeConflictAnalyzer
 from hmars.simulation.runtime_state import RuntimeStateBuilder, RuntimeStateStore
 from hmars.simulation.schemas import RuntimeTaskState, SimulationRunResult
 from hmars.simulation.simulation_clock import SimulationClock
@@ -145,6 +146,24 @@ class SimulationService:
                 "replan_time_seconds": round(replan_time_seconds, 4),
             }
         )
+        runtime_conflict_report = RuntimeConflictAnalyzer(
+            runtime_state.warehouse_map,
+            runtime_state.chargers,
+        ).analyze(frames)
+        conflict_payload = runtime_conflict_report.to_dict()
+        metrics.update(
+            {
+                "runtime_collision_events": conflict_payload["runtime_collision_events"],
+                "edge_swap_events": conflict_payload["edge_swap_events"],
+                "shared_resource_waits": conflict_payload["shared_resource_waits"],
+                "congestion_exposure_samples": conflict_payload["congestion_exposure_samples"],
+                "proximity_warnings": conflict_payload["proximity_warnings"],
+                "duplicate_frame_samples_removed": conflict_payload["duplicate_frame_samples_removed"],
+                "legacy_collision_sample_count": conflict_payload["legacy_collision_sample_count"],
+                "collision_count": conflict_payload["collision_count"],
+                "collision_count_deprecated": True,
+            }
+        )
         completed = [task.task_id for task in runtime_store.tasks.values() if task.status == TaskStatus.COMPLETED]
         failed = [task.task_id for task in runtime_store.tasks.values() if task.status == TaskStatus.FAILED]
         result = SimulationRunResult(
@@ -158,20 +177,26 @@ class SimulationService:
             completed_tasks=completed,
             failed_tasks=failed,
             metrics=metrics,
+            task_metrics=dict(metrics.get("task_metrics", {})),
+            deadline_metrics=dict(metrics.get("deadline_metrics", {})),
+            energy_metrics=dict(metrics.get("energy_metrics", {})),
+            runtime_conflict_report=conflict_payload,
         )
         quality_report = build_simulation_quality_report(
             frames,
-            sum(item.success for item in replans),
+            sum(
+                bool(
+                    item.success
+                    and isinstance(item.metadata, dict)
+                    and item.metadata.get("execution_plan_applied") is True
+                )
+                for item in replans
+            ),
             len(replans),
+            runtime_conflict_report,
+            metrics,
         )
-        result.quality_report = {
-            "actual_completion": quality_report.actual_completion,
-            "deadline_delay": quality_report.deadline_delay,
-            "collision_count": quality_report.collision_count,
-            "waiting_time": quality_report.waiting_time,
-            "energy_failure": quality_report.energy_failure,
-            "replan_success": quality_report.replan_success,
-        }
+        result.quality_report = asdict(quality_report)
         result.quality_gate = SimulationQualityGate().evaluate(quality_report)
         result.metrics["simulation_quality_accepted"] = result.quality_gate["accepted"]
         result.metrics["return_to_optimization"] = result.quality_gate["return_to_optimization"]

@@ -40,6 +40,7 @@ class HMARSLangGraphRunner:
         llm_max_retry: int | None = None,
         llm_fallback: bool = True,
         lifecycle_callback: Callable[[str, dict[str, Any] | None], None] | None = None,
+        run_id: str | None = None,
     ):
         """Create runner."""
 
@@ -52,6 +53,7 @@ class HMARSLangGraphRunner:
         self.llm_max_retry = llm_max_retry
         self.llm_fallback = llm_fallback
         self.lifecycle_callback = lifecycle_callback
+        self.run_id = run_id
 
     def run(self) -> dict[str, Any]:
         """Execute compiled LangGraph and save traces."""
@@ -89,7 +91,7 @@ class HMARSLangGraphRunner:
             "report": ReportAgent(llm_service, message_bus),
         }
         graph = compile_hmars_graph(agents)
-        state = create_initial_state(self.data_dir, self.user_goal)
+        state = create_initial_state(self.data_dir, self.user_goal, run_id=self.run_id)
         state["simulation_feedback"] = self.simulation_feedback
         run_id = str(state["run_id"])
         state["metadata"].update(

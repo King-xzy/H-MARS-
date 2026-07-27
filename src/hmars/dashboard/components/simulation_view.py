@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from time import perf_counter
 from typing import Any
 
@@ -17,10 +16,14 @@ from hmars.dashboard.components.digital_twin_views import (
     render_simulation_warnings,
     simulation_replan_rows,
 )
-from hmars.dashboard.data_adapters import extract_artifact_list, extract_warehouse_summary, normalize_simulation_frames, parse_simulation_result
+from hmars.dashboard.data_adapters import extract_warehouse_summary, normalize_simulation_frames, parse_simulation_result
 from hmars.dashboard.layout import render_warning_box
 from hmars.dashboard.plan_display import plan_display_fields
-from hmars.dashboard.session_state import get_last_full_run_result
+from hmars.dashboard.session_state import (
+    get_last_full_run_result,
+    get_selected_evidence_run_id,
+    set_selected_evidence_run_id,
+)
 
 
 SPEED_OPTIONS = {"慢速：1000 ms": 1000, "标准：600 ms": 600, "快速：300 ms": 300}
@@ -28,33 +31,49 @@ SPEED_OPTIONS = {"慢速：1000 ms": 1000, "标准：600 ms": 600, "快速：300
 
 def _load_simulation_artifact(client: HmarsApiClient, limit: int) -> tuple[dict[str, Any] | None, str]:
     result = get_last_full_run_result() or {}
-    artifacts = result.get("artifacts", {}) if isinstance(result, dict) else {}
-    path = artifacts.get("simulation_result_path")
-    if path:
-        filename = Path(str(path)).name
-        content = _cached_simulation_artifact(client, filename)
-        if content["success"]:
-            return content, f"current_run:{filename}"
-    artifacts_response = client.list_artifacts("schedules", limit=limit)
-    if not artifacts_response["success"]:
-        return None, artifacts_response["error"] or "Cannot list simulation artifacts."
-    artifacts_list = [
-        item for item in extract_artifact_list(artifacts_response) if "simulation_result" in item.get("filename", "")
-    ]
-    if not artifacts_list:
-        return None, "未找到 simulation_result_*.json"
-    filename = st.selectbox("仿真结果文件", [item["filename"] for item in artifacts_list])
-    content = _cached_simulation_artifact(client, filename)
-    return (content if content["success"] else None), f"latest:{filename}"
+    del limit
+    run_id = get_selected_evidence_run_id() or (
+        result.get("run_id") if isinstance(result, dict) else None
+    )
+    if not run_id:
+        historical_run = st.text_input(
+            "历史 run_id（必须显式输入）",
+            value="",
+            key="simulation_historical_run_id",
+        ).strip()
+        if not historical_run:
+            return None, "当前会话未选择 run_id；未读取 latest artifact"
+        run_id = historical_run
+        set_selected_evidence_run_id(run_id)
+    manifest = result.get("run_manifest") if isinstance(result, dict) else None
+    if not isinstance(manifest, dict) or str(manifest.get("run_id")) != str(run_id):
+        manifest_response = client.get_run_manifest(str(run_id))
+        if not manifest_response.get("success"):
+            return None, f"current_run:{run_id} manifest 缺失: {manifest_response.get('error')}"
+        manifest = manifest_response.get("data", {})
+    path = manifest.get("simulation_artifact") if isinstance(manifest, dict) else None
+    if not path:
+        return None, f"current_run:{run_id} 缺少 simulation_artifact；未回退 latest"
+    content = _cached_run_simulation_artifact(client, str(run_id), str(path))
+    source = (
+        f"manifest:{run_id}:{path}"
+        if content.get("success")
+        else f"manifest:{run_id}:{path} 读取失败: {content.get('error')}"
+    )
+    return (content if content.get("success") else None), source
 
 
-def _cached_simulation_artifact(client: HmarsApiClient, filename: str) -> dict[str, Any]:
+def _cached_run_simulation_artifact(
+    client: HmarsApiClient,
+    run_id: str,
+    artifact_path: str,
+) -> dict[str, Any]:
     """Keep the large simulation artifact stable across Streamlit control reruns."""
-    cache_key = f"_hmars_simulation_artifact::{filename}"
+    cache_key = f"_hmars_simulation_artifact::{run_id}::{artifact_path}"
     cached = st.session_state.get(cache_key)
     if isinstance(cached, dict):
         return cached
-    content = client.get_artifact("schedules", filename)
+    content = client.get_run_artifact(run_id, artifact_path)
     if content.get("success"):
         for key in list(st.session_state):
             if str(key).startswith("_hmars_simulation_artifact::") and key != cache_key:
@@ -68,6 +87,19 @@ def render_simulation_view(client: HmarsApiClient, limit: int = 20) -> None:
 
     page_started = perf_counter()
     st.markdown("本页用于复盘仿真执行过程，包括机器人逐时间步移动、异常事件、重规划触发、任务完成和完整轨迹。")
+    with st.expander("按 run_id 查看历史仿真", expanded=False):
+        historical_run_id = st.text_input(
+            "历史 run_id",
+            value="",
+            placeholder="必须明确输入 run_id；不会自动读取 latest artifact",
+            key="simulation_explicit_historical_run_id",
+        )
+        if st.button("读取该 run 的仿真证据", key="simulation_select_historical_run"):
+            requested = historical_run_id.strip()
+            if requested:
+                set_selected_evidence_run_id(requested)
+            else:
+                st.warning("请输入明确的历史 run_id。")
     content_response, source = _load_simulation_artifact(client, limit)
     if not content_response:
         render_warning_box(f"无法读取仿真结果：{source}")
@@ -85,15 +117,62 @@ def render_simulation_view(client: HmarsApiClient, limit: int = 20) -> None:
     cols[3].metric("总执行距离", metrics.get("total_execution_distance", metrics.get("total_path_distance", "-")))
     quality = simulation.get("quality_report", {}) if isinstance(simulation.get("quality_report"), dict) else {}
     quality_gate = simulation.get("quality_gate", {}) if isinstance(simulation.get("quality_gate"), dict) else {}
+    runtime_conflicts = (
+        simulation.get("runtime_conflict_report", {})
+        if isinstance(simulation.get("runtime_conflict_report"), dict)
+        else {}
+    )
     if quality:
         st.subheader("Simulation Quality Feedback")
-        quality_cols = st.columns(6)
+        quality_cols = st.columns(4)
         quality_cols[0].metric("实际完成率", f"{float(quality.get('actual_completion', 0)):.1%}")
         quality_cols[1].metric("Deadline Delay", quality.get("deadline_delay", 0))
-        quality_cols[2].metric("碰撞", quality.get("collision_count", 0))
-        quality_cols[3].metric("等待时间", quality.get("waiting_time", 0))
-        quality_cols[4].metric("能源失败", quality.get("energy_failure", 0))
-        quality_cols[5].metric("重规划成功率", f"{float(quality.get('replan_success', 0)):.1%}")
+        quality_cols[2].metric("能源执行失败", quality.get("energy_failure", 0))
+        quality_cols[3].metric("重规划成功率", f"{float(quality.get('replan_success', 0)):.1%}")
+        conflict_cols = st.columns(5)
+        conflict_cols[0].metric(
+            "真实顶点碰撞",
+            runtime_conflicts.get(
+                "runtime_collision_events",
+                quality.get("runtime_collision_events", 0),
+            ),
+        )
+        conflict_cols[1].metric(
+            "边交换事件",
+            runtime_conflicts.get("edge_swap_events", quality.get("edge_swap_events", 0)),
+        )
+        conflict_cols[2].metric(
+            "共享资源等待",
+            runtime_conflicts.get(
+                "shared_resource_waits",
+                quality.get("shared_resource_waits", 0),
+            ),
+        )
+        conflict_cols[3].metric(
+            "拥堵暴露样本",
+            runtime_conflicts.get(
+                "congestion_exposure_samples",
+                quality.get("congestion_exposure_samples", 0),
+            ),
+        )
+        conflict_cols[4].metric(
+            "近距离告警",
+            runtime_conflicts.get(
+                "proximity_warnings",
+                quality.get("proximity_warnings", 0),
+            ),
+        )
+        legacy_samples = runtime_conflicts.get(
+            "legacy_collision_sample_count",
+            quality.get("legacy_collision_sample_count"),
+        )
+        if legacy_samples is not None:
+            st.caption(
+                "旧 collision_count 已废弃："
+                f"{legacy_samples} 是逐帧共址样本；去重移除 "
+                f"{runtime_conflicts.get('duplicate_frame_samples_removed', quality.get('duplicate_frame_samples_removed', 0))} "
+                "个重复帧样本，不再展示为真实碰撞次数。"
+            )
         if quality_gate.get("accepted"):
             st.success("仿真质量门控通过。")
         else:

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
 from hmars.rag.serialization import to_jsonable
 from hmars.utils.time_utils import utc_now_str
 
@@ -28,11 +29,24 @@ def summarize_graph_trace(state: dict[str, Any]) -> dict[str, Any]:
 def save_graph_trace(state: dict[str, Any], output_dir: str = "outputs/agent_traces") -> str:
     """Save graph trace without secrets and return file path."""
 
-    target_dir = Path(output_dir)
+    target_dir = resolve_output_path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     output_path = target_dir / f"langgraph_trace_{timestamp}.json"
+    best_plan = state.get("best_plan") if isinstance(state.get("best_plan"), dict) else {}
+    plan_id = best_plan.get("plan_id") if isinstance(best_plan, dict) else None
+    plan_version = (
+        f"optimization_round_{best_plan.get('metrics', {}).get('optimization_round')}"
+        if isinstance(best_plan.get("metrics"), dict)
+        and best_plan.get("metrics", {}).get("optimization_round") is not None
+        else "candidate_v0"
+        if plan_id
+        else None
+    )
     payload = {
+        "run_id": state.get("run_id"),
+        "plan_id": plan_id,
+        "plan_version": plan_version,
         "summary": summarize_graph_trace(state),
         "graph_events": state.get("graph_events", []),
         "errors": state.get("errors", []),

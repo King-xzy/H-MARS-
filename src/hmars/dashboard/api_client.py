@@ -72,6 +72,21 @@ class HmarsApiClient:
 
         return self._get(f"api/v1/runs/{run_id}")
 
+    def list_persisted_runs(self, limit: int = 100) -> dict[str, Any]:
+        """List manifest-backed historical runs."""
+
+        return self._get("api/v1/runs/persisted", params={"limit": limit})
+
+    def get_run_manifest(self, run_id: str) -> dict[str, Any]:
+        """Read exactly one run manifest."""
+
+        return self._get(f"api/v1/runs/{run_id}/manifest")
+
+    def get_run_artifact(self, run_id: str, artifact_path: str) -> dict[str, Any]:
+        """Read one artifact registered by the selected run manifest."""
+
+        return self._get(f"api/v1/runs/{run_id}/artifacts/{artifact_path}")
+
     def list_artifacts(self, artifact_type: str, limit: int = 20) -> dict[str, Any]:
         """Call GET /api/v1/artifacts/{artifact_type}."""
 

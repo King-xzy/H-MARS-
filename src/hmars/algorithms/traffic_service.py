@@ -10,6 +10,7 @@ from typing import Any
 
 from hmars.algorithms.traffic_manager import TrafficManager
 from hmars.core.models import SchedulePlan, Task, WarehouseState
+from hmars.core.output_paths import resolve_output_path
 from hmars.utils.time_utils import utc_now_str
 
 
@@ -93,7 +94,7 @@ class TrafficService:
 def save_traffic_analysis_result(result: dict[str, Any], output_dir: str = "outputs/schedules") -> str:
     """Save traffic analysis result as JSON and return the file path."""
 
-    target_dir = Path(output_dir)
+    target_dir = resolve_output_path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     output_path = target_dir / f"traffic_analysis_result_{timestamp}.json"

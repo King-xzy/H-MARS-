@@ -8,7 +8,11 @@ from hmars.orchestration.graph_runner import HMARSLangGraphRunner
 def test_graph_runner_returns_final_state_and_paths() -> None:
     """Runner final_state should include artifacts and metadata."""
 
-    state = HMARSLangGraphRunner(data_dir="data/sample").run()
+    state = HMARSLangGraphRunner(
+        data_dir="data/sample",
+        use_real_llm_if_available=False,
+        llm_execution_mode="mock",
+    ).run()
     metadata = state["metadata"]
 
     assert state["best_plan"]

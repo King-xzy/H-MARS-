@@ -10,6 +10,7 @@ from hmars.api.dependencies import get_run_store
 from hmars.api.run_store import InMemoryRunStore
 from hmars.api.schemas import SchedulingRunRequest, SchedulingRunResponse
 from hmars.orchestration.graph_runner import HMARSLangGraphRunner
+from hmars.core.run_evidence import plan_version_for
 
 router = APIRouter(prefix="/api/v1/scheduling", tags=["scheduling"])
 
@@ -22,8 +23,27 @@ def _summarize_scheduling(final_state: dict[str, Any]) -> tuple[dict[str, Any], 
     metadata = final_state.get("metadata", {}) if isinstance(final_state.get("metadata"), dict) else {}
     initial_plan = final_state.get("initial_best_plan") or {}
     initial_metrics = initial_plan.get("metrics", {}) if isinstance(initial_plan, dict) else {}
+    judge_selected_candidate_id = (
+        final_state.get("judge_selected_candidate_id")
+        or (final_state.get("judge_decision") or {}).get("selected_plan_id")
+    )
+    adopted_optimized_plan_id = final_state.get("adopted_optimized_plan_id") or (
+        best_plan.get("plan_id") if isinstance(best_plan, dict) else None
+    )
     summary = {
+        "run_id": final_state.get("run_id"),
         "best_plan_id": best_plan.get("plan_id") if isinstance(best_plan, dict) else None,
+        "best_plan_version": plan_version_for(
+            best_plan.get("plan_id") if isinstance(best_plan, dict) else None
+        ),
+        "initial_candidate_plan_ids": final_state.get("initial_candidate_plan_ids", []),
+        "initial_best_plan_id": (
+            initial_plan.get("plan_id") if isinstance(initial_plan, dict) else None
+        ),
+        "judge_selected_candidate_id": judge_selected_candidate_id,
+        "judge_selected_candidate_version": plan_version_for(judge_selected_candidate_id),
+        "adopted_optimized_plan_id": adopted_optimized_plan_id,
+        "adopted_optimized_plan_version": plan_version_for(adopted_optimized_plan_id),
         "strategy_name": best_plan.get("strategy_name") if isinstance(best_plan, dict) else None,
         "best_score": (
             metrics.get("canonical_score")
@@ -109,7 +129,7 @@ def _run_scheduling(record_id: str, request: SchedulingRunRequest, store: InMemo
 
     store.mark_running(record_id)
     try:
-        final_state = _build_scheduling_runner(request).run()
+        final_state = _build_scheduling_runner(request, run_id=record_id).run()
         summary, artifacts = _summarize_scheduling(final_state)
         store.mark_completed(record_id, result_summary=summary, artifact_paths=artifacts)
         return summary
@@ -118,7 +138,10 @@ def _run_scheduling(record_id: str, request: SchedulingRunRequest, store: InMemo
         raise
 
 
-def _build_scheduling_runner(request: SchedulingRunRequest) -> HMARSLangGraphRunner:
+def _build_scheduling_runner(
+    request: SchedulingRunRequest,
+    run_id: str | None = None,
+) -> HMARSLangGraphRunner:
     """Build the runner while preserving compatibility with older integrations and test doubles."""
 
     kwargs = {
@@ -129,6 +152,7 @@ def _build_scheduling_runner(request: SchedulingRunRequest) -> HMARSLangGraphRun
         "llm_timeout_seconds": request.llm_timeout_seconds,
         "llm_max_retry": request.llm_max_retry,
         "llm_fallback": request.llm_fallback,
+        "run_id": run_id,
     }
     try:
         return HMARSLangGraphRunner(**kwargs)
@@ -158,4 +182,4 @@ def run_scheduling(
         summary = _run_scheduling(record.run_id, request, store)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Scheduling run failed: {exc}") from exc
-    return SchedulingRunResponse(run_id=record.run_id, status="completed", **summary)
+    return SchedulingRunResponse(**{**summary, "run_id": record.run_id, "status": "completed"})

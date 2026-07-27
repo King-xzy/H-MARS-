@@ -8,6 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
 from hmars.rag.schemas import RuleRAGResult
 from hmars.utils.time_utils import utc_now_str
 
@@ -33,7 +34,7 @@ def to_jsonable(obj: Any) -> Any:
 def save_rule_rag_result(result: RuleRAGResult, output_dir: str = "outputs/reports") -> str:
     """Save RuleRAGResult as JSON and return the path."""
 
-    target_dir = Path(output_dir)
+    target_dir = resolve_output_path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     output_path = target_dir / f"rule_rag_result_{timestamp}.json"

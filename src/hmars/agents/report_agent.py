@@ -9,6 +9,7 @@ from hmars.agents.base_agent import BaseAgent
 from hmars.a2a import A2AAgentOpinion
 from hmars.core.enums import AgentRole
 from hmars.core.models import SchedulePlan
+from hmars.core.output_paths import resolve_output_path
 from hmars.orchestration.graph_state import append_event
 from hmars.orchestration.plan_explanation import build_final_plan_explanation, save_final_plan_explanation
 from hmars.rag.serialization import to_jsonable
@@ -76,6 +77,8 @@ class ReportAgent(BaseAgent):
         state["report_markdown"] = report
         report_path = self._save_report(report)
         state.setdefault("metadata", {})["report_path"] = report_path
+        state["metadata"]["report_stage"] = "planning_pre_simulation"
+        state["metadata"]["report_plan_id"] = best_plan.plan_id
         opinion = A2AAgentOpinion(
             opinion_id=f"report_{state.get('run_id')}",
             agent_name="ReportAgent",
@@ -94,7 +97,7 @@ class ReportAgent(BaseAgent):
         return append_event(state, "report", "ReportAgent generated dispatch report.", {"report_path": report_path})
 
     def _save_report(self, report: str) -> str:
-        target_dir = Path(self.output_dir)
+        target_dir = resolve_output_path(self.output_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
         output_path = target_dir / f"dispatch_report_{timestamp}.md"

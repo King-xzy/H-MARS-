@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
 from hmars.utils.time_utils import utc_now_str
 
 
@@ -70,7 +71,7 @@ class ComparisonReportBuilder:
     def save_report(self, report: str, output_dir: str = "outputs/reports") -> str:
         """Save markdown report."""
 
-        target = Path(output_dir)
+        target = resolve_output_path(output_dir)
         target.mkdir(parents=True, exist_ok=True)
         timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
         path = target / f"experiment_comparison_{timestamp}.md"

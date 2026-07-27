@@ -10,6 +10,7 @@ from typing import Any
 
 from hmars.algorithms.game_scoring import GameScoringConfig
 from hmars.core.config import load_yaml_file
+from hmars.core.output_paths import resolve_output_path
 from hmars.llm import AgentLLMService
 from hmars.mcp_tools.tool_chain import ToolChainRunner
 from hmars.orchestration.llm_optimization_advisor import LLMOptimizationAdvisor
@@ -276,7 +277,7 @@ class OptimizationLoop:
         }
 
     def _save(self, kind: str, payload: dict[str, Any]) -> str:
-        target_dir = Path(self.output_dir)
+        target_dir = resolve_output_path(self.output_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
         path = target_dir / f"{kind}_{timestamp}.json"

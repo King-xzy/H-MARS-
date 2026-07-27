@@ -36,6 +36,20 @@ class OptimizationCoordinator:
 
     def run(self, state: dict[str, Any]) -> dict[str, Any]:
         started = time.perf_counter()
+        if not state.get("initial_candidate_plan_ids"):
+            state["initial_candidate_plan_ids"] = [
+                str(item.get("plan_id"))
+                for item in state.get("candidate_plans", [])
+                if isinstance(item, dict) and item.get("plan_id")
+            ]
+        if not state.get("initial_candidate_plans"):
+            state["initial_candidate_plans"] = [
+                item for item in state.get("candidate_plans", []) if isinstance(item, dict)
+            ]
+        state["judge_selected_candidate_id"] = (
+            state.get("judge_selected_candidate_id")
+            or (state.get("judge_decision") or {}).get("selected_plan_id")
+        )
         if self.lifecycle_callback is not None:
             self.lifecycle_callback("optimization_started", None)
         if not state.get("a2a_debate"):
@@ -65,6 +79,9 @@ class OptimizationCoordinator:
         best_plan = result.get("best_plan") or state.get("best_plan")
         state["initial_best_plan"] = state.get("algorithmic_best_plan") or state.get("best_plan")
         state["best_plan"] = best_plan
+        state["adopted_optimized_plan_id"] = (
+            best_plan.get("plan_id") if isinstance(best_plan, dict) else None
+        )
         state["candidate_plans"] = result.get("candidate_plans", state.get("candidate_plans", []))
         state["plan_quality_gate"] = result.get("plan_quality_gate", {})
         state["initial_plan_quality_gate"] = result.get("initial_plan_quality_gate", {})

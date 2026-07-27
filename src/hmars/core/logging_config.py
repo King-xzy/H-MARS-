@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from hmars.core.output_paths import resolve_output_path
+
 
 def setup_logging(output_dir: str = "outputs", log_level: str = "INFO") -> None:
     """Configure console and file logging for H-MARS."""
 
-    logs_dir = Path(output_dir) / "logs"
+    logs_dir = resolve_output_path(output_dir) / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     log_file = logs_dir / "hmars.log"
     level = getattr(logging, log_level.upper(), logging.INFO)

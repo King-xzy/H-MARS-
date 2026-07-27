@@ -60,6 +60,13 @@ def parse_schedule_artifact(content: dict[str, Any] | list[Any]) -> dict[str, An
     data = _data(content)
     if isinstance(data, dict) and "content" in data:
         data = data.get("content")
+    if (
+        isinstance(data, dict)
+        and "data" in data
+        and isinstance(data.get("data"), (dict, list))
+        and any(key in data for key in ("run_id", "plan_version", "source"))
+    ):
+        data = data.get("data")
     return data if isinstance(data, (dict, list)) else {}
 
 
@@ -82,6 +89,9 @@ def parse_simulation_result(content: dict[str, Any]) -> dict[str, Any]:
         "metrics": data.get("metrics", {}),
         "quality_report": data.get("quality_report", {}),
         "quality_gate": data.get("quality_gate", {}),
+        "runtime_conflict_report": data.get("runtime_conflict_report", {}),
+        "run_id": data.get("run_id"),
+        "plan_version": data.get("plan_version"),
         "report": data.get("report", ""),
         "saved_path": data.get("saved_path"),
     }

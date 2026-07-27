@@ -98,6 +98,12 @@ class SimulationRunResult(HmarsBaseModel):
     completed_tasks: list[str]
     failed_tasks: list[str]
     metrics: dict[str, Any]
+    task_metrics: dict[str, Any] = Field(default_factory=dict)
+    deadline_metrics: dict[str, Any] = Field(default_factory=dict)
+    energy_metrics: dict[str, Any] = Field(default_factory=dict)
+    runtime_conflict_report: dict[str, Any] = Field(default_factory=dict)
+    run_id: str | None = None
+    plan_version: str | None = None
     report: str = ""
     saved_path: str | None = None
     quality_report: dict[str, Any] = Field(default_factory=dict)

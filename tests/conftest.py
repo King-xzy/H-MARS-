@@ -1,6 +1,21 @@
 """Shared pytest helpers for H-MARS tests."""
 
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
 from hmars.core.models import ScheduleAssignment, SchedulePlan
+
+
+@pytest.fixture(autouse=True)
+def isolate_default_output_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep every legacy default artifact write out of the real outputs tree."""
+
+    output_root = tmp_path / "outputs"
+    monkeypatch.setenv("HMARS_OUTPUT_ROOT", str(output_root))
+    return output_root
 
 
 def make_game_test_plan(plan_id: str, traffic: float = 0.0, energy: float = 0.0) -> SchedulePlan:

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
 from hmars.utils.time_utils import utc_now_str
 
 
@@ -23,7 +24,7 @@ class ArtifactIndexer:
     def __init__(self, outputs_dir: str = "outputs"):
         """Create indexer rooted at outputs."""
 
-        self.outputs_dir = Path(outputs_dir)
+        self.outputs_dir = resolve_output_path(outputs_dir)
 
     def build_index(self) -> dict[str, Any]:
         """Build a JSON-serializable artifact index."""
@@ -54,7 +55,7 @@ class ArtifactIndexer:
     def save_index(self, output_path: str = "outputs/metrics/artifact_index.json") -> str:
         """Save artifact index to JSON."""
 
-        path = Path(output_path)
+        path = resolve_output_path(output_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         index = self.build_index()
         path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")

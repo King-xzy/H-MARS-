@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
+
 
 class MetricsCollector:
     """Collect latest scheduling, simulation, agent, and system metrics."""
@@ -18,9 +20,9 @@ class MetricsCollector:
     ):
         """Create metrics collector."""
 
-        self.schedules_dir = Path(schedules_dir)
-        self.reports_dir = Path(reports_dir)
-        self.traces_dir = Path(traces_dir)
+        self.schedules_dir = resolve_output_path(schedules_dir)
+        self.reports_dir = resolve_output_path(reports_dir)
+        self.traces_dir = resolve_output_path(traces_dir)
 
     def collect_latest_metrics(self) -> dict[str, Any]:
         """Collect a compact cross-system metrics snapshot."""

@@ -13,7 +13,15 @@ def test_prompt_manager_default_and_render() -> None:
     prompts = manager.list_prompts()
     messages = manager.render(
         "judge",
-        {"best_plan": "plan", "game_summary": "score", "rule_summary": "rules", "a2a_opinions": "opinions"},
+        {
+            "best_plan": "plan",
+            "game_summary": "score",
+            "rule_summary": "rules",
+            "candidate_plans": [{"plan_id": "plan"}],
+            "agent_votes": [],
+            "debate_arguments": [],
+            "optimization_history": [],
+        },
     )
 
     assert "judge" in prompts

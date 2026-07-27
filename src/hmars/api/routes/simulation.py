@@ -12,6 +12,7 @@ from hmars.api.schemas import SimulationRunRequest, SimulationRunResponse
 from hmars.core.models import SchedulePlan
 from hmars.data.repository import WarehouseRepository
 from hmars.orchestration.graph_runner import HMARSLangGraphRunner
+from hmars.core.run_evidence import plan_version_for
 from hmars.simulation import SimulationConfig, SimulationService, save_simulation_report, save_simulation_result
 
 router = APIRouter(prefix="/api/v1/simulation", tags=["simulation"])
@@ -36,7 +37,12 @@ def _summarize_simulation(result, result_path: str, report_path: str) -> tuple[d
     metrics = result.metrics
     quality_report = getattr(result, "quality_report", {}) or {}
     quality_gate = getattr(result, "quality_gate", {}) or {}
+    runtime_conflicts = getattr(result, "runtime_conflict_report", {}) or {}
+    task_metrics = getattr(result, "task_metrics", {}) or metrics.get("task_metrics", {})
+    deadline_metrics = getattr(result, "deadline_metrics", {}) or metrics.get("deadline_metrics", {})
+    energy_metrics = getattr(result, "energy_metrics", {}) or metrics.get("energy_metrics", {})
     summary = {
+        "run_id": getattr(result, "run_id", None),
         "simulation_id": result.simulation_id,
         "completed_task_count": int(metrics.get("completed_task_count", 0)),
         "failed_task_count": int(metrics.get("failed_task_count", 0)),
@@ -46,6 +52,11 @@ def _summarize_simulation(result, result_path: str, report_path: str) -> tuple[d
         "report_path": report_path,
         "quality_report": quality_report,
         "quality_gate": quality_gate,
+        "runtime_conflict_report": runtime_conflicts,
+        "task_metrics": task_metrics,
+        "deadline_metrics": deadline_metrics,
+        "energy_metrics": energy_metrics,
+        "data_source": "simulation",
         "metadata": {
             "initial_plan_id": result.initial_plan_id,
             "final_plan_id": result.final_plan_id,
@@ -73,6 +84,8 @@ def _run_simulation(record_id: str, request: SimulationRunRequest, store: InMemo
             enable_replanning=request.enable_replanning,
         )
         result = SimulationService(config).run(warehouse_state, plan)
+        result.run_id = record_id
+        result.plan_version = plan_version_for(result.final_plan_id)
         result_path = save_simulation_result(result)
         report_path = save_simulation_report(result.report)
         summary, artifacts = _summarize_simulation(result, result_path, report_path)
@@ -99,4 +112,4 @@ def run_simulation(
         summary = _run_simulation(record.run_id, request, store)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Simulation run failed: {exc}") from exc
-    return SimulationRunResponse(run_id=record.run_id, status="completed", **summary)
+    return SimulationRunResponse(**{**summary, "run_id": record.run_id, "status": "completed"})

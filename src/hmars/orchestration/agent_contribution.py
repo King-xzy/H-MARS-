@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
 from hmars.rag.serialization import to_jsonable
 from hmars.utils.time_utils import utc_now_str
 
@@ -92,7 +93,7 @@ def build_agent_contribution_report(
 
 
 def save_agent_contribution_report(report: dict[str, Any], output_dir: str = "outputs/schedules") -> str:
-    target = Path(output_dir); target.mkdir(parents=True, exist_ok=True)
+    target = resolve_output_path(output_dir); target.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     path = target / f"agent_contribution_report_{timestamp}.json"
     path.write_text(json.dumps(to_jsonable(report), ensure_ascii=False, indent=2), encoding="utf-8")

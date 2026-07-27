@@ -2,7 +2,7 @@
 chcp 65001 >nul
 setlocal enabledelayedexpansion
 
-set "PROJECT_DIR=E:\Users\xzy\文档\H-MARS：基于混合智能体的智能仓储多机器人协作调度与资源博弈平台 2"
+set "PROJECT_DIR=%~dp0"
 
 cd /d "%PROJECT_DIR%"
 

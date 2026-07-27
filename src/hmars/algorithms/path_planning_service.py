@@ -15,6 +15,7 @@ from hmars.algorithms.path_planner import AStarPathPlanner
 from hmars.algorithms.rhcr_planner import RHCRPlanner
 from hmars.core.exceptions import PathPlanningError
 from hmars.core.models import Robot, SchedulePlan, Task, WarehouseMap
+from hmars.core.output_paths import resolve_output_path
 from hmars.utils.time_utils import utc_now_str
 
 
@@ -174,7 +175,7 @@ class PathPlanningService:
 def save_path_planning_result(result: dict[str, Any], output_dir: str = "outputs/schedules") -> str:
     """Save path planning result as JSON and return the file path."""
 
-    target_dir = Path(output_dir)
+    target_dir = resolve_output_path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     output_path = target_dir / f"path_planning_result_{timestamp}.json"

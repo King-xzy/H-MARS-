@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from hmars.api.schemas import ArtifactContentResponse
+from hmars.core.output_paths import resolve_output_path
 
 
 class ArtifactService:
@@ -33,7 +34,7 @@ class ArtifactService:
 
         if artifact_type not in self.OUTPUT_DIRS:
             raise HTTPException(status_code=400, detail=f"Unsupported artifact_type: {artifact_type}")
-        return self.OUTPUT_DIRS[artifact_type]
+        return resolve_output_path(self.OUTPUT_DIRS[artifact_type])
 
     def list_artifacts(self, artifact_type: str, limit: int = 20) -> list[dict[str, Any]]:
         """List recent files for an artifact type."""

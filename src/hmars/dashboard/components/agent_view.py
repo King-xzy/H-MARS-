@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -11,13 +10,17 @@ import streamlit as st
 from hmars.dashboard.api_client import HmarsApiClient
 from hmars.dashboard.data_adapters import (
     describe_a2a_parse_issue,
-    extract_artifact_list,
     parse_a2a_messages,
     parse_a2a_opinions,
+    parse_schedule_artifact,
 )
 from hmars.dashboard.layout import render_json_expander
 from hmars.dashboard.plan_display import plan_display_fields
-from hmars.dashboard.session_state import get_last_full_run_result
+from hmars.dashboard.session_state import (
+    get_last_full_run_result,
+    get_selected_evidence_run_id,
+    set_selected_evidence_run_id,
+)
 
 
 AGENT_ORDER = [
@@ -75,8 +78,17 @@ DECISION_EXPLANATIONS = {
     "manual_review": "仍有未消解风险或质量门未通过，需要人工复核后才能执行。",
     "acceptable": "已达到可接受阈值，但仍保留需要关注的风险或优化空间。",
     "approved": "裁决记录表明方案已通过当前审批条件。",
+    "approved_with_warnings": "方案已获批准，但最终执行证据仍保留低风险告警。",
     "approve": "裁决记录表明方案已通过当前审批条件。",
     "approve_with_conditions": "方案可继续进入优化或验证，但必须满足裁决中列出的附加条件。",
+}
+
+STATUS_LABELS = {
+    "manual_review": "需要人工复核",
+    "approved": "已批准执行",
+    "approved_with_warnings": "已批准，保留风险提示",
+    "rejected": "已拒绝",
+    "judge_resolved": "裁决已完成",
 }
 
 CONTRIBUTION_STATUS_LABELS = {
@@ -107,34 +119,69 @@ def render_agent_view(client: HmarsApiClient) -> None:
         "目标冲突、资源博弈和最终裁决依据。"
     )
 
-    opinions_content, opinion_source = _current_run_artifact(client, "a2a_opinions_path", "a2a_opinions")
-    messages_content, message_source = _current_run_artifact(client, "a2a_messages_path", "a2a_messages")
+    run_id = _render_run_selector()
+    if not run_id:
+        st.warning("尚未选定运行。请先完成一次运行，或明确输入历史 run_id。")
+        return
+    manifest, manifest_error = _load_run_manifest(client, run_id)
+    if manifest_error:
+        st.warning(manifest_error)
+        return
+    if str(manifest.get("run_id") or "") != run_id:
+        st.error(
+            f"run manifest 绑定不一致：请求 {run_id}，返回 {manifest.get('run_id') or '-'}。"
+        )
+        return
+
+    opinions_content, opinion_source = _current_run_artifact(
+        client,
+        run_id,
+        manifest,
+        "a2a_opinions_artifact",
+    )
+    messages_content, message_source = _current_run_artifact(
+        client,
+        run_id,
+        manifest,
+        "a2a_messages_artifact",
+    )
     opinions = parse_a2a_opinions(opinions_content or {})
     messages = parse_a2a_messages(messages_content or {})
     parse_issue = describe_a2a_parse_issue(opinions_content or {})
 
     if not opinions:
         st.warning(
-            "已尝试读取 A2A opinions，但未解析到可展示意见。"
-            "系统将基于本次 Agent 输出生成兜底 opinions，并明确标记来源。"
+            "当前运行缺失可解析的 A2A opinions；未使用其他运行的 latest artifact，"
+            "也未生成推测性兜底意见。"
         )
         st.json(
             {
-                "当前 run_id": _current_run_id(),
+                "当前 run_id": run_id,
                 "opinions 查找结果": opinion_source,
                 "messages 查找结果": message_source,
                 "解析诊断": parse_issue,
             }
         )
-        opinions = _derive_fallback_opinions()
+    if not messages:
+        st.warning("当前运行缺失可解析的 A2A messages；未回退到其他运行。")
 
-    opinions = _ensure_eight_opinions(opinions)
-    messages = messages or _derive_fallback_messages(opinions)
-    judge = _judge_decision()
-    scheduling = _scheduling_summary()
+    final_acceptance, acceptance_source = _manifest_json_artifact(
+        client,
+        run_id,
+        manifest,
+        "final_acceptance_artifact",
+    )
+    if not final_acceptance:
+        st.warning(
+            "当前运行缺失 Final Acceptance 证据；质量状态显示为“-”，"
+            "未从其他运行补齐。"
+        )
+    scheduling = _scheduling_summary(run_id, manifest, messages)
+    judge = _judge_decision(scheduling, messages, manifest)
     debate_messages = _debate_messages(scheduling, messages)
-    simulation = _simulation_summary()
+    simulation = _simulation_summary(run_id, manifest)
 
+    _render_evidence_consistency(manifest, scheduling, final_acceptance)
     _render_candidate_ranking(scheduling, opinions, debate_messages)
     _render_flow_overview(opinions)
     _render_opinion_table(opinions)
@@ -155,48 +202,83 @@ def render_agent_view(client: HmarsApiClient) -> None:
                 "opinion_count": len(opinions),
                 "message_count": len(messages),
                 "parse_issue": parse_issue,
+                "final_acceptance_source": acceptance_source,
             }
         )
 
 
-def _latest_matching(client: HmarsApiClient, token: str) -> tuple[dict[str, Any] | None, str]:
-    response = client.list_artifacts("traces", limit=100)
-    if not response["success"]:
-        return None, f"无法列出 outputs/agent_traces: {response.get('error')}"
-    artifacts = [item for item in extract_artifact_list(response) if token in item.get("filename", "")]
-    if not artifacts:
-        return None, f"outputs/agent_traces 中未找到包含 {token} 的文件"
-    content = client.get_artifact("traces", artifacts[0]["filename"])
-    if not content["success"]:
-        return None, f"读取 {artifacts[0]['filename']} 失败: {content.get('error')}"
-    return content, f"latest:{artifacts[0]['filename']}"
+def _manifest_from_response(response: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(response, dict) or response.get("success") is False:
+        return {}
+    data = response.get("data", response)
+    return data if isinstance(data, dict) else {}
 
 
-def _current_run_artifact(client: HmarsApiClient, key: str, token: str) -> tuple[dict[str, Any] | None, str]:
+def _load_run_manifest(
+    client: HmarsApiClient,
+    run_id: str,
+) -> tuple[dict[str, Any], str | None]:
+    response = client.get_run_manifest(run_id)
+    manifest = _manifest_from_response(response)
+    if manifest:
+        return manifest, None
+    return {}, response.get("error") or f"当前运行缺失 run_manifest：{run_id}"
+
+
+def _current_run_artifact(
+    client: HmarsApiClient,
+    run_id: str,
+    manifest: dict[str, Any],
+    key: str,
+) -> tuple[dict[str, Any] | None, str]:
+    path = manifest.get(key) if isinstance(manifest, dict) else None
+    if not path:
+        return None, f"current_run:{run_id} 的 manifest 未登记 {key}；未回退到 latest artifact"
+    content = client.get_run_artifact(run_id, str(path))
+    if content.get("success"):
+        return content, f"manifest:{run_id}:{path}"
+    return None, f"manifest:{run_id}:{path} 读取失败: {content.get('error')}"
+
+
+def _manifest_json_artifact(
+    client: HmarsApiClient,
+    run_id: str,
+    manifest: dict[str, Any],
+    key: str,
+) -> tuple[dict[str, Any], str]:
+    content, source = _current_run_artifact(client, run_id, manifest, key)
+    if not content:
+        return {}, source
+    parsed = parse_schedule_artifact(content)
+    return (parsed if isinstance(parsed, dict) else {}), source
+
+
+def _selected_run_id() -> str | None:
+    selected = get_selected_evidence_run_id()
+    if selected:
+        return str(selected)
     result = get_last_full_run_result() or {}
-    artifacts = result.get("artifacts", {}) if isinstance(result, dict) else {}
-    scheduling = result.get("scheduling", {}) if isinstance(result, dict) else {}
-    metadata = scheduling.get("metadata", {}) if isinstance(scheduling, dict) else {}
-    path = artifacts.get(key) or metadata.get(key)
-    if path:
-        filename = Path(str(path)).name
-        content = client.get_artifact("traces", filename)
-        if content["success"]:
-            return content, f"current_run:{filename}"
-        return None, f"current_run:{filename} 读取失败: {content.get('error')}"
-    current_run_id = (
-        result.get("run_id")
-        or scheduling.get("run_id")
-        or metadata.get("run_id")
-        if isinstance(result, dict)
-        else None
-    )
-    if current_run_id:
-        return (
-            None,
-            f"current_run:{current_run_id} 未记录 {key}；为避免跨 run 混配，未回退到 latest artifact",
+    run_id = result.get("run_id") if isinstance(result, dict) else None
+    return str(run_id) if run_id else None
+
+
+def _render_run_selector() -> str | None:
+    run_id = _selected_run_id()
+    with st.expander("按 run_id 查看历史协作证据", expanded=run_id is None):
+        historical_run_id = st.text_input(
+            "历史 run_id",
+            value="",
+            placeholder="必须明确输入 run_id；不会自动读取 latest artifact",
+            key="agents_explicit_historical_run_id",
         )
-    return _latest_matching(client, token)
+        if st.button("读取该 run 的 Agent 证据", key="agents_select_historical_run"):
+            requested = historical_run_id.strip()
+            if requested:
+                set_selected_evidence_run_id(requested)
+                run_id = requested
+            else:
+                st.warning("请输入明确的历史 run_id。")
+    return run_id
 
 
 def _section(scheduling: dict[str, Any], key: str) -> Any:
@@ -597,7 +679,7 @@ def _render_debate_rounds(
     cols[1].metric("Round1 冲突数", summary["conflict_count"])
     cols[2].metric("冲突主题数", len(summary["topics"]))
     cols[3].metric("折中候选", summary["compromise_candidate"])
-    cols[4].metric("Debate 状态", summary["debate_status"])
+    cols[4].metric("Debate 状态", _status_label(summary["debate_status"]))
     judge_cols = st.columns(2)
     judge_cols[0].metric("Judge 状态", summary["judge_decision"])
     judge_cols[1].metric("最终裁决候选", summary["judge_selected_plan_id"])
@@ -663,7 +745,12 @@ def _build_judge_explanation(
     selected_plan_id = judge.get("selected_plan_id") or "-"
     trace = _section(scheduling, "optimization_trace")
     trace = trace if isinstance(trace, dict) else {}
-    final_plan_id = trace.get("final_plan_id") or scheduling.get("best_plan_id") or "-"
+    final_plan_id = (
+        scheduling.get("adopted_optimized_plan_id")
+        or trace.get("final_plan_id")
+        or scheduling.get("best_plan_id")
+        or "-"
+    )
     selected_evaluation = next(
         (
             item
@@ -789,7 +876,7 @@ def _render_judge_panel(opinions: list[dict[str, Any]], judge: dict[str, Any], s
     cols = st.columns(4)
     cols[0].metric("Judge 选择候选", plan_fields["方案名称"])
     cols[1].metric("候选初始得分", selected_score)
-    cols[2].metric("裁决结果", explanation["decision"])
+    cols[2].metric("裁决结果", _status_label(explanation["decision"]))
     cols[3].metric("裁决来源", explanation["decision_source"])
     st.caption(f"方案编号：{plan_fields['方案编号']}")
     st.write(f"明确支持该方案的 Agent：{', '.join(filter(None, supporting)) or '-'}")
@@ -802,7 +889,7 @@ def _render_judge_panel(opinions: list[dict[str, Any]], judge: dict[str, Any], s
     st.markdown(f"**Feasibility guard：** {explanation['feasibility_guard']}")
     st.markdown(f"**其他候选：** {explanation['other_candidates']}")
     if judge.get("key_risks"):
-        st.warning("保留风险点：" + "；".join(str(item) for item in judge.get("key_risks", [])))
+        st.warning("初始 Judge 风险（候选阶段）：" + "；".join(str(item) for item in judge.get("key_risks", [])))
     with st.expander("裁决状态口径", expanded=False):
         st.dataframe(
             pd.DataFrame(
@@ -879,7 +966,12 @@ def _build_optimization_trajectory(
     sim_metadata = sim_metadata if isinstance(sim_metadata, dict) else {}
     sim_gate = simulation.get("quality_gate", {}) if isinstance(simulation, dict) else {}
     sim_gate = sim_gate if isinstance(sim_gate, dict) else {}
-    sim_plan_id = sim_metadata.get("final_plan_id") or "-"
+    sim_plan_id = (
+        scheduling.get("final_executed_plan_id")
+        or simulation.get("final_plan_id")
+        or sim_metadata.get("final_plan_id")
+        or "-"
+    )
     sim_status = (
         "通过" if sim_gate.get("accepted") is True else "未通过"
         if sim_gate.get("accepted") is False
@@ -1192,30 +1284,209 @@ def _fallback_reason(agent: str, judge: dict[str, Any]) -> str:
 
 
 def _current_run_id() -> str | None:
-    result = get_last_full_run_result() or {}
-    return result.get("run_id") if isinstance(result, dict) else None
+    return _selected_run_id()
 
 
-def _scheduling_summary() -> dict[str, Any]:
+def _result_for_run(run_id: str | None) -> dict[str, Any]:
     result = get_last_full_run_result() or {}
+    if not isinstance(result, dict) or not run_id or str(result.get("run_id") or "") != str(run_id):
+        return {}
+    return result
+
+
+def _judge_from_messages(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        payload = message.get("payload", {})
+        payload = payload if isinstance(payload, dict) else {}
+        metadata = message.get("metadata", {})
+        metadata = metadata if isinstance(metadata, dict) else {}
+        round_id = payload.get("round_id", metadata.get("round_id"))
+        if (
+            str(payload.get("position") or "") == "decide"
+            or str(message.get("from_agent") or "") == "JudgeAgent"
+            and str(round_id or "") == "3"
+        ):
+            return {
+                "selected_plan_id": payload.get("candidate_id") or payload.get("plan_id"),
+                "decision": payload.get("recommendation") or "judge_resolved",
+                "reason": payload.get("argument") or payload.get("reason"),
+                "key_risks": payload.get("risks", []),
+                "recommended_actions": payload.get("action_items", []),
+                "decision_source": (payload.get("metadata") or {}).get("llm_source")
+                if isinstance(payload.get("metadata"), dict)
+                else "-",
+            }
+    return {}
+
+
+def _scheduling_summary(
+    run_id: str | None = None,
+    manifest: dict[str, Any] | None = None,
+    messages: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    run_id = run_id or _selected_run_id()
+    result = _result_for_run(run_id)
     scheduling = result.get("scheduling", {}) if isinstance(result, dict) else {}
-    return scheduling if isinstance(scheduling, dict) else {}
+    summary = dict(scheduling) if isinstance(scheduling, dict) else {}
+    manifest = manifest or {}
+    messages = messages or []
+    derived_judge = _judge_from_messages(messages)
+    judge = _section(summary, "judge_decision")
+    judge = dict(judge) if isinstance(judge, dict) else {}
+    if not judge and derived_judge:
+        judge = derived_judge
+    selected_candidate = (
+        manifest.get("judge_selected_candidate_id")
+        or judge.get("selected_plan_id")
+    )
+    if selected_candidate:
+        judge.setdefault("selected_plan_id", selected_candidate)
+        summary["judge_selected_candidate_id"] = selected_candidate
+    if judge:
+        summary["judge_decision"] = judge
+
+    adopted_plan_id = manifest.get("adopted_optimized_plan_id")
+    final_plan_id = manifest.get("simulation_final_plan_id")
+    if adopted_plan_id:
+        summary["adopted_optimized_plan_id"] = adopted_plan_id
+        summary.setdefault("best_plan_id", adopted_plan_id)
+    if final_plan_id:
+        summary["final_executed_plan_id"] = final_plan_id
+    if manifest.get("initial_best_plan_id"):
+        baseline = summary.get("baseline_plan", {})
+        baseline = dict(baseline) if isinstance(baseline, dict) else {}
+        baseline.setdefault("plan_id", manifest["initial_best_plan_id"])
+        summary["baseline_plan"] = baseline
+
+    debate = _section(summary, "a2a_debate")
+    debate = dict(debate) if isinstance(debate, dict) else {}
+    if derived_judge or manifest.get("judge_selected_candidate_id"):
+        debate["status"] = "judge_resolved"
+        debate.setdefault("judge_round", 3)
+        debate.setdefault("judge_selected_candidate_id", selected_candidate)
+    if messages and not debate.get("messages"):
+        debate["messages"] = messages
+        rounds = [
+            int((item.get("payload") or {}).get("round_id"))
+            for item in messages
+            if isinstance(item, dict)
+            and isinstance(item.get("payload"), dict)
+            and str((item.get("payload") or {}).get("round_id", "")).isdigit()
+        ]
+        if rounds:
+            debate.setdefault("round_count", max(rounds))
+    if debate:
+        summary["a2a_debate"] = debate
+    return summary
 
 
-def _simulation_summary() -> dict[str, Any]:
-    result = get_last_full_run_result() or {}
+def _simulation_summary(
+    run_id: str | None = None,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    run_id = run_id or _selected_run_id()
+    result = _result_for_run(run_id)
     simulation = result.get("simulation", {}) if isinstance(result, dict) else {}
-    return simulation if isinstance(simulation, dict) else {}
+    summary = dict(simulation) if isinstance(simulation, dict) else {}
+    final_plan_id = (manifest or {}).get("simulation_final_plan_id")
+    if final_plan_id:
+        summary.setdefault("final_plan_id", final_plan_id)
+        metadata = summary.get("metadata", {})
+        metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        metadata.setdefault("final_plan_id", final_plan_id)
+        summary["metadata"] = metadata
+    return summary
 
 
-def _judge_decision() -> dict[str, Any]:
-    scheduling = _scheduling_summary()
+def _judge_decision(
+    scheduling: dict[str, Any] | None = None,
+    messages: list[dict[str, Any]] | None = None,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    scheduling = scheduling or _scheduling_summary()
     judge = _section(scheduling, "judge_decision")
-    return judge if isinstance(judge, dict) else {}
+    decision = dict(judge) if isinstance(judge, dict) else {}
+    if not decision:
+        decision = _judge_from_messages(messages or [])
+    selected = (manifest or {}).get("judge_selected_candidate_id")
+    if selected:
+        decision.setdefault("selected_plan_id", selected)
+    return decision
+
+
+def _build_evidence_consistency(
+    manifest: dict[str, Any],
+    scheduling: dict[str, Any],
+    final_acceptance: dict[str, Any],
+) -> dict[str, Any]:
+    judge = _section(scheduling, "judge_decision")
+    judge = judge if isinstance(judge, dict) else {}
+    debate = _section(scheduling, "a2a_debate")
+    debate = debate if isinstance(debate, dict) else {}
+    return {
+        "initial_plan_id": manifest.get("initial_best_plan_id") or "-",
+        "judge_selected_candidate_id": manifest.get("judge_selected_candidate_id")
+        or judge.get("selected_plan_id")
+        or "-",
+        "optimized_plan_id": manifest.get("adopted_optimized_plan_id")
+        or scheduling.get("adopted_optimized_plan_id")
+        or scheduling.get("best_plan_id")
+        or "-",
+        "final_executed_plan_id": manifest.get("simulation_final_plan_id")
+        or scheduling.get("final_executed_plan_id")
+        or "-",
+        "debate_status": debate.get("status") or "-",
+        "planning_quality": final_acceptance.get("planning_quality") or "-",
+        "execution_quality": final_acceptance.get("execution_quality") or "-",
+        "final_status": final_acceptance.get("final_status") or "-",
+        "initial_judge_risks": list(judge.get("key_risks", []) or []),
+        "resolved_risks": list(final_acceptance.get("resolved_planning_risks", []) or []),
+        "remaining_risks": list(final_acceptance.get("remaining_risks", []) or []),
+    }
+
+
+def _render_evidence_consistency(
+    manifest: dict[str, Any],
+    scheduling: dict[str, Any],
+    final_acceptance: dict[str, Any],
+) -> None:
+    evidence = _build_evidence_consistency(manifest, scheduling, final_acceptance)
+    st.subheader("同一运行的裁决与执行证据")
+    plan_cols = st.columns(3)
+    plan_cols[0].metric("Judge 选择候选", evidence["judge_selected_candidate_id"])
+    plan_cols[1].metric("优化后计划", evidence["optimized_plan_id"])
+    plan_cols[2].metric("最终执行计划", evidence["final_executed_plan_id"])
+    status_cols = st.columns(4)
+    status_cols[0].metric("Debate", _status_label(evidence["debate_status"]))
+    status_cols[1].metric("Planning Quality", _status_label(evidence["planning_quality"]))
+    status_cols[2].metric("Execution Quality", _status_label(evidence["execution_quality"]))
+    status_cols[3].metric("Final Acceptance", _status_label(evidence["final_status"]))
+    risk_rows = [
+        {
+            "风险阶段": "初始 Judge 风险",
+            "风险": "；".join(str(item) for item in evidence["initial_judge_risks"]) or "无",
+        },
+        {
+            "风险阶段": "优化后已解决",
+            "风险": "；".join(str(item) for item in evidence["resolved_risks"]) or "无",
+        },
+        {
+            "风险阶段": "最终仍存在",
+            "风险": "；".join(str(item) for item in evidence["remaining_risks"]) or "无",
+        },
+    ]
+    st.dataframe(pd.DataFrame(risk_rows), use_container_width=True, hide_index=True)
 
 
 def _position_label(position: object) -> str:
     return POSITION_LABELS.get(str(position), str(position or "-"))
+
+
+def _status_label(status: object) -> str:
+    raw = str(status or "-")
+    return STATUS_LABELS.get(raw, raw)
 
 
 def _source_label(source: object) -> str:

@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
 from hmars.utils.time_utils import utc_now_str
 
 
@@ -18,7 +19,7 @@ class FinalValidator:
     def __init__(self):
         """Create final validator."""
 
-        self.output_dir = Path("outputs/metrics")
+        self.output_dir = resolve_output_path("outputs/metrics")
 
     def validate_project_structure(self) -> dict[str, Any]:
         """Validate key directories and docs."""

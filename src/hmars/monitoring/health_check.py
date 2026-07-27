@@ -6,6 +6,8 @@ import importlib
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
+
 
 class HealthCheckService:
     """Run lightweight project and dependency health checks."""
@@ -14,11 +16,11 @@ class HealthCheckService:
         """Create health check service."""
 
         self.required_output_dirs = [
-            Path("outputs/schedules"),
-            Path("outputs/reports"),
-            Path("outputs/agent_traces"),
-            Path("outputs/logs"),
-            Path("outputs/metrics"),
+            resolve_output_path("outputs/schedules"),
+            resolve_output_path("outputs/reports"),
+            resolve_output_path("outputs/agent_traces"),
+            resolve_output_path("outputs/logs"),
+            resolve_output_path("outputs/metrics"),
         ]
 
     def check_directories(self) -> dict[str, Any]:

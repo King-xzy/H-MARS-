@@ -14,6 +14,7 @@ from hmars.algorithms.hard_constraint_validator import HardConstraintValidator
 from hmars.algorithms.pareto_analysis import ParetoAnalyzer
 from hmars.algorithms.plan_comparator import PlanComparator
 from hmars.core.models import SchedulePlan
+from hmars.core.output_paths import resolve_output_path
 from hmars.utils.time_utils import utc_now_str
 
 
@@ -107,7 +108,7 @@ class GameScoringService:
 def save_game_scoring_result(result: dict[str, Any], output_dir: str = "outputs/schedules") -> str:
     """Save game scoring result as JSON and return path."""
 
-    target_dir = Path(output_dir)
+    target_dir = resolve_output_path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     output_path = target_dir / f"game_scoring_result_{timestamp}.json"

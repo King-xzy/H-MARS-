@@ -9,6 +9,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
 from hmars.llm.schemas import LLMRequest, LLMResponse, LLMTraceRecord
 from hmars.utils.time_utils import utc_now_str
 
@@ -82,7 +83,7 @@ class LLMTraceLogger:
     def save(self, output_dir: str = "outputs/agent_traces", run_id: str | None = None) -> str:
         """Save trace records to JSON and return path."""
 
-        target_dir = Path(output_dir)
+        target_dir = resolve_output_path(output_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
         output_path = target_dir / f"llm_traces_{timestamp}.json"

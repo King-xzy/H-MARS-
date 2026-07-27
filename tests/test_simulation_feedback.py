@@ -49,4 +49,6 @@ def test_successful_replan_replaces_active_plan(monkeypatch) -> None:
     assert result.replan_results[0].metadata["execution_plan_applied"] is True
     assert any(frame.plan_id == replacement.plan_id for frame in result.frames)
     assert "actual_completion" in result.quality_report
+    assert "runtime_collision_events" in result.runtime_conflict_report
+    assert result.quality_report["collision_count_deprecated"] is True
     assert "return_to_optimization" in result.quality_gate

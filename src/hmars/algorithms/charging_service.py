@@ -15,6 +15,7 @@ from hmars.algorithms.energy_risk import EnergyRiskAnalyzer
 from hmars.algorithms.opportunity_charging import OpportunityChargingAdvisor
 from hmars.core.enums import ChargerStatus
 from hmars.core.models import SchedulePlan, Task, WarehouseState
+from hmars.core.output_paths import resolve_output_path
 from hmars.utils.time_utils import utc_now_str
 
 
@@ -164,7 +165,7 @@ class ChargingService:
 def save_charging_analysis_result(result: dict[str, Any], output_dir: str = "outputs/schedules") -> str:
     """Save charging analysis result as JSON and return the file path."""
 
-    target_dir = Path(output_dir)
+    target_dir = resolve_output_path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     output_path = target_dir / f"charging_analysis_result_{timestamp}.json"

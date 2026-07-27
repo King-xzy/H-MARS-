@@ -24,6 +24,20 @@ from hmars.dashboard.session_state import (
 )
 
 
+STATUS_LABELS = {
+    "manual_review": "需要人工复核",
+    "approved": "已批准执行",
+    "approved_with_warnings": "已批准，保留风险提示",
+    "rejected": "已拒绝",
+    "judge_resolved": "裁决已完成",
+}
+
+
+def _status_label(value: object) -> str:
+    raw = str(value or "-")
+    return STATUS_LABELS.get(raw, raw)
+
+
 def _source_rows_from_metadata(metadata: dict) -> list[dict]:
     """Build compact per-agent LLM status rows from full-run metadata."""
 
@@ -138,6 +152,7 @@ def render_run_panel(client: HmarsApiClient) -> None:
         metadata = result.get("metadata", {}) if isinstance(result, dict) else {}
         scheduling_metadata = scheduling.get("metadata", {}) if isinstance(scheduling, dict) else {}
         metadata = {**scheduling_metadata, **metadata}
+        _render_run_evidence_consistency(result, scheduling, simulation)
         _render_core_summary(scheduling, simulation)
         render_run_quality_alerts(scheduling, simulation)
         source_rows = llm_source_rows(metadata)
@@ -230,6 +245,91 @@ def _render_performance_report(report: dict, title: str = "RunPerformanceReport"
         cols[index % 3].metric(label, f"{float(report.get(key, 0.0) or 0.0):.2f}s")
 
 
+def _quality_value(value: object) -> object:
+    if isinstance(value, dict):
+        return (
+            value.get("quality_level")
+            or value.get("status")
+            or value.get("result")
+            or "-"
+        )
+    return value or "-"
+
+
+def _build_run_evidence_summary(
+    result: dict,
+    scheduling: dict,
+    simulation: dict,
+) -> dict:
+    """Build one run/plan-version chain without reading any latest artifact."""
+
+    manifest = result.get("run_manifest", {}) if isinstance(result, dict) else {}
+    manifest = manifest if isinstance(manifest, dict) else {}
+    final_acceptance = result.get("final_acceptance", {}) if isinstance(result, dict) else {}
+    final_acceptance = final_acceptance if isinstance(final_acceptance, dict) else {}
+    judge = scheduling.get("judge_decision", {}) if isinstance(scheduling, dict) else {}
+    judge = judge if isinstance(judge, dict) else {}
+    baseline = scheduling.get("baseline_plan", {}) if isinstance(scheduling, dict) else {}
+    baseline = baseline if isinstance(baseline, dict) else {}
+    debate = scheduling.get("a2a_debate", {}) if isinstance(scheduling, dict) else {}
+    debate = debate if isinstance(debate, dict) else {}
+    planning_quality = scheduling.get("planning_quality", {}) if isinstance(scheduling, dict) else {}
+    execution_quality = simulation.get("execution_quality", {}) if isinstance(simulation, dict) else {}
+
+    return {
+        "run_id": manifest.get("run_id") or result.get("run_id") or "-",
+        "manifest_run_id": manifest.get("run_id") or "-",
+        "initial_plan_id": manifest.get("initial_best_plan_id")
+        or baseline.get("plan_id")
+        or "-",
+        "judge_selected_candidate_id": manifest.get("judge_selected_candidate_id")
+        or scheduling.get("judge_selected_candidate_id")
+        or judge.get("selected_plan_id")
+        or "-",
+        "optimized_plan_id": manifest.get("adopted_optimized_plan_id")
+        or scheduling.get("adopted_optimized_plan_id")
+        or scheduling.get("best_plan_id")
+        or "-",
+        "final_executed_plan_id": manifest.get("simulation_final_plan_id")
+        or scheduling.get("final_executed_plan_id")
+        or simulation.get("final_plan_id")
+        or "-",
+        "planning_quality": final_acceptance.get("planning_quality")
+        or _quality_value(planning_quality),
+        "execution_quality": final_acceptance.get("execution_quality")
+        or _quality_value(execution_quality),
+        "final_acceptance": final_acceptance.get("final_status") or "-",
+        "debate_status": debate.get("status") or "-",
+    }
+
+
+def _render_run_evidence_consistency(
+    result: dict,
+    scheduling: dict,
+    simulation: dict,
+) -> None:
+    summary = _build_run_evidence_summary(result, scheduling, simulation)
+    st.subheader("当前运行证据链")
+    if summary["manifest_run_id"] == "-":
+        st.warning("当前运行缺失 RunEvidenceManifest；未从其他运行读取证据补齐。")
+    elif str(summary["manifest_run_id"]) != str(result.get("run_id") or ""):
+        st.error(
+            f"运行证据绑定不一致：结果 run_id={result.get('run_id') or '-'}，"
+            f"manifest run_id={summary['manifest_run_id']}。"
+        )
+    st.caption(f"run_id：{summary['run_id']}")
+    plan_cols = st.columns(4)
+    plan_cols[0].metric("初始方案", summary["initial_plan_id"])
+    plan_cols[1].metric("Judge 选择候选", summary["judge_selected_candidate_id"])
+    plan_cols[2].metric("优化后方案", summary["optimized_plan_id"])
+    plan_cols[3].metric("最终执行方案", summary["final_executed_plan_id"])
+    quality_cols = st.columns(4)
+    quality_cols[0].metric("Planning Quality", _status_label(summary["planning_quality"]))
+    quality_cols[1].metric("Execution Quality", _status_label(summary["execution_quality"]))
+    quality_cols[2].metric("Final Acceptance", _status_label(summary["final_acceptance"]))
+    quality_cols[3].metric("Debate", _status_label(summary["debate_status"]))
+
+
 def _render_core_summary(scheduling: dict, simulation: dict) -> None:
     """Render the main scheduling and simulation metrics after a run."""
 
@@ -241,7 +341,7 @@ def _render_core_summary(scheduling: dict, simulation: dict) -> None:
         "方案编号": plan_fields["方案编号"],
         "最佳策略": scheduling.get("strategy_name", "-"),
         "综合得分": scheduling.get("best_score", metrics.get("game_total_score", "-")),
-        "裁决结果": judge.get("decision", "-") if isinstance(judge, dict) else "-",
+        "裁决结果": _status_label(judge.get("decision", "-")) if isinstance(judge, dict) else "-",
         "任务完成率": simulation.get("completion_rate", "-") if isinstance(simulation, dict) else "-",
         "规则违规数": scheduling.get("rule_violation_count", metrics.get("rule_violation_count", 0)),
         "严重违规数": scheduling.get("rule_critical_violation_count", metrics.get("rule_critical_violation_count", 0)),
@@ -331,10 +431,10 @@ def _render_judge_explanation(scheduling: dict) -> None:
     st.subheader("裁决解释")
     decision = judge.get("decision", "-")
     reason = judge.get("reason", "暂无裁决原因。")
-    st.markdown(f"**裁决结果：** {decision}")
+    st.markdown(f"**裁决结果：** {_status_label(decision)}")
     st.markdown(f"**原因：** {reason}")
     if judge.get("key_risks"):
-        st.warning("关键风险：" + "；".join(str(item) for item in judge.get("key_risks", [])))
+        st.warning("初始 Judge 风险（候选阶段）：" + "；".join(str(item) for item in judge.get("key_risks", [])))
     if judge.get("recommended_actions"):
         st.info("推荐操作：" + "；".join(str(item) for item in judge.get("recommended_actions", [])))
 

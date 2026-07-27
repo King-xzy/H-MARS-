@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
 from hmars.orchestration.graph_runner import HMARSLangGraphRunner
 from hmars.utils.time_utils import utc_now_str
 
@@ -90,7 +91,7 @@ class ExperimentRunner:
         }
 
     def _save_result(self, result: dict[str, Any]) -> str:
-        output_dir = Path("outputs/metrics")
+        output_dir = resolve_output_path("outputs/metrics")
         output_dir.mkdir(parents=True, exist_ok=True)
         timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
         path = output_dir / f"experiment_{self.config.experiment_name}_{timestamp}.json"

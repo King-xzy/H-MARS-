@@ -6,6 +6,15 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Runtime, experiment, thesis-build, and migration artifacts
+output/
+outputs/
+tmp/
+validation_outputs/
+.tmp_pytest/
+runtime_pytest*/
+
 outputs/logs/*.log
 outputs/reports/*.json
 outputs/schedules/*.json

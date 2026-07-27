@@ -5,6 +5,7 @@ from hmars.simulation.event_injector import EventInjector
 from hmars.simulation.execution_engine import ExecutionEngine
 from hmars.simulation.impact_analyzer import ImpactAnalyzer, ReplanImpact
 from hmars.simulation.replan_service import ReplanService
+from hmars.simulation.runtime_conflicts import RuntimeConflictAnalyzer, RuntimeConflictReport
 from hmars.simulation.runtime_state import RuntimeStateBuilder, RuntimeStateStore
 from hmars.simulation.schemas import (
     EventInjectionResult,
@@ -29,6 +30,8 @@ __all__ = [
     "ReplanService",
     "ReplanImpact",
     "ReplanTrigger",
+    "RuntimeConflictAnalyzer",
+    "RuntimeConflictReport",
     "RuntimeRobotState",
     "RuntimeStateBuilder",
     "RuntimeStateStore",

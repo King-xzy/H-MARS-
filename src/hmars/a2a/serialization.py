@@ -8,6 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from hmars.core.output_paths import resolve_output_path
 from hmars.utils.time_utils import utc_now_str
 
 
@@ -42,7 +43,7 @@ def save_a2a_opinions(opinions: list[Any], output_dir: str = "outputs/agent_trac
 
 
 def _save_json(items: list[Any], prefix: str, output_dir: str, run_id: str | None = None, item_key: str = "items") -> str:
-    target_dir = Path(output_dir)
+    target_dir = resolve_output_path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     output_path = target_dir / f"{prefix}_{timestamp}.json"
