@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 
 import pandas as pd
@@ -16,6 +17,13 @@ from hmars.dashboard.session_state import (
     get_selected_evidence_run_id,
     set_selected_evidence_run_id,
 )
+from hmars.presentation.display_labels import (
+    artifact_display,
+    display_ref,
+    display_status,
+    project_display_text,
+    short_id,
+)
 
 
 STATUS_LABELS = {
@@ -28,8 +36,7 @@ STATUS_LABELS = {
 
 
 def _status_label(value: object) -> str:
-    raw = str(value or "-")
-    return STATUS_LABELS.get(raw, raw)
+    return display_status(value)
 
 
 def _report_type(filename: str) -> str:
@@ -38,7 +45,7 @@ def _report_type(filename: str) -> str:
     if filename.startswith("simulation_report"):
         return "仿真报告"
     if "a2a" in filename or "agent" in filename:
-        return "Agent 协作报告"
+        return "智能体协作报告"
     if "rule" in filename:
         return "规则报告"
     return "最终运行证据报告"
@@ -68,7 +75,9 @@ def _load_run_manifest(
     manifest = _manifest_from_response(response)
     if manifest:
         return manifest, None
-    return {}, response.get("error") or f"当前运行缺失 run_manifest：{run_id}"
+    return {}, response.get("error") or (
+        f"当前运行 {short_id(run_id, 'run')} 缺失运行证据清单"
+    )
 
 
 def _load_json_artifact(
@@ -77,12 +86,12 @@ def _load_json_artifact(
     artifact_path: object,
 ) -> tuple[dict[str, Any], str | None]:
     if not artifact_path:
-        return {}, "当前运行的 manifest 未登记该 artifact。"
+        return {}, "当前运行证据清单未登记该证据文件。"
     response = client.get_run_artifact(run_id, str(artifact_path))
     if not response.get("success"):
-        return {}, response.get("error") or f"读取当前运行 artifact 失败：{artifact_path}"
+        return {}, response.get("error") or "读取当前运行证据文件失败"
     parsed = parse_schedule_artifact(response)
-    return (parsed, None) if isinstance(parsed, dict) else ({}, f"artifact 格式无效：{artifact_path}")
+    return (parsed, None) if isinstance(parsed, dict) else ({}, "当前运行证据文件格式无效")
 
 
 def _risk_rows(markdown: str) -> list[dict]:
@@ -99,25 +108,25 @@ def _summary_cards(filename: str, markdown: str) -> None:
     cols[0].metric("报告类型", _report_type(filename))
     cols[1].metric("字符数", len(markdown))
     cols[2].metric("风险条目", len(_risk_rows(markdown)))
-    cols[3].metric("文件名", filename[:24] + ("..." if len(filename) > 24 else ""))
+    cols[3].metric("证据名称", artifact_display(filename))
 
 
 def _render_run_selector() -> str | None:
     run_id = _selected_run_id()
-    with st.expander("按 run_id 查看历史报告", expanded=run_id is None):
+    with st.expander("按运行编号查看历史报告", expanded=run_id is None):
         historical_run_id = st.text_input(
-            "历史 run_id",
+            "历史运行原始标识",
             value="",
-            placeholder="必须明确输入 run_id；不会自动读取 latest artifact",
+            placeholder="必须明确输入；不会自动读取其他运行的最新证据",
             key="reports_explicit_historical_run_id",
         )
-        if st.button("读取该 run 的最终报告", key="reports_select_historical_run"):
+        if st.button("读取该次运行的最终报告", key="reports_select_historical_run"):
             requested = historical_run_id.strip()
             if requested:
                 set_selected_evidence_run_id(requested)
                 run_id = requested
             else:
-                st.warning("请输入明确的历史 run_id。")
+                st.warning("请输入明确的历史运行原始标识。")
     return run_id
 
 
@@ -125,10 +134,10 @@ def render_report_view(client: HmarsApiClient, limit: int = 20) -> None:
     """Render only the selected run's manifest-bound final report."""
 
     del limit  # Legacy signature compatibility; reports no longer use a latest list.
-    st.markdown("本页只读取当前选定 run 的最终报告，不会用其他运行的 latest artifact 补齐缺失证据。")
+    st.markdown("本页只读取当前选定运行的最终报告，不会使用其他运行的最新证据补齐缺失项。")
     run_id = _render_run_selector()
     if not run_id:
-        render_warning_box("尚未选定运行。请先完成一次运行，或明确输入历史 run_id。")
+        render_warning_box("尚未选定运行。请先完成一次运行，或明确输入历史运行原始标识。")
         return
 
     manifest, manifest_error = _load_run_manifest(client, run_id)
@@ -137,27 +146,29 @@ def render_report_view(client: HmarsApiClient, limit: int = 20) -> None:
         return
     if str(manifest.get("run_id") or "") != run_id:
         render_warning_box(
-            f"run manifest 绑定不一致：请求 {run_id}，返回 {manifest.get('run_id') or '-'}。"
+            "运行证据绑定不一致：请求 "
+            f"{short_id(run_id, 'run')}，返回 "
+            f"{short_id(manifest.get('run_id'), 'run')}。"
         )
         return
 
     report_path = manifest.get("final_report_artifact")
     if not report_path:
         render_warning_box(
-            "当前运行缺失 final_report_artifact；未回退到其他运行的 latest 报告。"
+            "当前运行缺失最终报告证据；未使用其他运行的最新报告补齐。"
         )
         return
     content_response = client.get_run_artifact(run_id, str(report_path))
     if not content_response.get("success"):
         render_warning_box(
             content_response.get("error")
-            or f"当前运行缺失最终报告 artifact：{report_path}"
+            or "当前运行缺失最终报告证据"
         )
         return
     markdown = parse_report_markdown(content_response)
     if not markdown:
         render_warning_box(
-            f"当前运行的最终报告为空或格式无效：{report_path}；未读取其他运行补齐。"
+            "当前运行的最终报告为空或格式无效；未读取其他运行补齐。"
         )
         return
 
@@ -168,19 +179,31 @@ def render_report_view(client: HmarsApiClient, limit: int = 20) -> None:
     )
     filename = Path(str(report_path)).name
     st.caption(
-        f"证据 run_id：{run_id} | 报告 plan_id：{manifest.get('report_plan_id') or '-'} | "
-        f"artifact：{report_path}"
+        f"运行证据：{display_ref(run_id, 'run')} | "
+        f"报告绑定方案：{display_ref(manifest.get('report_plan_id'), 'plan')} | "
+        f"证据类型：{artifact_display(report_path)}"
     )
+    with st.expander("技术追溯信息", expanded=False):
+        st.json({
+            "运行原始标识": run_id,
+            "报告方案原始标识": manifest.get("report_plan_id"),
+            "证据文件路径": report_path,
+        })
     _summary_cards(filename, markdown)
     _render_evidence_recap(manifest, final_acceptance)
     if acceptance_error:
-        st.warning(f"当前运行 Final Acceptance 证据缺失：{acceptance_error}")
-    risk_rows = _risk_rows(markdown)
+        st.warning(f"当前运行的最终验收证据缺失：{acceptance_error}")
+    projected_markdown = _project_report_markdown(markdown, manifest)
+    risk_rows = _risk_rows(projected_markdown)
     if risk_rows:
         st.subheader("风险摘要")
         st.dataframe(pd.DataFrame(risk_rows), use_container_width=True)
-    st.download_button("下载当前运行最终报告", markdown, file_name=filename)
-    st.markdown(markdown)
+    st.download_button(
+        "下载当前运行最终报告",
+        projected_markdown,
+        file_name="H-MARS最终运行报告.md",
+    )
+    st.markdown(projected_markdown)
 
 
 def _build_evidence_recap(
@@ -205,11 +228,119 @@ def _render_evidence_recap(
     summary = _build_evidence_recap(manifest, final_acceptance)
     st.subheader("同一运行证据链")
     plan_cols = st.columns(4)
-    plan_cols[0].metric("初始方案", summary["initial_plan_id"])
-    plan_cols[1].metric("Judge 选择候选", summary["judge_selected_candidate_id"])
-    plan_cols[2].metric("优化后方案", summary["optimized_plan_id"])
-    plan_cols[3].metric("最终执行方案", summary["final_executed_plan_id"])
+    plan_cols[0].metric("初始方案", short_id(summary["initial_plan_id"], "plan"))
+    plan_cols[1].metric(
+        "综合裁决候选",
+        short_id(summary["judge_selected_candidate_id"], "candidate"),
+    )
+    plan_cols[2].metric("优化后方案", short_id(summary["optimized_plan_id"], "plan"))
+    plan_cols[3].metric(
+        "最终执行方案",
+        short_id(summary["final_executed_plan_id"], "plan"),
+    )
     quality_cols = st.columns(3)
-    quality_cols[0].metric("Planning Quality", _status_label(summary["planning_quality"]))
-    quality_cols[1].metric("Execution Quality", _status_label(summary["execution_quality"]))
-    quality_cols[2].metric("Final Acceptance", _status_label(summary["final_acceptance"]))
+    quality_cols[0].metric("规划质量", _status_label(summary["planning_quality"]))
+    quality_cols[1].metric("执行质量", _status_label(summary["execution_quality"]))
+    quality_cols[2].metric("最终验收状态", _status_label(summary["final_acceptance"]))
+
+
+def _project_report_markdown(
+    markdown: str,
+    manifest: dict[str, Any],
+) -> str:
+    """Project report evidence by semantic role, never by ambiguous global ID."""
+
+    projected = str(markdown)
+    roles = [
+        (
+            manifest.get("judge_selected_candidate_id"),
+            "candidate",
+            (
+                "judge_selected_candidate_id",
+                "selected_plan_id",
+                "Judge 选择候选",
+                "综合裁决候选",
+                "裁决候选",
+            ),
+        ),
+        (
+            manifest.get("initial_best_plan_id"),
+            "plan",
+            (
+                "initial_best_plan_id",
+                "initial_plan_id",
+                "初始最优方案",
+                "初始方案",
+            ),
+        ),
+        (
+            manifest.get("adopted_optimized_plan_id"),
+            "plan",
+            (
+                "adopted_optimized_plan_id",
+                "optimized_plan_id",
+                "采纳的优化方案",
+                "优化后方案",
+            ),
+        ),
+        (
+            manifest.get("simulation_final_plan_id"),
+            "plan",
+            (
+                "simulation_final_plan_id",
+                "final_executed_plan_id",
+                "仿真最终方案",
+                "最终执行方案",
+            ),
+        ),
+        (
+            manifest.get("report_plan_id"),
+            "plan",
+            ("report_plan_id", "报告绑定方案"),
+        ),
+        (
+            manifest.get("run_id"),
+            "run",
+            ("run_id", "运行编号"),
+        ),
+    ]
+    for raw_value, kind, labels in roles:
+        if not raw_value:
+            continue
+        raw = str(raw_value)
+        rendered = display_ref(raw, kind)
+        for label in labels:
+            escaped_label = re.escape(label)
+            escaped_raw = re.escape(raw)
+            # Inline key/value and normal prose forms.
+            projected = re.sub(
+                rf"({escaped_label}\s*(?:(?:[:=：]|为)\s*)?)"
+                rf"`?{escaped_raw}`?",
+                lambda match, value=rendered: match.group(1) + value,
+                projected,
+            )
+            # Markdown table cells: | field | raw-value |
+            projected = re.sub(
+                rf"(\|\s*{escaped_label}\s*\|\s*)`?{escaped_raw}`?(?=\s*\|)",
+                lambda match, value=rendered: match.group(1) + value,
+                projected,
+            )
+
+    # Unlabelled occurrences use plan semantics when a value has multiple
+    # roles. Candidate-specific contexts above have already received C- refs.
+    fallback_roles: dict[str, set[str]] = {}
+    for raw_value, kind, _ in roles:
+        if raw_value:
+            fallback_roles.setdefault(str(raw_value), set()).add(kind)
+    for raw, kinds in sorted(
+        fallback_roles.items(),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    ):
+        kind = "plan" if "plan" in kinds else next(iter(kinds))
+        projected = re.sub(
+            rf"(?<![A-Za-z0-9_])`?{re.escape(raw)}`?(?![A-Za-z0-9_])",
+            display_ref(raw, kind),
+            projected,
+        )
+    return project_display_text(projected)

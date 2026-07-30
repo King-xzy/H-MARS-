@@ -8,6 +8,7 @@ import streamlit as st
 from hmars.dashboard.api_client import HmarsApiClient
 from hmars.dashboard.layout import render_section_title, render_warning_box
 from hmars.dashboard.session_state import get_last_full_run_result
+from hmars.presentation.display_labels import display_status, short_id
 
 
 def render_overview_page(client: HmarsApiClient) -> None:
@@ -51,7 +52,15 @@ def render_overview_page(client: HmarsApiClient) -> None:
     runs = client.list_runs(limit=10)
     if runs["success"]:
         st.write("最近运行任务")
-        st.dataframe(pd.DataFrame(runs["data"]), use_container_width=True)
+        frame = pd.DataFrame(runs["data"])
+        if "run_id" in frame:
+            frame["运行编号"] = frame["run_id"].map(
+                lambda value: short_id(value, "run")
+            )
+        if "status" in frame:
+            frame["运行状态"] = frame["status"].map(display_status)
+        frame = frame.drop(columns=["run_id", "status"], errors="ignore")
+        st.dataframe(frame, use_container_width=True)
 
 
 def _render_module_summary() -> None:
@@ -87,7 +96,10 @@ def _render_latest_run_summary() -> None:
     sched_meta = scheduling.get("metadata", {}) if isinstance(scheduling, dict) else {}
     metrics = scheduling.get("metrics", {}) if isinstance(scheduling, dict) else {}
     cards = {
-        "最佳方案": scheduling.get("best_plan_id") or scheduling.get("plan_id", "-"),
+        "最佳方案": short_id(
+            scheduling.get("best_plan_id") or scheduling.get("plan_id"),
+            "plan",
+        ),
         "完成率": simulation.get("completion_rate", "-") if isinstance(simulation, dict) else "-",
         "规则风险": scheduling.get("rule_violation_count", metrics.get("rule_violation_count", "-")),
         "交通风险": scheduling.get("traffic_conflict_count", metrics.get("traffic_conflict_count", "-")),

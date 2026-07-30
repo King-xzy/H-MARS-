@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import streamlit as st
 
+from hmars.presentation.display_labels import display_status, short_id
+
 
 def _metric_grid(items: list[tuple[str, object]]) -> None:
     cols = st.columns(max(1, min(4, len(items))))
@@ -29,10 +31,15 @@ def render_run_summary_cards(run_result: dict) -> None:
 
     _metric_grid(
         [
-            ("最佳方案", run_result.get("best_plan_id", "-")),
+            ("最佳方案", short_id(run_result.get("best_plan_id"), "plan")),
             ("最佳得分", run_result.get("best_score", "-")),
-            ("裁决结果", (run_result.get("judge_decision") or {}).get("decision", "-")),
-            ("状态", run_result.get("status", "-")),
+            (
+                "裁决结果",
+                display_status(
+                    (run_result.get("judge_decision") or {}).get("decision", "-")
+                ),
+            ),
+            ("状态", display_status(run_result.get("status", "-"))),
         ]
     )
 

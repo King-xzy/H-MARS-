@@ -21,6 +21,14 @@ from hmars.dashboard.session_state import (
     get_selected_evidence_run_id,
     set_selected_evidence_run_id,
 )
+from hmars.presentation.display_labels import (
+    display_agent_name,
+    display_field_name,
+    display_ref,
+    display_status,
+    project_display_text,
+    short_id,
+)
 
 
 AGENT_ORDER = [
@@ -121,7 +129,7 @@ def render_agent_view(client: HmarsApiClient) -> None:
 
     run_id = _render_run_selector()
     if not run_id:
-        st.warning("尚未选定运行。请先完成一次运行，或明确输入历史 run_id。")
+        st.warning("尚未选定运行。请先完成一次运行，或明确输入历史运行原始标识。")
         return
     manifest, manifest_error = _load_run_manifest(client, run_id)
     if manifest_error:
@@ -129,7 +137,9 @@ def render_agent_view(client: HmarsApiClient) -> None:
         return
     if str(manifest.get("run_id") or "") != run_id:
         st.error(
-            f"run manifest 绑定不一致：请求 {run_id}，返回 {manifest.get('run_id') or '-'}。"
+            "运行证据绑定不一致："
+            f"请求 {short_id(run_id, 'run')}，返回 "
+            f"{short_id(manifest.get('run_id'), 'run')}。"
         )
         return
 
@@ -151,19 +161,19 @@ def render_agent_view(client: HmarsApiClient) -> None:
 
     if not opinions:
         st.warning(
-            "当前运行缺失可解析的 A2A opinions；未使用其他运行的 latest artifact，"
+            "当前运行缺失可解析的多智能体评价意见；未使用其他运行的最新证据，"
             "也未生成推测性兜底意见。"
         )
         st.json(
             {
-                "当前 run_id": run_id,
+                "当前运行编号": short_id(run_id, "run"),
                 "opinions 查找结果": opinion_source,
                 "messages 查找结果": message_source,
                 "解析诊断": parse_issue,
             }
         )
     if not messages:
-        st.warning("当前运行缺失可解析的 A2A messages；未回退到其他运行。")
+        st.warning("当前运行缺失可解析的多智能体协商消息；未回退到其他运行。")
 
     final_acceptance, acceptance_source = _manifest_json_artifact(
         client,
@@ -173,7 +183,7 @@ def render_agent_view(client: HmarsApiClient) -> None:
     )
     if not final_acceptance:
         st.warning(
-            "当前运行缺失 Final Acceptance 证据；质量状态显示为“-”，"
+            "当前运行缺失最终验收证据；质量状态显示为“-”，"
             "未从其他运行补齐。"
         )
     scheduling = _scheduling_summary(run_id, manifest, messages)
@@ -194,7 +204,7 @@ def render_agent_view(client: HmarsApiClient) -> None:
     _render_contribution_evidence(scheduling)
     _render_llm_status(opinions)
 
-    with st.expander("A2A artifact 读取信息", expanded=False):
+    with st.expander("多智能体证据技术追溯信息", expanded=False):
         st.json(
             {
                 "opinions_source": opinion_source,
@@ -264,20 +274,20 @@ def _selected_run_id() -> str | None:
 
 def _render_run_selector() -> str | None:
     run_id = _selected_run_id()
-    with st.expander("按 run_id 查看历史协作证据", expanded=run_id is None):
+    with st.expander("按运行编号查看历史协作证据", expanded=run_id is None):
         historical_run_id = st.text_input(
-            "历史 run_id",
+            "历史运行原始标识",
             value="",
-            placeholder="必须明确输入 run_id；不会自动读取 latest artifact",
+            placeholder="必须明确输入；不会自动读取其他运行的最新证据",
             key="agents_explicit_historical_run_id",
         )
-        if st.button("读取该 run 的 Agent 证据", key="agents_select_historical_run"):
+        if st.button("读取该次运行的智能体证据", key="agents_select_historical_run"):
             requested = historical_run_id.strip()
             if requested:
                 set_selected_evidence_run_id(requested)
                 run_id = requested
             else:
-                st.warning("请输入明确的历史 run_id。")
+                st.warning("请输入明确的历史运行原始标识。")
     return run_id
 
 
@@ -471,15 +481,32 @@ def _render_candidate_ranking(
     st.subheader("候选方案排名与裁决")
     rows = _build_candidate_ranking_rows(scheduling, opinions, messages)
     if not rows:
-        st.info("本次运行未提供结构化 candidate_evaluations，候选排名暂不可用。")
+        st.info("本次运行未提供结构化候选评价证据，候选排名暂不可用。")
         return
     frame = pd.DataFrame(rows)
     for column in ("初始得分", "canonical score"):
         frame[column] = frame[column].map(str)
+    frame["候选方案编号"] = frame["plan_id"].map(
+        lambda value: short_id(value, "candidate")
+    )
+    frame = frame.rename(columns={"canonical score": "统一口径综合得分"})
+    frame = frame[
+        [
+            "排名",
+            "候选方案编号",
+            "中文名称",
+            "初始得分",
+            "统一口径综合得分",
+            "硬约束状态",
+            "支持数",
+            "反对数",
+            "Judge 选中",
+        ]
+    ]
     st.dataframe(frame, use_container_width=True, hide_index=True)
     st.caption(
-        "初始得分、canonical score 与硬约束状态只展示 artifact 中的真实字段；"
-        "支持数/反对数仅统计明确标记为 support/oppose 的不同 Agent，suggest 不计为支持。"
+        "初始得分、统一口径综合得分与硬约束状态只展示运行证据中的真实字段；"
+        "支持数/反对数仅统计明确支持或反对的不同智能体，条件性建议不计为支持。"
     )
 
 
@@ -588,7 +615,7 @@ def _render_flow_overview(opinions: list[dict[str, Any]]) -> None:
         metadata = opinion.get("metadata", {}) if isinstance(opinion, dict) else {}
         rows.append(
             {
-                "智能体名称": agent,
+                "智能体名称": display_agent_name(agent),
                 "中文职责": AGENT_ROLES[agent],
                 "LLM 状态": _source_label(metadata.get("llm_source")),
                 "是否产出意见": "是" if opinion else "否",
@@ -596,7 +623,7 @@ def _render_flow_overview(opinions: list[dict[str, Any]]) -> None:
             }
         )
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    st.caption("流程链：" + " -> ".join(AGENT_ORDER))
+    st.caption("流程链：" + " → ".join(display_agent_name(agent) for agent in AGENT_ORDER))
 
 
 def _render_opinion_table(opinions: list[dict[str, Any]]) -> None:
@@ -607,17 +634,21 @@ def _render_opinion_table(opinions: list[dict[str, Any]]) -> None:
         agent = opinion.get("agent_name", "-")
         rows.append(
             {
-                "智能体": agent,
+                "智能体": display_agent_name(agent),
                 "角色": AGENT_ROLES.get(agent, "-"),
-                "关注目标": AGENT_OBJECTIVES.get(agent, opinion.get("objective", "-")),
+                "关注目标": project_display_text(
+                    AGENT_OBJECTIVES.get(agent, opinion.get("objective", "-"))
+                ),
                 "立场": _position_label(opinion.get("position")),
-                "意见摘要": opinion.get("reason", "-"),
+                "意见摘要": project_display_text(opinion.get("reason", "-")),
                 "证据来源": _evidence_summary(opinion),
                 "置信度": opinion.get("confidence", "-"),
                 "LLM 来源": _source_label(metadata.get("llm_source")),
                 "调用状态": "成功" if metadata.get("llm_success") else "失败或兜底",
-                "影响的方案 ID": opinion.get("plan_id") or "-",
-                "opinion_source": metadata.get("opinion_source", "real_agent_output"),
+                "关联方案": short_id(opinion.get("plan_id"), "plan"),
+                "意见来源": _source_label(
+                    metadata.get("opinion_source", "real_agent_output")
+                ),
             }
         )
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
@@ -635,7 +666,17 @@ def _render_collaboration_chain(messages: list[dict[str, Any]]) -> None:
         ("JudgeAgent", "综合所有证据，形成最终方案裁决。"),
         ("ReportAgent", "接收裁决结果，生成可解释报告。"),
     ]
-    st.dataframe(pd.DataFrame(chain_rows, columns=["智能体", "协作信息流"]), use_container_width=True, hide_index=True)
+    st.dataframe(
+        pd.DataFrame(
+            [
+                (display_agent_name(agent), description)
+                for agent, description in chain_rows
+            ],
+            columns=["智能体", "协作信息流"],
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
 
     message_rows = []
     for message in messages:
@@ -645,15 +686,26 @@ def _render_collaboration_chain(messages: list[dict[str, Any]]) -> None:
         receiver = message.get("to_agent") or message.get("receiver_agent")
         message_rows.append(
             {
-                "sender -> receiver": f"{sender} -> {receiver}",
-                "message_type": message.get("message_type"),
-                "intent": message.get("intent"),
-                "summary": payload.get("reason") or content.get("summary") or str(content or payload)[:160],
-                "round_id": payload.get("round_id", (message.get("metadata") or {}).get("round_id")),
-                "plan_version": payload.get("plan_version"),
-                "candidate_id": payload.get("candidate_id"),
-                "position": payload.get("position"),
-                "utility_change": payload.get("utility_change"),
+                "消息方向": (
+                    f"{display_agent_name(sender)} → {display_agent_name(receiver)}"
+                ),
+                "消息类型": _position_label(
+                    payload.get("position") or message.get("message_type")
+                ),
+                "协作意图": project_display_text(message.get("intent")),
+                "内容摘要": project_display_text(
+                    payload.get("reason")
+                    or content.get("summary")
+                    or str(content or payload)[:160]
+                ),
+                "协商轮次": payload.get(
+                    "round_id",
+                    (message.get("metadata") or {}).get("round_id"),
+                ),
+                "方案版本": payload.get("plan_version"),
+                "候选方案": short_id(payload.get("candidate_id"), "candidate"),
+                "立场": _position_label(payload.get("position")),
+                "效用变化": payload.get("utility_change"),
             }
         )
     if message_rows:
@@ -678,11 +730,17 @@ def _render_debate_rounds(
     cols[0].metric("Debate 轮数", debate.get("round_count", 0))
     cols[1].metric("Round1 冲突数", summary["conflict_count"])
     cols[2].metric("冲突主题数", len(summary["topics"]))
-    cols[3].metric("折中候选", summary["compromise_candidate"])
+    cols[3].metric(
+        "折中候选",
+        short_id(summary["compromise_candidate"], "candidate"),
+    )
     cols[4].metric("Debate 状态", _status_label(summary["debate_status"]))
     judge_cols = st.columns(2)
-    judge_cols[0].metric("Judge 状态", summary["judge_decision"])
-    judge_cols[1].metric("最终裁决候选", summary["judge_selected_plan_id"])
+    judge_cols[0].metric("裁决状态", _status_label(summary["judge_decision"]))
+    judge_cols[1].metric(
+        "最终裁决候选",
+        short_id(summary["judge_selected_plan_id"], "candidate"),
+    )
     st.write("冲突主题：" + ("；".join(summary["topics"]) if summary["topics"] else "-"))
     st.caption(
         f"冲突数按真实 Round1 oppose/warning 消息计数；artifact 记录值："
@@ -693,24 +751,36 @@ def _render_debate_rounds(
         payload = message.get("payload", {}) if isinstance(message, dict) else {}
         rows.append(
             {
-                "round": payload.get("round_id"),
-                "from": message.get("from_agent"),
-                "to": message.get("to_agent"),
-                "position": payload.get("position"),
-                "candidate": payload.get("candidate_id"),
-                "argument": payload.get("argument") or payload.get("reason"),
-                "confidence": message.get("confidence"),
-                "utility_change": payload.get("utility_change"),
+                "协商轮次": payload.get("round_id"),
+                "发送方": display_agent_name(message.get("from_agent")),
+                "接收方": display_agent_name(message.get("to_agent")),
+                "立场": _position_label(payload.get("position")),
+                "候选方案": short_id(payload.get("candidate_id"), "candidate"),
+                "论据": project_display_text(
+                    payload.get("argument") or payload.get("reason")
+                ),
+                "置信度": message.get("confidence"),
+                "效用变化": payload.get("utility_change"),
             }
         )
     if rows:
         with st.expander("查看三轮 Debate 消息明细", expanded=False):
-            st.dataframe(pd.DataFrame(rows).sort_values("round"), use_container_width=True, hide_index=True)
+            st.dataframe(
+                pd.DataFrame(rows).sort_values("协商轮次"),
+                use_container_width=True,
+                hide_index=True,
+            )
     utility = debate.get("utility_change_by_candidate", {})
     if utility:
         utility_frame = pd.DataFrame(
-            {"candidate": list(utility), "utility_change": list(utility.values())}
-        ).set_index("candidate")
+            {
+                "候选方案": [
+                    short_id(value, "candidate")
+                    for value in utility
+                ],
+                "效用变化": list(utility.values()),
+            }
+        ).set_index("候选方案")
         st.bar_chart(utility_frame)
 
 
@@ -725,13 +795,20 @@ def _render_game_matrix(messages: list[dict[str, Any]], judge: dict[str, Any]) -
         rows.append(
             {
                 "博弈主题": topic["theme"],
-                "参与智能体": " / ".join(topic["agents"]) or "-",
+                "参与智能体": " / ".join(
+                    display_agent_name(agent) for agent in topic["agents"]
+                ) or "-",
                 "冲突消息数": topic["count"],
-                "涉及候选": ", ".join(topic["candidate_ids"]) or "-",
-                "真实论据摘录": _short_error(topic["evidence"][0], 180)
+                "涉及候选": "、".join(
+                    short_id(value, "candidate")
+                    for value in topic["candidate_ids"]
+                ) or "-",
+                "真实论据摘录": project_display_text(
+                    _short_error(topic["evidence"][0], 180)
+                )
                 if topic["evidence"]
                 else "-",
-                "Judge 最终裁决": judge.get("decision") or "-",
+                "综合裁决结果": _status_label(judge.get("decision")),
             }
         )
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
@@ -767,28 +844,30 @@ def _build_judge_explanation(
         execution_explanation = "-"
     elif final_plan_id != "-" and str(final_plan_id) != str(selected_plan_id):
         execution_explanation = (
-            f"Judge 选择的是候选 {selected_plan_id}，但未直接作为最终执行方案；"
-            f"OptimizationLoop 随后生成并校验了新方案 {final_plan_id}。"
+            f"综合裁决选择的是候选 {short_id(selected_plan_id, 'candidate')}，"
+            "但未直接作为最终执行方案；"
+            f"闭环优化器随后生成并校验了新方案 "
+            f"{short_id(final_plan_id, 'plan')}。"
         )
     elif judge.get("plan_replaced") is True:
-        execution_explanation = "Judge artifact 记录 plan_replaced=true，候选已被替换为裁决方案。"
+        execution_explanation = "裁决证据记录候选已被替换为裁决方案。"
     elif judge.get("plan_replaced") is False:
         execution_explanation = (
-            "Judge artifact 记录 plan_replaced=false；该候选作为后续优化/验证的起点，"
-            "没有被 Judge 直接改写。"
+            "裁决证据记录该候选未被直接替换；它作为后续优化与验证的起点，"
+            "没有被综合裁决器直接改写。"
         )
     else:
         execution_explanation = "-"
 
     if feasible is True:
-        guard_explanation = "候选评估记录 feasible=true，硬约束守卫允许其继续进入后续流程。"
+        guard_explanation = "候选评估记录硬约束可行，允许其继续进入后续流程。"
     elif feasible is False:
         guard_explanation = (
-            "候选评估记录 feasible=false，硬约束守卫不允许把该候选直接视为可执行终态；"
+            "候选评估记录硬约束不可行，不能把该候选直接视为可执行终态；"
             "必须继续优化、验证或人工复核。"
         )
     else:
-        guard_explanation = "候选评估中未提供 feasible/hard_constraint_feasible 字段。"
+        guard_explanation = "候选评估中未提供明确的硬约束可行性证据。"
 
     decision = str(judge.get("decision") or "-")
     llm_metadata = judge.get("llm_metadata", {})
@@ -877,19 +956,52 @@ def _render_judge_panel(opinions: list[dict[str, Any]], judge: dict[str, Any], s
     cols[0].metric("Judge 选择候选", plan_fields["方案名称"])
     cols[1].metric("候选初始得分", selected_score)
     cols[2].metric("裁决结果", _status_label(explanation["decision"]))
-    cols[3].metric("裁决来源", explanation["decision_source"])
-    st.caption(f"方案编号：{plan_fields['方案编号']}")
-    st.write(f"明确支持该方案的 Agent：{', '.join(filter(None, supporting)) or '-'}")
-    st.write(f"反对或提供风险证据的 Agent：{', '.join(filter(None, risky)) or '-'}")
-    st.write(f"提出条件性建议的 Agent：{', '.join(filter(None, suggesting)) or '-'}")
-    st.markdown(f"**为什么选择这个候选：** {explanation['selection_reason']}")
-    st.markdown(f"**选择机制记录：** {explanation['selection_mechanism']}")
-    st.markdown(f"**为什么没有直接执行：** {explanation['not_directly_executed_reason']}")
-    st.markdown(f"**当前裁决状态含义：** {explanation['status_explanation']}")
-    st.markdown(f"**Feasibility guard：** {explanation['feasibility_guard']}")
-    st.markdown(f"**其他候选：** {explanation['other_candidates']}")
+    cols[3].metric("裁决来源", _source_label(explanation["decision_source"]))
+    st.caption(f"候选方案编号：{short_id(explanation['selected_plan_id'], 'candidate')}")
+    st.write(
+        "明确支持该方案的智能体："
+        + ("、".join(display_agent_name(agent) for agent in supporting) or "-")
+    )
+    st.write(
+        "反对或提供风险证据的智能体："
+        + ("、".join(display_agent_name(agent) for agent in risky) or "-")
+    )
+    st.write(
+        "提出条件性建议的智能体："
+        + ("、".join(display_agent_name(agent) for agent in suggesting) or "-")
+    )
+    st.markdown(
+        "**为什么选择这个候选：** "
+        + project_display_text(explanation["selection_reason"])
+    )
+    st.markdown(
+        "**选择机制记录：** "
+        + project_display_text(explanation["selection_mechanism"])
+    )
+    st.markdown(
+        "**为什么没有直接执行：** "
+        + project_display_text(explanation["not_directly_executed_reason"])
+    )
+    st.markdown(
+        "**当前裁决状态含义：** "
+        + project_display_text(explanation["status_explanation"])
+    )
+    st.markdown(
+        "**可行性守卫：** "
+        + project_display_text(explanation["feasibility_guard"])
+    )
+    st.markdown(
+        "**其他候选：** "
+        + project_display_text(explanation["other_candidates"])
+    )
     if judge.get("key_risks"):
-        st.warning("初始 Judge 风险（候选阶段）：" + "；".join(str(item) for item in judge.get("key_risks", [])))
+        st.warning(
+            "初始裁决风险（候选阶段）："
+            + "；".join(
+                project_display_text(item)
+                for item in judge.get("key_risks", [])
+            )
+        )
     with st.expander("裁决状态口径", expanded=False):
         st.dataframe(
             pd.DataFrame(
@@ -1051,17 +1163,54 @@ def _render_optimization_trajectory(
 ) -> None:
     st.subheader("从候选到执行的完整优化轨迹")
     rows = _build_optimization_trajectory(scheduling, simulation)
-    frame = pd.DataFrame(rows)
+    technical_frame = pd.DataFrame(rows)
+    frame = technical_frame.copy()
+    stage_labels = {
+        "Debate 折中候选": "多轮协商折中候选",
+        "Judge 选择": "综合裁决选择",
+        "OptimizationDirective": "结构化优化指令",
+    }
+    frame["阶段"] = frame["阶段"].map(lambda value: stage_labels.get(value, value))
+    frame["方案版本编号"] = [
+        short_id(
+            row.get("plan_id"),
+            "candidate" if row.get("阶段") in {"Debate 折中候选", "Judge 选择"} else "plan",
+        )
+        for row in rows
+    ]
+    frame["状态/结果"] = frame["状态/结果"].map(display_status)
     frame["得分/数量"] = frame["得分/数量"].map(str)
-    st.dataframe(frame, use_container_width=True, hide_index=True)
+    frame["证据摘要"] = frame["真实依据"].map(_trajectory_evidence_label)
+    st.dataframe(
+        frame[["阶段", "方案版本编号", "状态/结果", "得分/数量", "证据摘要"]],
+        use_container_width=True,
+        hide_index=True,
+    )
     st.caption(
-        "该链只连接 artifact 中已有的方案 ID、指令数量和仿真结果；"
+        "该链只连接运行证据中已有的方案版本、指令数量和仿真结果；"
         "缺失节点显示“-”，不会推断未记录的执行步骤。"
     )
+    with st.expander("优化轨迹技术追溯字段", expanded=False):
+        st.dataframe(technical_frame, use_container_width=True, hide_index=True)
+
+
+def _trajectory_evidence_label(value: object) -> str:
+    text = str(value or "-")
+    labels = {
+        "baseline_plan / optimization_trace": "初始计划与闭环优化轨迹",
+        "a2a_debate.recommended_candidate_id": "多智能体协商折中结果",
+    }
+    if text in labels:
+        return labels[text]
+    if text.startswith("decision_source="):
+        return "综合裁决来源：" + display_status(text.split("=", 1)[1])
+    if text.startswith("stopped_reason="):
+        return "闭环停止原因：" + display_status(text.split("=", 1)[1])
+    return project_display_text(text)
 
 
 def _render_optimization_advisor_panel(scheduling: dict[str, Any]) -> None:
-    st.subheader("LLMOptimizationAdvisor 优化建议")
+    st.subheader("大模型优化顾问建议")
     advice = _section(scheduling, "llm_optimization_advice")
     trace = _section(scheduling, "optimization_trace")
     adjustments = _section(scheduling, "llm_score_adjustments")
@@ -1071,20 +1220,26 @@ def _render_optimization_advisor_panel(scheduling: dict[str, Any]) -> None:
     adjustments = adjustments if isinstance(adjustments, list) else []
     gate = gate if isinstance(gate, dict) else {}
     if not any([advice, trace, adjustments, gate]):
-        st.info("本次运行尚未读取到优化闭环 artifact。系统仍可展示多智能体协作与裁决过程。")
+        st.info("本次运行尚未读取到优化闭环证据。系统仍可展示多智能体协作与裁决过程。")
         return
     cols = st.columns(4)
-    cols[0].metric("质量等级", gate.get("quality_level", "-") if isinstance(gate, dict) else "-")
-    cols[1].metric("建议来源", advice.get("advisor_source", "-") if isinstance(advice, dict) else "-")
+    cols[0].metric(
+        "质量等级",
+        display_status(gate.get("quality_level", "-")) if isinstance(gate, dict) else "-",
+    )
+    cols[1].metric(
+        "建议来源",
+        _source_label(advice.get("advisor_source", "-")) if isinstance(advice, dict) else "-",
+    )
     cols[2].metric("是否影响排序", "是" if trace.get("changed_by_llm_guidance") else "否")
     cols[3].metric("得分提升", trace.get("score_improvement", "-"))
     if isinstance(advice, dict) and advice.get("explanation"):
-        st.markdown(advice["explanation"])
+        st.markdown(project_display_text(advice["explanation"]))
     directive_rows = [
         {
-            "优化动作": item.get("action"),
-            "原因": item.get("reason"),
-            "预期效果": item.get("expected_effect"),
+            "优化动作": display_status(item.get("action")),
+            "原因": project_display_text(item.get("reason")),
+            "预期效果": project_display_text(item.get("expected_effect")),
             "强度": item.get("strength"),
         }
         for item in advice.get("directives", [])
@@ -1130,17 +1285,17 @@ def _build_contribution_rows(scheduling: dict[str, Any]) -> list[dict[str, Any]]
         parameters = item.get("accepted_parameters", [])
         rows.append(
             {
-                "智能体": item.get("agent_name") or "-",
-                "目标指标": item.get("objective") or "-",
+                "智能体": display_agent_name(item.get("agent_name")),
+                "目标指标": project_display_text(item.get("objective") or "-"),
                 "贡献证据状态": CONTRIBUTION_STATUS_LABELS.get(status, "-"),
                 "证据状态代码": status,
                 "优化前": _value_or_dash(item.get("before")),
                 "优化后": _value_or_dash(item.get("after")),
                 "采纳指令数": _value_or_dash(item.get("accepted_directive_count")),
-                "采纳参数": "、".join(str(value) for value in parameters)
+                "采纳参数": "、".join(display_field_name(value) for value in parameters)
                 if isinstance(parameters, list) and parameters
                 else "-",
-                "系统证据声明": item.get("claim") or "-",
+                "系统证据声明": project_display_text(item.get("claim") or "-"),
             }
         )
     return rows
@@ -1150,25 +1305,37 @@ def _render_contribution_evidence(scheduling: dict[str, Any]) -> None:
     report = _section(scheduling, "agent_contribution_report")
     if not isinstance(report, dict) or not report:
         return
-    st.subheader("Agent 贡献证据")
+    st.subheader("智能体贡献证据")
     rows = _build_contribution_rows(scheduling)
     cols = st.columns(4)
-    cols[0].metric("初始方案", report.get("baseline_plan_id") or "-")
-    cols[1].metric("最终方案", report.get("final_plan_id") or "-")
+    cols[0].metric(
+        "初始方案",
+        short_id(report.get("baseline_plan_id"), "plan"),
+    )
+    cols[1].metric(
+        "最终方案",
+        short_id(report.get("final_plan_id"), "plan"),
+    )
     structural_change = report.get("plan_structurally_changed")
     cols[2].metric(
         "结构是否变化",
         "是" if structural_change is True else "否" if structural_change is False else "-",
     )
-    cols[3].metric("直接有效 Agent 数", _value_or_dash(report.get("effective_agent_count")))
+    cols[3].metric("直接有效智能体数", _value_or_dash(report.get("effective_agent_count")))
     if rows:
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        display_frame = pd.DataFrame(rows).drop(
+            columns=["证据状态代码"],
+            errors="ignore",
+        )
+        st.dataframe(display_frame, use_container_width=True, hide_index=True)
+        with st.expander("贡献证据技术状态", expanded=False):
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
     else:
-        st.info("贡献报告存在，但未包含逐 Agent contributions。")
+        st.info("贡献报告存在，但未包含逐智能体贡献明细。")
     st.caption(
-        "贡献状态只依据已记录的指令采纳和指标前后值；不展示或补造 Agent 提升百分比。"
-        f"联合结果：{report.get('joint_outcome') or '-'}。"
-        f"证据策略：{report.get('evidence_policy') or '-'}"
+        "贡献状态只依据已记录的指令采纳和指标前后值；不展示或补造智能体提升百分比。"
+        f"联合结果：{display_status(report.get('joint_outcome'))}。"
+        f"证据策略：{display_status(report.get('evidence_policy'))}"
     )
 
 
@@ -1191,7 +1358,7 @@ def _render_llm_status(opinions: list[dict[str, Any]]) -> None:
             fallback.append(agent)
         rows.append(
             {
-                "智能体": agent,
+                "智能体": display_agent_name(agent),
                 "LLM 来源": _source_label(source),
                 "调用状态": "成功" if success else "失败或兜底",
                 "模型名称": metadata.get("llm_model", "-"),
@@ -1455,26 +1622,44 @@ def _render_evidence_consistency(
     evidence = _build_evidence_consistency(manifest, scheduling, final_acceptance)
     st.subheader("同一运行的裁决与执行证据")
     plan_cols = st.columns(3)
-    plan_cols[0].metric("Judge 选择候选", evidence["judge_selected_candidate_id"])
-    plan_cols[1].metric("优化后计划", evidence["optimized_plan_id"])
-    plan_cols[2].metric("最终执行计划", evidence["final_executed_plan_id"])
+    plan_cols[0].metric(
+        "综合裁决候选",
+        short_id(evidence["judge_selected_candidate_id"], "candidate"),
+    )
+    plan_cols[1].metric(
+        "优化后计划",
+        short_id(evidence["optimized_plan_id"], "plan"),
+    )
+    plan_cols[2].metric(
+        "最终执行计划",
+        short_id(evidence["final_executed_plan_id"], "plan"),
+    )
     status_cols = st.columns(4)
     status_cols[0].metric("Debate", _status_label(evidence["debate_status"]))
-    status_cols[1].metric("Planning Quality", _status_label(evidence["planning_quality"]))
-    status_cols[2].metric("Execution Quality", _status_label(evidence["execution_quality"]))
-    status_cols[3].metric("Final Acceptance", _status_label(evidence["final_status"]))
+    status_cols[1].metric("规划质量", _status_label(evidence["planning_quality"]))
+    status_cols[2].metric("执行质量", _status_label(evidence["execution_quality"]))
+    status_cols[3].metric("最终验收状态", _status_label(evidence["final_status"]))
     risk_rows = [
         {
             "风险阶段": "初始 Judge 风险",
-            "风险": "；".join(str(item) for item in evidence["initial_judge_risks"]) or "无",
+            "风险": "；".join(
+                project_display_text(item)
+                for item in evidence["initial_judge_risks"]
+            ) or "无",
         },
         {
             "风险阶段": "优化后已解决",
-            "风险": "；".join(str(item) for item in evidence["resolved_risks"]) or "无",
+            "风险": "；".join(
+                project_display_text(item)
+                for item in evidence["resolved_risks"]
+            ) or "无",
         },
         {
             "风险阶段": "最终仍存在",
-            "风险": "；".join(str(item) for item in evidence["remaining_risks"]) or "无",
+            "风险": "；".join(
+                project_display_text(item)
+                for item in evidence["remaining_risks"]
+            ) or "无",
         },
     ]
     st.dataframe(pd.DataFrame(risk_rows), use_container_width=True, hide_index=True)
@@ -1485,12 +1670,19 @@ def _position_label(position: object) -> str:
 
 
 def _status_label(status: object) -> str:
-    raw = str(status or "-")
-    return STATUS_LABELS.get(raw, raw)
+    return display_status(status)
 
 
 def _source_label(source: object) -> str:
-    return SOURCE_LABELS.get(str(source), str(source or "未知"))
+    raw = str(source or "未知")
+    labels = {
+        **SOURCE_LABELS,
+        "real_agent_output": "智能体真实输出",
+        "derived_from_agent_output": "由智能体输出归纳",
+        "derived_agent_output": "智能体输出归纳",
+        "algorithm_fallback": "确定性算法备用分析",
+    }
+    return labels.get(raw, display_status(raw))
 
 
 def _short_error(error: object, limit: int = 120) -> str:
@@ -1512,9 +1704,9 @@ def _evidence_summary(opinion: dict[str, Any]) -> str:
     metadata = opinion.get("metadata", {}) if isinstance(opinion, dict) else {}
     evidence = opinion.get("evidence", {})
     if metadata.get("opinion_source"):
-        return str(metadata["opinion_source"])
+        return _source_label(metadata["opinion_source"])
     if isinstance(evidence, dict) and evidence:
-        return ", ".join(list(evidence.keys())[:4])
+        return "、".join(display_field_name(key) for key in list(evidence.keys())[:4])
     if isinstance(evidence, list) and evidence:
         return f"{len(evidence)} 条证据"
-    return "A2A opinion"
+    return "智能体协作意见"

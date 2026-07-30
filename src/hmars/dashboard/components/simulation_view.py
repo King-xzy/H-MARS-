@@ -24,6 +24,13 @@ from hmars.dashboard.session_state import (
     get_selected_evidence_run_id,
     set_selected_evidence_run_id,
 )
+from hmars.presentation.display_labels import (
+    artifact_display,
+    display_event_name,
+    display_ref,
+    display_status,
+    short_id,
+)
 
 
 SPEED_OPTIONS = {"慢速：1000 ms": 1000, "标准：600 ms": 600, "快速：300 ms": 300}
@@ -37,28 +44,34 @@ def _load_simulation_artifact(client: HmarsApiClient, limit: int) -> tuple[dict[
     )
     if not run_id:
         historical_run = st.text_input(
-            "历史 run_id（必须显式输入）",
+            "历史运行原始标识（用于精确追溯）",
             value="",
             key="simulation_historical_run_id",
         ).strip()
         if not historical_run:
-            return None, "当前会话未选择 run_id；未读取 latest artifact"
+            return None, "当前会话未选择运行；未读取其他运行的最新证据"
         run_id = historical_run
         set_selected_evidence_run_id(run_id)
     manifest = result.get("run_manifest") if isinstance(result, dict) else None
     if not isinstance(manifest, dict) or str(manifest.get("run_id")) != str(run_id):
         manifest_response = client.get_run_manifest(str(run_id))
         if not manifest_response.get("success"):
-            return None, f"current_run:{run_id} manifest 缺失: {manifest_response.get('error')}"
+            return None, (
+                f"当前运行 {short_id(run_id, 'run')} 的证据清单缺失："
+                f"{manifest_response.get('error')}"
+            )
         manifest = manifest_response.get("data", {})
     path = manifest.get("simulation_artifact") if isinstance(manifest, dict) else None
     if not path:
-        return None, f"current_run:{run_id} 缺少 simulation_artifact；未回退 latest"
+        return None, (
+            f"当前运行 {short_id(run_id, 'run')} 缺少仿真结果；"
+            "未使用其他运行的数据补齐"
+        )
     content = _cached_run_simulation_artifact(client, str(run_id), str(path))
     source = (
-        f"manifest:{run_id}:{path}"
+        f"{display_ref(run_id, 'run')} · {artifact_display(path)}"
         if content.get("success")
-        else f"manifest:{run_id}:{path} 读取失败: {content.get('error')}"
+        else f"{display_ref(run_id, 'run')} 的仿真证据读取失败：{content.get('error')}"
     )
     return (content if content.get("success") else None), source
 
@@ -87,19 +100,19 @@ def render_simulation_view(client: HmarsApiClient, limit: int = 20) -> None:
 
     page_started = perf_counter()
     st.markdown("本页用于复盘仿真执行过程，包括机器人逐时间步移动、异常事件、重规划触发、任务完成和完整轨迹。")
-    with st.expander("按 run_id 查看历史仿真", expanded=False):
+    with st.expander("按运行编号查看历史仿真", expanded=False):
         historical_run_id = st.text_input(
-            "历史 run_id",
+            "历史运行原始标识",
             value="",
-            placeholder="必须明确输入 run_id；不会自动读取 latest artifact",
+            placeholder="必须明确输入；不会自动读取其他运行的最新证据",
             key="simulation_explicit_historical_run_id",
         )
-        if st.button("读取该 run 的仿真证据", key="simulation_select_historical_run"):
+        if st.button("读取该次运行的仿真证据", key="simulation_select_historical_run"):
             requested = historical_run_id.strip()
             if requested:
                 set_selected_evidence_run_id(requested)
             else:
-                st.warning("请输入明确的历史 run_id。")
+                st.warning("请输入明确的历史运行原始标识。")
     content_response, source = _load_simulation_artifact(client, limit)
     if not content_response:
         render_warning_box(f"无法读取仿真结果：{source}")
@@ -123,10 +136,10 @@ def render_simulation_view(client: HmarsApiClient, limit: int = 20) -> None:
         else {}
     )
     if quality:
-        st.subheader("Simulation Quality Feedback")
+        st.subheader("仿真执行质量反馈")
         quality_cols = st.columns(4)
         quality_cols[0].metric("实际完成率", f"{float(quality.get('actual_completion', 0)):.1%}")
-        quality_cols[1].metric("Deadline Delay", quality.get("deadline_delay", 0))
+        quality_cols[1].metric("截止期延迟", quality.get("deadline_delay", 0))
         quality_cols[2].metric("能源执行失败", quality.get("energy_failure", 0))
         quality_cols[3].metric("重规划成功率", f"{float(quality.get('replan_success', 0)):.1%}")
         conflict_cols = st.columns(5)
@@ -176,7 +189,7 @@ def render_simulation_view(client: HmarsApiClient, limit: int = 20) -> None:
         if quality_gate.get("accepted"):
             st.success("仿真质量门控通过。")
         else:
-            st.warning("仿真质量门控要求返回 OptimizationLoop：" + "；".join(quality_gate.get("reasons", [])))
+            st.warning("仿真质量门控要求返回闭环优化器：" + "；".join(quality_gate.get("reasons", [])))
     render_simulation_warnings(simulation)
 
     frame_cache_key = f"_hmars_normalized_frames::{source}"
@@ -312,7 +325,7 @@ def _render_current_frame_panel(frame: dict[str, Any]) -> None:
     plan_fields = plan_display_fields(frame.get("plan_id"))
     cols2[2].metric("方案名称", plan_fields["方案名称"])
     cols2[3].metric("当前整体完成率", f"{float(frame.get('completion_rate', 0)):.1%}")
-    st.caption(f"方案编号：{plan_fields['方案编号']}")
+    st.caption(f"调度方案编号：{plan_fields['调度方案编号']}")
     st.info(frame.get("narrative", "当前时间步暂无执行说明。"))
 
     active_rows = []
@@ -322,10 +335,10 @@ def _render_current_frame_panel(frame: dict[str, Any]) -> None:
         active_rows.append(
             {
                 "机器人": _short_robot_id(robot.get("robot_id")),
-                "robot_id": robot.get("robot_id"),
+                "机器人编号": short_id(robot.get("robot_id"), "robot"),
                 "状态": _robot_status_label(robot.get("status")),
                 "任务阶段": _task_phase_label(robot.get("task_phase")),
-                "task_id": robot.get("task_id"),
+                "当前任务": short_id(robot.get("task_id"), "task"),
                 "下一目标": _target_text(robot.get("next_target")),
                 "电量": robot.get("battery"),
                 "是否重规划接管": robot.get("task_replanned", False),
@@ -352,10 +365,10 @@ def _render_current_frame_panel(frame: dict[str, Any]) -> None:
         st.json(
             {
                 "trigger": frame.get("active_replan_trigger"),
-                "old_plan_id": result.get("old_plan_id"),
-                "new_plan_id": result.get("new_plan_id"),
-                "success": result.get("success"),
-                "explanation": result.get("explanation"),
+                "原执行方案": display_ref(result.get("old_plan_id"), "plan"),
+                "新执行方案": display_ref(result.get("new_plan_id"), "plan"),
+                "执行结果": "成功" if result.get("success") else "失败",
+                "结果说明": result.get("explanation"),
             }
         )
         if result.get("old_plan_id") and result.get("old_plan_id") == result.get("new_plan_id"):
@@ -382,12 +395,18 @@ def _event_rows(simulation: dict[str, Any]) -> list[dict[str, Any]]:
         matching_triggers = [trigger for trigger in triggers if trigger.get("event_id") == event_id]
         rows.append(
             {
-                "event_id": event_id,
-                "trigger_time": event.get("trigger_time"),
-                "event_type": _event_type_label(event.get("event_type")),
-                "affected_robot_ids": event.get("affected_robot_ids", []),
-                "affected_task_ids": event.get("affected_task_ids", []),
-                "description": event.get("description"),
+                "事件编号": short_id(event_id, "event"),
+                "触发时刻": event.get("trigger_time"),
+                "事件类型": _event_type_label(event.get("event_type")),
+                "受影响机器人": [
+                    short_id(value, "robot")
+                    for value in event.get("affected_robot_ids", [])
+                ],
+                "受影响任务": [
+                    short_id(value, "task")
+                    for value in event.get("affected_task_ids", [])
+                ],
+                "事件说明": event.get("description"),
                 "是否触发重规划": event_id in trigger_event_ids,
                 "是否生成重规划结果": any(trigger.get("reason") in result_reasons for trigger in matching_triggers),
             }
@@ -400,17 +419,30 @@ def _replan_rows(simulation: dict[str, Any]) -> list[dict[str, Any]]:
     for result in simulation.get("replan_results", []):
         rows.append(
             {
-                "replan_id": result.get("replan_id"),
-                "reason": result.get("reason"),
-                "old_plan_id": result.get("old_plan_id"),
-                "new_plan_id": result.get("new_plan_id"),
-                "success": result.get("success"),
-                "skipped": result.get("skipped", False),
-                "skipped_reason": result.get("skipped_reason"),
-                "execution_plan_applied": (result.get("metadata") or {}).get("execution_plan_applied", False),
-                "validation_feasible": (result.get("metadata") or {}).get("validation_feasible"),
-                "explanation": result.get("explanation"),
-                "affected_tasks": result.get("affected_tasks", []),
+                "重规划编号": short_id(result.get("replan_id"), "replan"),
+                "触发原因": result.get("reason"),
+                "原执行方案": short_id(result.get("old_plan_id"), "plan"),
+                "新执行方案": short_id(result.get("new_plan_id"), "plan"),
+                "是否成功": "是" if result.get("success") else "否",
+                "是否跳过": "是" if result.get("skipped", False) else "否",
+                "跳过原因": result.get("skipped_reason"),
+                "是否应用到执行计划": (
+                    "是"
+                    if (result.get("metadata") or {}).get("execution_plan_applied", False)
+                    else "否"
+                ),
+                "可行性校验": (
+                    "通过"
+                    if (result.get("metadata") or {}).get("validation_feasible") is True
+                    else "未通过"
+                    if (result.get("metadata") or {}).get("validation_feasible") is False
+                    else "-"
+                ),
+                "结果说明": result.get("explanation"),
+                "受影响任务": [
+                    short_id(value, "task")
+                    for value in result.get("affected_tasks", [])
+                ],
             }
         )
     return rows
@@ -423,16 +455,16 @@ def _task_rows(simulation: dict[str, Any]) -> list[dict[str, Any]]:
     for task in last.get("task_states", []) if isinstance(last, dict) else []:
         rows.append(
             {
-                "task_id": task.get("task_id"),
-                "assigned_robot_id": task.get("assigned_robot_id"),
-                "start_time": task.get("start_time"),
-                "finish_time": task.get("finish_time"),
-                "status": task.get("status"),
+                "任务编号": short_id(task.get("task_id"), "task"),
+                "分配机器人": short_id(task.get("assigned_robot_id"), "robot"),
+                "开始时刻": task.get("start_time"),
+                "完成时刻": task.get("finish_time"),
+                "状态": display_status(task.get("status")),
                 "任务阶段": _task_phase_label(task.get("phase")),
                 "取货位置": _target_text(task.get("pickup_location")),
                 "交付位置": _target_text(task.get("delivery_location")),
                 "是否经过重规划": task.get("replanned", False),
-                "delay": task.get("delay", 0),
+                "延迟": task.get("delay", 0),
             }
         )
     return rows
@@ -476,14 +508,14 @@ def _render_simulation_warnings(simulation: dict[str, Any]) -> None:
     triggers = simulation.get("replan_triggers", [])
     results = simulation.get("replan_results", [])
     if len(triggers) > len(results):
-        st.warning("有事件触发了重规划信号，但未生成重规划结果，请检查 skipped reason 或 max_replans。")
+        st.warning("有事件触发了重规划信号，但未生成重规划结果，请检查跳过原因或重规划次数上限。")
     if any(item.get("skipped") for item in results):
-        st.warning("存在 skipped replan_result，请查看 skipped_reason。")
+        st.warning("存在被跳过的重规划结果，请查看跳过原因。")
     if any(item.get("old_plan_id") == item.get("new_plan_id") for item in results):
-        st.warning("当前重规划复用了原方案 ID，后续建议生成版本化 replan_id。")
+        st.warning("当前重规划沿用了原方案，未形成新的版本化执行方案。")
     charger_events = [item for item in simulation.get("injected_events", []) if str(item.get("event_type", "")).endswith("charger_occupied")]
     if charger_events and not any("charger_occupied" in str(item.get("reason", "")) and item.get("success") for item in results):
-        st.info("charger_occupied 事件没有生成成功重规划结果，请查看 skipped_reason 或 max_replans。")
+        st.info("充电设施占用事件没有生成成功重规划结果，请查看跳过原因或重规划次数上限。")
     urgent_events = [item for item in simulation.get("injected_events", []) if str(item.get("event_type", "")).endswith("urgent_order_inserted")]
     task_ids = {
         task.get("task_id")
@@ -502,12 +534,18 @@ def _render_simulation_warnings(simulation: dict[str, Any]) -> None:
 def _current_event_rows(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
-            "event_id": event.get("event_id"),
-            "event_type": _event_type_label(event.get("event_type")),
-            "trigger_time": event.get("trigger_time"),
-            "affected_robot_ids": event.get("affected_robot_ids", []),
-            "affected_task_ids": event.get("affected_task_ids", []),
-            "description": event.get("description"),
+            "事件编号": short_id(event.get("event_id"), "event"),
+            "事件类型": _event_type_label(event.get("event_type")),
+            "触发时刻": event.get("trigger_time"),
+            "受影响机器人": [
+                short_id(value, "robot")
+                for value in event.get("affected_robot_ids", [])
+            ],
+            "受影响任务": [
+                short_id(value, "task")
+                for value in event.get("affected_task_ids", [])
+            ],
+            "事件说明": event.get("description"),
         }
         for event in events
         if isinstance(event, dict)
@@ -515,16 +553,4 @@ def _current_event_rows(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _event_type_label(event_type: object) -> str:
-    labels = {
-        "robot_fault": "机器人故障",
-        "aisle_blocked": "通道堵塞",
-        "urgent_order_inserted": "紧急插单",
-        "charger_occupied": "充电桩占用",
-        "battery_drop": "电量异常下降",
-        "ROBOT_FAULT": "机器人故障",
-        "AISLE_BLOCKED": "通道堵塞",
-        "URGENT_ORDER_INSERTED": "紧急插单",
-        "CHARGER_OCCUPIED": "充电桩占用",
-        "BATTERY_DROP": "电量异常下降",
-    }
-    return labels.get(str(event_type), str(event_type or "事件"))
+    return display_event_name(event_type)

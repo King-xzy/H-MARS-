@@ -9,6 +9,11 @@ import pandas as pd
 import streamlit as st
 
 from hmars.dashboard.charts import make_simulation_animation_figure
+from hmars.presentation.display_labels import (
+    display_event_name,
+    display_status,
+    short_id,
+)
 
 
 def warehouse_layer_controls() -> dict[str, object]:
@@ -166,8 +171,8 @@ def render_frame_panel(frame: dict[str, Any]) -> None:
     event_names = [_event_label(event.get("event_type")) for event in frame.get("active_events", []) if isinstance(event, dict)]
     cols = st.columns(6)
     cols[0].metric("当前时间步", frame.get("time_step", "-"))
-    cols[1].metric("plan_id", str(frame.get("plan_id") or "-")[:18])
-    cols[2].metric("replan_id", str(result.get("replan_id") or "-")[:18])
+    cols[1].metric("当前方案", short_id(frame.get("plan_id"), "plan"))
+    cols[2].metric("重规划版本", short_id(result.get("replan_id"), "replan"))
     cols[3].metric("完成 / 失败", f"{len(frame.get('completed_tasks', []))} / {len(frame.get('failed_tasks', []))}")
     cols[4].metric("活跃机器人", len(active))
     cols[5].metric("最低电量", f"{_short_robot(lowest[1])}: {lowest[0]}" if lowest[0] is not None else "-")
@@ -177,17 +182,25 @@ def render_frame_panel(frame: dict[str, Any]) -> None:
         if result.get("skipped"):
             st.warning(f"重规划已跳过：{result.get('skipped_reason') or result.get('explanation') or '未提供原因'}")
         elif result.get("success") and applied:
-            st.success(f"重规划已应用：{result.get('old_plan_id')} → {result.get('new_plan_id')}")
+            st.success(
+                "重规划已应用："
+                f"{short_id(result.get('old_plan_id'), 'plan')} → "
+                f"{short_id(result.get('new_plan_id'), 'plan')}"
+            )
         elif result.get("success"):
             st.warning("已生成重规划建议，但执行引擎未切换 active plan。")
         else:
             st.error(f"重规划失败：{result.get('explanation') or result.get('reason') or '未知原因'}")
     if active:
         st.dataframe(pd.DataFrame([{
-            "robot_id": r.get("robot_id"), "status": r.get("status"), "task_id": r.get("task_id"),
-            "phase": r.get("task_phase"), "battery": r.get("battery"),
-            "next_target": _target_text(r.get("next_target")), "blocked": r.get("blocked", False),
-            "replanned_task": r.get("task_replanned", False),
+            "机器人": short_id(r.get("robot_id"), "robot"),
+            "状态": display_status(r.get("status")),
+            "当前任务": short_id(r.get("task_id"), "task"),
+            "任务阶段": display_status(r.get("task_phase")),
+            "剩余电量": r.get("battery"),
+            "下一目标": _target_text(r.get("next_target")),
+            "是否受阻": "是" if r.get("blocked", False) else "否",
+            "是否经重规划": "是" if r.get("task_replanned", False) else "否",
         } for r in active]), use_container_width=True, hide_index=True)
 
 
@@ -227,16 +240,35 @@ def simulation_replan_rows(simulation: dict[str, Any]) -> list[dict[str, Any]]:
     for result in simulation.get("replan_results", []):
         metadata = result.get("metadata", {}) if isinstance(result.get("metadata"), dict) else {}
         rows.append({
-            "replan_id": result.get("replan_id"), "reason": result.get("reason"),
-            "old_plan_id": result.get("old_plan_id"), "new_plan_id": result.get("new_plan_id"),
-            "success": result.get("success"), "skipped": result.get("skipped", False),
-            "skipped_reason": result.get("skipped_reason") or ("max_replans reached" if metadata.get("max_replans_reached") else None),
-            "execution_plan_applied": metadata.get("execution_plan_applied", False),
-            "validation_feasible": metadata.get("validation_feasible"),
-            "affected_robots": metadata.get("affected_robot_ids", result.get("affected_robots", [])),
-            "affected_tasks": result.get("affected_tasks", []),
-            "duration_seconds": metadata.get("duration_seconds", metadata.get("replan_time")),
-            "explanation": result.get("explanation"),
+            "重规划编号": short_id(result.get("replan_id"), "replan"),
+            "触发原因": result.get("reason"),
+            "原执行方案": short_id(result.get("old_plan_id"), "plan"),
+            "新执行方案": short_id(result.get("new_plan_id"), "plan"),
+            "是否成功": "是" if result.get("success") else "否",
+            "是否跳过": "是" if result.get("skipped", False) else "否",
+            "跳过原因": result.get("skipped_reason")
+            or ("已达到重规划次数上限" if metadata.get("max_replans_reached") else None),
+            "是否应用到执行计划": "是" if metadata.get("execution_plan_applied", False) else "否",
+            "可行性校验": (
+                "通过"
+                if metadata.get("validation_feasible") is True
+                else "未通过"
+                if metadata.get("validation_feasible") is False
+                else "-"
+            ),
+            "受影响机器人": [
+                short_id(value, "robot")
+                for value in metadata.get(
+                    "affected_robot_ids",
+                    result.get("affected_robots", []),
+                )
+            ],
+            "受影响任务": [
+                short_id(value, "task")
+                for value in result.get("affected_tasks", [])
+            ],
+            "耗时（秒）": metadata.get("duration_seconds", metadata.get("replan_time")),
+            "结果说明": result.get("explanation"),
         })
     return rows
 
@@ -251,4 +283,4 @@ def _target_text(value: Any) -> str:
 
 
 def _event_label(value: Any) -> str:
-    return {"robot_fault": "机器人故障", "aisle_blocked": "通道阻塞", "blocked_aisle": "通道阻塞", "urgent_order_inserted": "紧急插单", "charger_occupied": "充电桩占用", "battery_drop": "电量异常下降"}.get(str(value).lower(), str(value or "事件"))
+    return display_event_name(value)

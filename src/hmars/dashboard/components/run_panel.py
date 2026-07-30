@@ -22,6 +22,15 @@ from hmars.dashboard.session_state import (
     set_active_full_run_id,
     set_last_full_run_result,
 )
+from hmars.presentation.display_labels import (
+    display_agent_name,
+    display_field_name,
+    display_ref,
+    display_status,
+    display_strategy_name,
+    project_display_text,
+    short_id,
+)
 
 
 STATUS_LABELS = {
@@ -34,8 +43,7 @@ STATUS_LABELS = {
 
 
 def _status_label(value: object) -> str:
-    raw = str(value or "-")
-    return STATUS_LABELS.get(raw, raw)
+    return display_status(value)
 
 
 def _source_rows_from_metadata(metadata: dict) -> list[dict]:
@@ -52,7 +60,7 @@ def _source_rows_from_metadata(metadata: dict) -> list[dict]:
         error = llm_error if agent in failed_agents or source_text.endswith("_failed") else None
         rows.append(
             {
-                "智能体": agent,
+                "智能体": display_agent_name(agent),
                 "LLM 来源": _source_label(source_text),
                 "调用状态": "成功 ✅" if source_text == "real_api" else "失败 ❌",
                 "错误摘要": _short_error(error),
@@ -104,7 +112,12 @@ def render_run_panel(client: HmarsApiClient) -> None:
     col1, col2, col3 = st.columns(3)
     run_simulation = col1.checkbox("运行仿真", value=True)
     use_real_llm = col2.checkbox("优先使用真实 LLM", value=True)
-    llm_mode = col3.selectbox("LLM 执行模式", ["fast_real", "full_real", "mock"], index=0)
+    llm_mode = col3.selectbox(
+        "大模型执行模式",
+        ["fast_real", "full_real", "mock"],
+        index=0,
+        format_func=display_status,
+    )
     automatic_horizon = st.checkbox("根据 GlobalSchedulePlan 自动设置仿真时域", value=True)
     simulation_end_time = None
     if not automatic_horizon:
@@ -113,7 +126,7 @@ def render_run_panel(client: HmarsApiClient) -> None:
     with st.expander("LLM 运行保护", expanded=False):
         llm_timeout = st.number_input("单次 LLM 超时（秒）", min_value=1, max_value=600, value=60)
         llm_max_retry = st.number_input("LLM 最大重试", min_value=0, max_value=10, value=2)
-        llm_fallback = st.checkbox("单 Agent 失败时使用确定性 fallback", value=True)
+        llm_fallback = st.checkbox("单个智能体失败时使用确定性备用分析", value=True)
     if st.button("测试真实 LLM 连接"):
         with st.spinner("正在发送最小 LLM 测试请求..."):
             smoke = client.llm_smoke_test()
@@ -141,7 +154,7 @@ def render_run_panel(client: HmarsApiClient) -> None:
         if result["success"]:
             run_id = result["data"].get("run_id")
             set_active_full_run_id(run_id)
-            render_success_box(f"任务已提交：{run_id}")
+            render_success_box(f"任务已提交：{display_ref(run_id, 'run')}")
         else:
             render_error_box(result["error"] or "完整运行失败。")
     _render_active_run(client)
@@ -158,18 +171,41 @@ def render_run_panel(client: HmarsApiClient) -> None:
         source_rows = llm_source_rows(metadata)
         if source_rows:
             st.subheader("智能体 LLM 来源")
-            display_rows = [{key: value for key, value in row.items() if not key.startswith("_")} for row in source_rows]
+            display_rows = []
+            for row in source_rows:
+                projected_row = {
+                    key: value
+                    for key, value in row.items()
+                    if not key.startswith("_")
+                }
+                if projected_row.get("智能体"):
+                    projected_row["智能体"] = display_agent_name(
+                        projected_row["智能体"]
+                    )
+                display_rows.append(projected_row)
             st.dataframe(pd.DataFrame(display_rows), use_container_width=True)
             render_llm_run_banner(metadata, source_rows)
             if metadata.get("all_agents_using_real_api"):
                 st.success("所有智能体均已成功调用真实大模型 API。")
             elif metadata.get("all_agents_failed_real_api"):
                 st.error("真实大模型已启用，但所有智能体调用均失败。系统未回退到 Mock，请检查 API、模型、网络或请求格式。")
-                st.caption(f"失败智能体: {metadata.get('real_api_failed_agents')}")
+                st.caption(
+                    "失败智能体："
+                    + "、".join(
+                        display_agent_name(agent)
+                        for agent in metadata.get("real_api_failed_agents", [])
+                    )
+                )
                 _render_llm_error_details(source_rows)
             elif metadata.get("real_api_failed_agents"):
                 st.warning("真实大模型已启用，部分智能体调用失败。系统已保留失败原因，未回退到 Mock。")
-                st.caption(f"失败智能体: {metadata.get('real_api_failed_agents')}")
+                st.caption(
+                    "失败智能体："
+                    + "、".join(
+                        display_agent_name(agent)
+                        for agent in metadata.get("real_api_failed_agents", [])
+                    )
+                )
                 _render_llm_error_details(source_rows)
             elif metadata.get("mock_fallback_agents"):
                 st.warning("当前使用 Mock 备用模式。")
@@ -183,7 +219,7 @@ def render_run_panel(client: HmarsApiClient) -> None:
         _render_score_explanation(scheduling)
         _render_judge_explanation(scheduling)
         _render_performance_report(result.get("performance_report", {}))
-        render_json_expander("Full-run response", result)
+        render_json_expander("完整运行技术响应", result)
 
 
 @st.fragment(run_every=2.0)
@@ -195,22 +231,35 @@ def _render_active_run(client: HmarsApiClient) -> None:
         return
     response = client.get_run(run_id)
     if not response["success"]:
-        render_error_box(response["error"] or f"无法读取运行状态：{run_id}")
+        render_error_box(
+            response["error"]
+            or f"无法读取运行状态：{short_id(run_id, 'run')}"
+        )
         return
     record = response["data"]
     status = str(record.get("status", "CREATED"))
     progress = int(record.get("progress_percent", 0) or 0)
     st.subheader("后台运行状态")
-    st.progress(progress / 100.0, text=f"{status} · {record.get('stage_message', '')}")
+    st.progress(
+        progress / 100.0,
+        text=(
+            f"{display_status(status)} · "
+            f"{project_display_text(record.get('stage_message', ''))}"
+        ),
+    )
     cols = st.columns(3)
-    cols[0].metric("Run ID", run_id[:12])
-    cols[1].metric("当前阶段", status)
+    cols[0].metric("运行编号", short_id(run_id, "run"))
+    cols[1].metric("当前阶段", display_status(status))
     cols[2].metric("进度", f"{progress}%")
     _render_performance_report(record.get("performance_report", {}), title="实时性能")
     history = record.get("status_history", [])
     if history:
         with st.expander("阶段历史", expanded=False):
-            st.dataframe(pd.DataFrame(history), use_container_width=True, hide_index=True)
+            st.dataframe(
+                pd.DataFrame(_status_history_rows(history)),
+                use_container_width=True,
+                hide_index=True,
+            )
     if status == "COMPLETED":
         completed = {
             "run_id": run_id,
@@ -224,6 +273,26 @@ def _render_active_run(client: HmarsApiClient) -> None:
     elif status == "FAILED":
         render_error_box(record.get("error") or "后台运行失败。")
         set_active_full_run_id(None)
+
+
+def _status_history_rows(history: list[object]) -> list[dict[str, object]]:
+    """Project async runtime history without mutating the stored records."""
+
+    rows: list[dict[str, object]] = []
+    for item in history:
+        if not isinstance(item, dict):
+            continue
+        rows.append({
+            display_field_name(key): (
+                display_status(value)
+                if key in {"status", "state"}
+                else project_display_text(value)
+                if key in {"stage", "stage_message", "message", "reason"}
+                else value
+            )
+            for key, value in item.items()
+        })
+    return rows
 
 
 def _render_performance_report(report: dict, title: str = "RunPerformanceReport") -> None:
@@ -314,19 +383,26 @@ def _render_run_evidence_consistency(
         st.warning("当前运行缺失 RunEvidenceManifest；未从其他运行读取证据补齐。")
     elif str(summary["manifest_run_id"]) != str(result.get("run_id") or ""):
         st.error(
-            f"运行证据绑定不一致：结果 run_id={result.get('run_id') or '-'}，"
-            f"manifest run_id={summary['manifest_run_id']}。"
+            "运行证据绑定不一致：结果 "
+            f"{short_id(result.get('run_id'), 'run')}，证据清单 "
+            f"{short_id(summary['manifest_run_id'], 'run')}。"
         )
-    st.caption(f"run_id：{summary['run_id']}")
+    st.caption(f"运行编号：{short_id(summary['run_id'], 'run')}")
     plan_cols = st.columns(4)
-    plan_cols[0].metric("初始方案", summary["initial_plan_id"])
-    plan_cols[1].metric("Judge 选择候选", summary["judge_selected_candidate_id"])
-    plan_cols[2].metric("优化后方案", summary["optimized_plan_id"])
-    plan_cols[3].metric("最终执行方案", summary["final_executed_plan_id"])
+    plan_cols[0].metric("初始方案", short_id(summary["initial_plan_id"], "plan"))
+    plan_cols[1].metric(
+        "综合裁决候选",
+        short_id(summary["judge_selected_candidate_id"], "candidate"),
+    )
+    plan_cols[2].metric("优化后方案", short_id(summary["optimized_plan_id"], "plan"))
+    plan_cols[3].metric(
+        "最终执行方案",
+        short_id(summary["final_executed_plan_id"], "plan"),
+    )
     quality_cols = st.columns(4)
-    quality_cols[0].metric("Planning Quality", _status_label(summary["planning_quality"]))
-    quality_cols[1].metric("Execution Quality", _status_label(summary["execution_quality"]))
-    quality_cols[2].metric("Final Acceptance", _status_label(summary["final_acceptance"]))
+    quality_cols[0].metric("规划质量", _status_label(summary["planning_quality"]))
+    quality_cols[1].metric("执行质量", _status_label(summary["execution_quality"]))
+    quality_cols[2].metric("最终验收状态", _status_label(summary["final_acceptance"]))
     quality_cols[3].metric("Debate", _status_label(summary["debate_status"]))
 
 
@@ -338,8 +414,10 @@ def _render_core_summary(scheduling: dict, simulation: dict) -> None:
     plan_fields = plan_display_fields(scheduling.get("best_plan_id"))
     cards = {
         "最佳方案名称": plan_fields["方案名称"],
-        "方案编号": plan_fields["方案编号"],
-        "最佳策略": scheduling.get("strategy_name", "-"),
+        "调度方案编号": plan_fields["调度方案编号"],
+        "最佳策略": display_strategy_name(
+            scheduling.get("strategy_name") or scheduling.get("best_plan_id")
+        ),
         "综合得分": scheduling.get("best_score", metrics.get("game_total_score", "-")),
         "裁决结果": _status_label(judge.get("decision", "-")) if isinstance(judge, dict) else "-",
         "任务完成率": simulation.get("completion_rate", "-") if isinstance(simulation, dict) else "-",
@@ -371,33 +449,57 @@ def _render_optimization_loop(scheduling: dict) -> None:
     st.subheader("方案优化闭环")
     baseline = scheduling.get("baseline_plan", {}) if isinstance(scheduling.get("baseline_plan"), dict) else {}
     cols = st.columns(4)
-    cols[0].metric("初始质量等级", initial_gate.get("quality_level", "-") if isinstance(initial_gate, dict) else "-")
-    cols[1].metric("最终质量等级", gate.get("quality_level", "-") if isinstance(gate, dict) else "-")
+    cols[0].metric(
+        "初始质量等级",
+        display_status(initial_gate.get("quality_level", "-"))
+        if isinstance(initial_gate, dict)
+        else "-",
+    )
+    cols[1].metric(
+        "最终质量等级",
+        display_status(gate.get("quality_level", "-"))
+        if isinstance(gate, dict)
+        else "-",
+    )
     cols[2].metric("LLM 是否影响排序", "是" if trace.get("changed_by_llm_guidance") else "否")
     cols[3].metric("得分变化", trace.get("score_improvement", scheduling.get("score_delta", "-")))
     comparison = st.columns(4)
-    comparison[0].metric("Baseline Plan", baseline.get("plan_id", "-"))
-    comparison[1].metric("Baseline Score", baseline.get("score", "-"))
-    comparison[2].metric("Optimized Plan", scheduling.get("best_plan_id", "-"))
-    comparison[3].metric("Optimized Score", scheduling.get("best_score", "-"))
+    comparison[0].metric("初始方案", short_id(baseline.get("plan_id"), "plan"))
+    comparison[1].metric("初始得分", baseline.get("score", "-"))
+    comparison[2].metric(
+        "优化后方案",
+        short_id(scheduling.get("best_plan_id"), "plan"),
+    )
+    comparison[3].metric("优化后得分", scheduling.get("best_score", "-"))
 
     if gate.get("quality_level") == "rejected":
         st.error("当前方案未通过质量门控。默认不建议直接仿真，除非用于风险验证或人工复核。")
     elif gate.get("quality_level") == "poor":
-        st.warning("当前方案质量等级为 poor。系统已尝试通过大模型优化建议进行受控评分修正和候选方案重排序。")
+        st.warning("当前方案质量等级较差。系统已尝试通过大模型优化建议进行受控评分修正和候选方案重排序。")
     elif gate:
         st.success("当前方案已通过质量门控，可进入后续仿真验证。")
 
     if gate.get("reasons"):
-        st.markdown("**质量门控原因：** " + "；".join(str(item) for item in gate.get("reasons", [])))
+        st.markdown(
+            "**质量门控原因：** "
+            + "；".join(
+                project_display_text(item)
+                for item in gate.get("reasons", [])
+            )
+        )
     if advice:
-        st.markdown(f"**优化建议来源：** {advice.get('advisor_source', '-')}")
-        st.markdown(f"**优化目标：** {advice.get('optimization_goal', '-')}")
+        st.markdown(
+            f"**优化建议来源：** {display_status(advice.get('advisor_source', '-'))}"
+        )
+        st.markdown(
+            f"**优化目标：** "
+            f"{project_display_text(advice.get('optimization_goal', '-'))}"
+        )
         directive_rows = [
             {
-                "优化动作": item.get("action"),
-                "原因": item.get("reason"),
-                "预期效果": item.get("expected_effect"),
+                "优化动作": display_status(item.get("action")),
+                "原因": project_display_text(item.get("reason")),
+                "预期效果": project_display_text(item.get("expected_effect")),
                 "强度": item.get("strength"),
             }
             for item in advice.get("directives", [])
@@ -417,7 +519,25 @@ def _render_optimization_loop(scheduling: dict) -> None:
                 parameter_rows.append({"round": round_item.get("round"), "status": "rejected", **item})
         if parameter_rows:
             st.markdown("**可执行参数指令（白名单校验结果）**")
-            st.dataframe(pd.DataFrame(parameter_rows), use_container_width=True, hide_index=True)
+            display_rows = []
+            for item in parameter_rows:
+                display_rows.append({
+                    "优化轮次": item.get("round"),
+                    "校验结果": display_status(item.get("status")),
+                    "提出智能体": display_agent_name(item.get("agent")),
+                    "参数": display_field_name(
+                        item.get("parameter") or item.get("target")
+                    ),
+                    "操作": display_status(item.get("operation")),
+                    "调整值": item.get("value"),
+                    "理由": project_display_text(item.get("reason")),
+                    "置信度": item.get("confidence"),
+                })
+            st.dataframe(
+                pd.DataFrame(display_rows),
+                use_container_width=True,
+                hide_index=True,
+            )
         with st.expander("优化轨迹 JSON", expanded=False):
             st.json(trace)
 
@@ -432,11 +552,23 @@ def _render_judge_explanation(scheduling: dict) -> None:
     decision = judge.get("decision", "-")
     reason = judge.get("reason", "暂无裁决原因。")
     st.markdown(f"**裁决结果：** {_status_label(decision)}")
-    st.markdown(f"**原因：** {reason}")
+    st.markdown(f"**原因：** {project_display_text(reason)}")
     if judge.get("key_risks"):
-        st.warning("初始 Judge 风险（候选阶段）：" + "；".join(str(item) for item in judge.get("key_risks", [])))
+        st.warning(
+            "初始裁决风险（候选阶段）："
+            + "；".join(
+                project_display_text(item)
+                for item in judge.get("key_risks", [])
+            )
+        )
     if judge.get("recommended_actions"):
-        st.info("推荐操作：" + "；".join(str(item) for item in judge.get("recommended_actions", [])))
+        st.info(
+            "推荐操作："
+            + "；".join(
+                project_display_text(item)
+                for item in judge.get("recommended_actions", [])
+            )
+        )
 
 
 def _render_score_explanation(scheduling: dict) -> None:

@@ -77,7 +77,7 @@ def test_candidate_ranking_uses_real_fields_and_explicit_stances():
     balanced = next(item for item in rows if item["plan_id"] == "global_game_balanced")
     greedy = next(item for item in rows if item["plan_id"] == "global_nearest_greedy")
 
-    assert balanced["中文名称"] == "博弈均衡调度方案"
+    assert balanced["中文名称"] == "博弈均衡全局调度方案"
     assert balanced["初始得分"] == 0.81
     assert balanced["canonical score"] == "-"
     assert balanced["硬约束状态"] == "通过"
@@ -218,9 +218,9 @@ def test_judge_explanation_distinguishes_selection_optimization_and_guard():
     )
 
     assert explanation["selection_reason"] == "recorded selection reason"
-    assert "OptimizationLoop" in explanation["not_directly_executed_reason"]
+    assert "闭环优化器" in explanation["not_directly_executed_reason"]
     assert "人工复核" in explanation["status_explanation"]
-    assert "feasible=false" in explanation["feasibility_guard"]
+    assert "硬约束不可行" in explanation["feasibility_guard"]
 
 
 def test_judge_candidate_opinions_do_not_mix_other_candidates():
