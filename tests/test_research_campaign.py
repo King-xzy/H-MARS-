@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -777,3 +778,244 @@ def test_secret_like_values_in_errors_are_redacted(
     assert "sk-live-1234567890ABCDEF" not in persisted
     assert "provider-value-without-known-prefix" not in persisted
     assert "[REDACTED]" in persisted
+
+
+def test_new_campaign_declares_empty_shared_artifact_registry(tmp_path: Path) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+
+    assert campaign.shared_dir.is_dir()
+    registry = json.loads(campaign.shared_artifacts_path.read_text(encoding="utf-8"))
+    assert registry == {
+        "schema": "hmars.research-shared-artifact-registry",
+        "version": 1,
+        "campaign_id": "research_20260731",
+        "entries": {},
+    }
+    assert campaign.manifest["paths"]["shared"] == "shared"
+    assert campaign.manifest["paths"]["shared_artifacts"] == "shared_artifacts.json"
+    assert campaign.shared_artifact_entries("replanning_baselines") == {}
+
+
+def test_shared_json_artifact_is_registered_read_and_ledger_anchored(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    reference_path = (
+        campaign.shared_dir
+        / "replanning_baselines"
+        / f"block_a{ARTIFACT_REFERENCE_SUFFIX}"
+    )
+    payload = {"plan": {"plan_id": "M4-baseline"}, "score": 0.91}
+    bindings = {"initial_plan_block_id": "block_a", "dataset_hash": "d" * 64}
+
+    entry = campaign.register_shared_json_artifact(
+        "replanning_baselines",
+        "block_a",
+        reference_path,
+        payload,
+        bindings,
+    )
+    loaded, loaded_entry = campaign.read_shared_json_artifact(
+        "replanning_baselines", "block_a"
+    )
+
+    assert loaded == payload
+    assert loaded_entry == entry
+    assert entry["bindings"] == bindings
+    assert entry["reference_path"].startswith("shared/replanning_baselines/")
+    assert len(entry["artifact_reference"]["content_sha256"]) == 64
+    assert campaign.shared_artifact_entries("replanning_baselines") == {
+        "block_a": entry
+    }
+    events = [
+        record
+        for record in campaign._ledger_records()
+        if record["event_type"] == "shared_artifact_registered"
+    ]
+    assert len(events) == 1
+    assert events[0]["payload"]["bindings_hash"] == entry["bindings_hash"]
+
+
+def test_shared_artifact_existing_winner_is_verified_and_returned(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    reference_path = campaign.shared_dir / f"winner{ARTIFACT_REFERENCE_SUFFIX}"
+    first = campaign.register_shared_json_artifact(
+        "baselines",
+        "block_1",
+        reference_path,
+        {"semantic_plan": "winner", "transient": "first"},
+        {"block": "block_1"},
+    )
+
+    second = ResearchCampaign(campaign.root).register_shared_json_artifact(
+        "baselines",
+        "block_1",
+        reference_path,
+        {"semantic_plan": "challenger", "transient": "second"},
+        {"block": "block_1"},
+    )
+
+    payload, entry = campaign.read_shared_json_artifact("baselines", "block_1")
+    assert second == first == entry
+    assert payload["semantic_plan"] == "winner"
+    assert len(
+        [
+            record
+            for record in campaign._ledger_records()
+            if record["event_type"] == "shared_artifact_registered"
+        ]
+    ) == 1
+
+
+def test_concurrent_shared_artifact_publication_has_one_verified_winner(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    reference_path = campaign.shared_dir / f"concurrent{ARTIFACT_REFERENCE_SUFFIX}"
+
+    def publish(candidate: int) -> dict[str, object]:
+        opened = ResearchCampaign(campaign.root)
+        return opened.register_shared_json_artifact(
+            "baselines",
+            "block_concurrent",
+            reference_path,
+            {"candidate": candidate},
+            {"block": "block_concurrent"},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(publish, [1, 2]))
+
+    payload, entry = campaign.read_shared_json_artifact(
+        "baselines", "block_concurrent"
+    )
+    assert results == [entry, entry]
+    assert payload in ({"candidate": 1}, {"candidate": 2})
+    registry = json.loads(campaign.shared_artifacts_path.read_text(encoding="utf-8"))
+    assert list(registry["entries"]["baselines"]) == ["block_concurrent"]
+
+
+@pytest.mark.parametrize("target", ["reference", "blob", "registry"])
+def test_shared_artifact_missing_or_tampered_evidence_fails_closed(
+    tmp_path: Path,
+    target: str,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    reference_path = campaign.shared_dir / f"strict{ARTIFACT_REFERENCE_SUFFIX}"
+    entry = campaign.register_shared_json_artifact(
+        "baselines", "strict", reference_path, {"score": 1.0}, {"block": "strict"}
+    )
+    if target == "reference":
+        reference_path.write_text("{}", encoding="utf-8")
+    elif target == "blob":
+        blob = campaign.artifact_store_root / entry["artifact_reference"]["blob_path"]
+        blob.write_bytes(b"not-gzip")
+    else:
+        registry = json.loads(campaign.shared_artifacts_path.read_text(encoding="utf-8"))
+        registry["entries"]["baselines"]["strict"]["bindings_hash"] = "0" * 64
+        campaign.shared_artifacts_path.write_text(
+            json.dumps(registry, ensure_ascii=False, sort_keys=True), encoding="utf-8"
+        )
+
+    with pytest.raises(CampaignIntegrityError):
+        campaign.read_shared_json_artifact("baselines", "strict")
+
+
+def test_freeze_seals_shared_registry_references_and_blobs(tmp_path: Path) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    reference_path = campaign.shared_dir / f"frozen{ARTIFACT_REFERENCE_SUFFIX}"
+    entry = campaign.register_shared_json_artifact(
+        "baselines", "frozen", reference_path, {"plan": "M4"}, {"block": "frozen"}
+    )
+    _complete_case(campaign)
+
+    snapshot = campaign.freeze_evidence_snapshot()
+
+    shared = snapshot["shared_artifacts"]
+    assert shared["registry_sha256"] == hash_file(campaign.shared_artifacts_path)
+    assert shared["entry_count"] == 1
+    assert shared["entries"][0]["artifact_reference"] == entry["artifact_reference"]
+    assert campaign.verify_evidence_snapshot() is True
+    with pytest.raises(CampaignStateError, match="Frozen campaigns"):
+        campaign.register_shared_json_artifact(
+            "baselines",
+            "another",
+            campaign.shared_dir / f"another{ARTIFACT_REFERENCE_SUFFIX}",
+            {"plan": "another"},
+            {"block": "another"},
+        )
+
+    blob = campaign.artifact_store_root / entry["artifact_reference"]["blob_path"]
+    blob.write_bytes(b"tampered")
+    assert campaign.verify_evidence_snapshot() is False
+
+
+def test_declared_shared_registry_missing_cannot_degrade_to_legacy(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    campaign.shared_artifacts_path.unlink()
+
+    with pytest.raises(CampaignIntegrityError, match="missing"):
+        campaign.shared_artifact_entries("baselines")
+    with pytest.raises(CampaignIntegrityError, match="missing"):
+        campaign.read_shared_json_artifact("baselines", "block")
+
+    _complete_case(campaign)
+    with pytest.raises(CampaignIntegrityError, match="missing"):
+        campaign.freeze_evidence_snapshot()
+
+
+def test_legacy_campaign_without_shared_contract_remains_explicitly_legacy(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    manifest = campaign.manifest
+    manifest.pop("shared_artifact_registry")
+    manifest["paths"].pop("shared", None)
+    manifest["paths"].pop("shared_artifacts", None)
+    campaign.manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    campaign.shared_artifacts_path.unlink()
+    shutil.rmtree(campaign.shared_dir)
+
+    legacy = ResearchCampaign(campaign.root)
+    assert legacy.shared_artifact_entries("baselines") == {}
+    with pytest.raises(KeyError, match="does not declare"):
+        legacy.read_shared_json_artifact("baselines", "block")
+    with pytest.raises(CampaignStateError, match="Legacy campaigns"):
+        legacy.register_shared_json_artifact(
+            "baselines",
+            "block",
+            legacy.root / "shared" / f"block{ARTIFACT_REFERENCE_SUFFIX}",
+            {"plan": "legacy"},
+            {"block": "block"},
+        )
+
+
+def test_legacy_snapshot_without_shared_registry_section_remains_verifiable(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    manifest = campaign.manifest
+    manifest.pop("shared_artifact_registry")
+    manifest["paths"].pop("shared", None)
+    manifest["paths"].pop("shared_artifacts", None)
+    campaign.manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    campaign.shared_artifacts_path.unlink()
+    shutil.rmtree(campaign.shared_dir)
+    legacy = ResearchCampaign(campaign.root)
+    _complete_case(legacy)
+
+    snapshot = legacy.freeze_evidence_snapshot()
+
+    assert "shared_artifacts" not in snapshot
+    assert "shared_artifacts.json" not in snapshot["source_checksums"]
+    assert legacy.verify_evidence_snapshot() is True

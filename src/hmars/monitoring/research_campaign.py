@@ -33,7 +33,12 @@ ARTIFACT_STORAGE_VERSION = 1
 ARTIFACT_REFERENCE_SUFFIX = ".artifact-ref.json"
 DEFAULT_CAS_JSON_THRESHOLD_BYTES = 64 * 1024
 FAILURE_MANIFEST_SCHEMA_VERSION = "1.0"
+SHARED_ARTIFACT_REGISTRY_SCHEMA = "hmars.research-shared-artifact-registry"
+SHARED_ARTIFACT_REGISTRY_VERSION = 1
 _CASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SHARED_ARTIFACT_COMPONENT_PATTERN = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+)
 _GIT_COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 _SENSITIVE_KEY_PATTERN = re.compile(
     r"(?:^|_)(?:api_?key|secret|password|authorization|auth_?header|"
@@ -362,6 +367,8 @@ class ResearchCampaign:
         self.summary_path = self.root / "summary.json"
         self.failure_manifest_path = self.root / "failure_manifest.json"
         self.evidence_snapshot_path = self.root / "evidence_snapshot.json"
+        self.shared_dir = self.root / "shared"
+        self.shared_artifacts_path = self.root / "shared_artifacts.json"
         # The CAS is campaign-local.  ``ResearchArtifactStore`` creates no
         # directories while it is only being read, so opening a legacy
         # campaign remains a read-only operation until a new artifact is
@@ -440,6 +447,12 @@ class ResearchCampaign:
         failure_manifest_sha256 = sha256_bytes(
             _json_text(failure_manifest).encode("utf-8")
         )
+        shared_artifacts = {
+            "schema": SHARED_ARTIFACT_REGISTRY_SCHEMA,
+            "version": SHARED_ARTIFACT_REGISTRY_VERSION,
+            "campaign_id": campaign_id,
+            "entries": {},
+        }
         root_path.mkdir(parents=True, exist_ok=True)
         for name in (
             "cases",
@@ -447,6 +460,7 @@ class ResearchCampaign:
             "checkpoints",
             "checksums",
             "artifact_store",
+            "shared",
         ):
             (root_path / name).mkdir(parents=True, exist_ok=True)
         manifest = {
@@ -473,6 +487,8 @@ class ResearchCampaign:
                 "failure_manifest": "failure_manifest.json",
                 "evidence_snapshot": "evidence_snapshot.json",
                 "artifact_store": "artifact_store",
+                "shared": "shared",
+                "shared_artifacts": "shared_artifacts.json",
             },
             "failure_manifest": {
                 "path": "failure_manifest.json",
@@ -487,6 +503,12 @@ class ResearchCampaign:
                 "json_threshold_bytes": DEFAULT_CAS_JSON_THRESHOLD_BYTES,
                 "reference_suffix": ARTIFACT_REFERENCE_SUFFIX,
             },
+            "shared_artifact_registry": {
+                "schema": SHARED_ARTIFACT_REGISTRY_SCHEMA,
+                "version": SHARED_ARTIFACT_REGISTRY_VERSION,
+                "path": "shared_artifacts.json",
+                "root": "shared",
+            },
             "credential_policy": "Credential values are redacted and must never be persisted.",
         }
         _atomic_write_json(root_path / "campaign_manifest.json", manifest, overwrite=False)
@@ -497,6 +519,11 @@ class ResearchCampaign:
             overwrite=False,
         )
         _atomic_write_bytes(root_path / "ledger.jsonl", b"", overwrite=False)
+        _atomic_write_json(
+            root_path / "shared_artifacts.json",
+            shared_artifacts,
+            overwrite=False,
+        )
         for case_spec in registered_cases:
             case_state = {
                 "schema_version": SCHEMA_VERSION,
@@ -809,6 +836,426 @@ class ResearchCampaign:
                 "legacy_path cannot identify an artifact reference descriptor"
             )
         return self.artifact_store.read_artifact(legacy_path=selected)
+
+    @staticmethod
+    def _shared_artifact_component(value: str, *, field: str) -> str:
+        component = str(value).strip()
+        if not _SHARED_ARTIFACT_COMPONENT_PATTERN.fullmatch(component):
+            raise CampaignError(
+                f"Invalid shared artifact {field} {component!r}; use 1-128 "
+                "ASCII letters, digits, '.', '_' or '-'."
+            )
+        return component
+
+    def _shared_registry_contract(self) -> Mapping[str, Any] | None:
+        contract = self.manifest.get("shared_artifact_registry")
+        if contract is None:
+            return None
+        if not isinstance(contract, Mapping):
+            raise CampaignIntegrityError(
+                "campaign_manifest shared_artifact_registry must be an object"
+            )
+        expected = {
+            "schema": SHARED_ARTIFACT_REGISTRY_SCHEMA,
+            "version": SHARED_ARTIFACT_REGISTRY_VERSION,
+            "path": "shared_artifacts.json",
+            "root": "shared",
+        }
+        if dict(contract) != expected:
+            raise CampaignIntegrityError(
+                "Unsupported or malformed shared artifact registry contract"
+            )
+        paths = self.manifest.get("paths")
+        if not isinstance(paths, Mapping) or (
+            paths.get("shared_artifacts") != expected["path"]
+            or paths.get("shared") != expected["root"]
+        ):
+            raise CampaignIntegrityError(
+                "Shared artifact registry paths do not match the declared contract"
+            )
+        return contract
+
+    def _load_shared_artifact_registry(self) -> dict[str, Any]:
+        if self._shared_registry_contract() is None:
+            raise KeyError(
+                "Campaign does not declare the shared artifact registry contract"
+            )
+        if not self.shared_artifacts_path.is_file():
+            raise CampaignIntegrityError(
+                "Declared shared_artifacts.json is missing"
+            )
+        registry = _read_json(self.shared_artifacts_path)
+        if (
+            set(registry) != {"schema", "version", "campaign_id", "entries"}
+            or registry.get("schema") != SHARED_ARTIFACT_REGISTRY_SCHEMA
+            or registry.get("version") != SHARED_ARTIFACT_REGISTRY_VERSION
+            or registry.get("campaign_id") != self.manifest.get("campaign_id")
+            or not isinstance(registry.get("entries"), Mapping)
+        ):
+            raise CampaignIntegrityError(
+                "shared_artifacts.json violates its registry contract"
+            )
+        required_entry_fields = {
+            "namespace",
+            "key",
+            "reference_path",
+            "reference_sha256",
+            "artifact_reference",
+            "bindings",
+            "bindings_hash",
+        }
+        for raw_namespace, raw_entries in registry["entries"].items():
+            namespace = self._shared_artifact_component(
+                str(raw_namespace), field="namespace"
+            )
+            if namespace != raw_namespace or not isinstance(raw_entries, Mapping):
+                raise CampaignIntegrityError(
+                    "Shared artifact registry namespace is not canonical"
+                )
+            for raw_key, raw_entry in raw_entries.items():
+                key = self._shared_artifact_component(str(raw_key), field="key")
+                if (
+                    key != raw_key
+                    or not isinstance(raw_entry, Mapping)
+                    or set(raw_entry) != required_entry_fields
+                    or raw_entry.get("namespace") != namespace
+                    or raw_entry.get("key") != key
+                ):
+                    raise CampaignIntegrityError(
+                        "Shared artifact registry entry structure is invalid"
+                    )
+                bindings = raw_entry.get("bindings")
+                if (
+                    not isinstance(bindings, Mapping)
+                    or hash_json(bindings) != raw_entry.get("bindings_hash")
+                    or not isinstance(raw_entry.get("artifact_reference"), Mapping)
+                ):
+                    raise CampaignIntegrityError(
+                        "Shared artifact registry entry metadata is invalid"
+                    )
+                try:
+                    self.artifact_store.validate_reference(
+                        raw_entry["artifact_reference"]
+                    )
+                    self._shared_reference_path(
+                        str(raw_entry.get("reference_path", ""))
+                    )
+                except (ArtifactStoreError, CampaignError) as exc:
+                    raise CampaignIntegrityError(
+                        "Shared artifact registry entry descriptor is invalid"
+                    ) from exc
+        return registry
+
+    def _shared_reference_path(self, value: str | Path) -> Path:
+        path = self._campaign_local_path(value)
+        try:
+            path.relative_to(self.shared_dir)
+        except ValueError as exc:
+            raise CampaignStateError(
+                "Shared artifact references must be located below campaign shared/"
+            ) from exc
+        if not path.name.endswith(ARTIFACT_REFERENCE_SUFFIX):
+            raise CampaignStateError(
+                "Shared artifact references must use the explicit "
+                f"{ARTIFACT_REFERENCE_SUFFIX!r} suffix"
+            )
+        return path
+
+    def _validate_shared_registry_entry(
+        self,
+        entry: Any,
+        *,
+        namespace: str,
+        key: str,
+        load_payload: bool,
+    ) -> Any | None:
+        if not isinstance(entry, Mapping):
+            raise CampaignIntegrityError("Shared artifact registry entry must be an object")
+        required_fields = {
+            "namespace",
+            "key",
+            "reference_path",
+            "reference_sha256",
+            "artifact_reference",
+            "bindings",
+            "bindings_hash",
+        }
+        if set(entry) != required_fields:
+            raise CampaignIntegrityError(
+                "Shared artifact registry entry fields do not match the contract"
+            )
+        if entry.get("namespace") != namespace or entry.get("key") != key:
+            raise CampaignIntegrityError("Shared artifact registry entry identity mismatch")
+        bindings = entry.get("bindings")
+        if not isinstance(bindings, Mapping) or hash_json(bindings) != entry.get(
+            "bindings_hash"
+        ):
+            raise CampaignIntegrityError("Shared artifact bindings hash mismatch")
+        path = self._shared_reference_path(str(entry.get("reference_path", "")))
+        if not path.is_file() or hash_file(path) != entry.get("reference_sha256"):
+            raise CampaignIntegrityError("Shared artifact reference is missing or modified")
+        try:
+            descriptor = self.artifact_store.read_reference(path)
+            if dict(descriptor) != entry.get("artifact_reference"):
+                raise CampaignIntegrityError(
+                    "Shared artifact reference descriptor does not match the registry"
+                )
+            if load_payload:
+                return self.artifact_store.get_json(descriptor)
+        except ArtifactStoreError as exc:
+            raise CampaignIntegrityError(
+                f"Shared artifact reference failed strict CAS verification: {type(exc).__name__}"
+            ) from exc
+        return None
+
+    def shared_artifact_entries(self, namespace: str) -> dict[str, dict[str, Any]]:
+        """Return registered entries for one namespace without loading blobs.
+
+        A campaign created before the shared-registry contract returns an empty
+        mapping.  A campaign that declares the contract is always validated;
+        malformed or missing registry evidence never degrades to legacy mode.
+        """
+
+        normalized_namespace = self._shared_artifact_component(
+            namespace, field="namespace"
+        )
+        if self._shared_registry_contract() is None:
+            return {}
+        registry = self._load_shared_artifact_registry()
+        raw_namespace = registry["entries"].get(normalized_namespace, {})
+        if not isinstance(raw_namespace, Mapping):
+            raise CampaignIntegrityError(
+                "Shared artifact namespace entry must be an object"
+            )
+        result: dict[str, dict[str, Any]] = {}
+        for raw_key, raw_entry in raw_namespace.items():
+            normalized_key = self._shared_artifact_component(str(raw_key), field="key")
+            if normalized_key != raw_key:
+                raise CampaignIntegrityError("Shared artifact registry key is not canonical")
+            self._validate_shared_registry_entry(
+                raw_entry,
+                namespace=normalized_namespace,
+                key=normalized_key,
+                load_payload=False,
+            )
+            result[normalized_key] = dict(raw_entry)
+        return result
+
+    def register_shared_json_artifact(
+        self,
+        namespace: str,
+        key: str,
+        reference_path: Path,
+        value: Any,
+        bindings: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Publish one immutable campaign-wide JSON artifact exactly once.
+
+        Publication is serialized across processes.  If another process has
+        already won the fixed reference, that winner is strictly verified and
+        returned.  Callers must compare their domain-specific bindings and
+        fingerprints against the returned winner before using it.
+        """
+
+        normalized_namespace = self._shared_artifact_component(
+            namespace, field="namespace"
+        )
+        normalized_key = self._shared_artifact_component(key, field="key")
+        if not isinstance(bindings, Mapping):
+            raise CampaignError("Shared artifact bindings must be a mapping")
+        if self._shared_registry_contract() is None:
+            raise CampaignStateError(
+                "Legacy campaigns cannot be upgraded implicitly to the shared registry contract"
+            )
+        if (
+            self.manifest.get("status") == "frozen"
+            or self.evidence_snapshot_path.exists()
+        ):
+            raise CampaignStateError("Frozen campaigns cannot publish shared artifacts")
+        selected_reference_path = self._shared_reference_path(reference_path)
+        sanitized_value = sanitize_for_persistence(value)
+        sanitized_bindings = sanitize_for_persistence(bindings)
+        if not isinstance(sanitized_bindings, Mapping):
+            raise CampaignError("Shared artifact bindings must remain a mapping")
+        proposed_reference = self.artifact_store.put_json(sanitized_value)
+        with self._thread_lock:
+            with _exclusive_file_lock(self.root / ".shared_artifacts.lock"):
+                if (
+                    self.manifest.get("status") == "frozen"
+                    or self.evidence_snapshot_path.exists()
+                ):
+                    raise CampaignStateError(
+                        "Frozen campaigns cannot publish shared artifacts"
+                    )
+                registry = self._load_shared_artifact_registry()
+                entries = registry["entries"]
+                raw_namespace = entries.setdefault(normalized_namespace, {})
+                if not isinstance(raw_namespace, dict):
+                    raise CampaignIntegrityError(
+                        "Shared artifact namespace entry must be an object"
+                    )
+                existing = raw_namespace.get(normalized_key)
+                if existing is not None:
+                    payload = self._validate_shared_registry_entry(
+                        existing,
+                        namespace=normalized_namespace,
+                        key=normalized_key,
+                        load_payload=True,
+                    )
+                    existing_path = self._shared_reference_path(
+                        str(existing.get("reference_path", ""))
+                    )
+                    if existing_path != selected_reference_path:
+                        raise CampaignIntegrityError(
+                            "Shared artifact key is already bound to another reference path"
+                        )
+                    # Deliberately do not require the proposed payload to equal
+                    # the winner: workflow payloads can contain non-semantic
+                    # fields.  The caller validates domain bindings/fingerprints.
+                    del payload
+                    return dict(existing)
+                if selected_reference_path.exists():
+                    raise CampaignIntegrityError(
+                        "Unregistered shared artifact reference already exists"
+                    )
+                try:
+                    self.artifact_store.write_reference(
+                        selected_reference_path,
+                        proposed_reference,
+                        overwrite=False,
+                    )
+                except FileExistsError as exc:
+                    raise CampaignIntegrityError(
+                        "Shared artifact publication raced outside the registry lock"
+                    ) from exc
+                # Seal only a reference whose descriptor and blob both verify.
+                self.artifact_store.get_json(
+                    self.artifact_store.read_reference(selected_reference_path)
+                )
+                entry = {
+                    "namespace": normalized_namespace,
+                    "key": normalized_key,
+                    "reference_path": self._relative(selected_reference_path),
+                    "reference_sha256": hash_file(selected_reference_path),
+                    "artifact_reference": dict(proposed_reference),
+                    "bindings": dict(sanitized_bindings),
+                    "bindings_hash": hash_json(sanitized_bindings),
+                }
+                raw_namespace[normalized_key] = entry
+                _atomic_write_json(self.shared_artifacts_path, registry)
+                # Freeze holds the same shared lock.  Anchor the new entry in
+                # the ledger before releasing it so a concurrent freeze can
+                # never observe a published-but-not-yet-anchored registry row.
+                self._append_ledger(
+                    "shared_artifact_registered",
+                    {
+                        "namespace": normalized_namespace,
+                        "key": normalized_key,
+                        "reference_path": entry["reference_path"],
+                        "reference_sha256": entry["reference_sha256"],
+                        "content_sha256": proposed_reference[
+                            "content_sha256"
+                        ],
+                        "bindings_hash": entry["bindings_hash"],
+                        "registry_sha256": hash_file(
+                            self.shared_artifacts_path
+                        ),
+                    },
+                )
+        return dict(entry)
+
+    def read_shared_json_artifact(
+        self,
+        namespace: str,
+        key: str,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Strictly read a registered campaign-wide JSON artifact."""
+
+        normalized_namespace = self._shared_artifact_component(
+            namespace, field="namespace"
+        )
+        normalized_key = self._shared_artifact_component(key, field="key")
+        registry = self._load_shared_artifact_registry()
+        raw_namespace = registry["entries"].get(normalized_namespace)
+        if not isinstance(raw_namespace, Mapping) or normalized_key not in raw_namespace:
+            raise KeyError(f"{normalized_namespace}/{normalized_key}")
+        entry = raw_namespace[normalized_key]
+        payload = self._validate_shared_registry_entry(
+            entry,
+            namespace=normalized_namespace,
+            key=normalized_key,
+            load_payload=True,
+        )
+        return payload, dict(entry)
+
+    def _shared_artifact_snapshot_evidence(self) -> dict[str, Any] | None:
+        """Build strict immutable evidence for every registered shared blob."""
+
+        if self._shared_registry_contract() is None:
+            return None
+        registry = self._load_shared_artifact_registry()
+        frozen_entries: list[dict[str, Any]] = []
+        ledger_records = self._ledger_records()
+        raw_entries = registry["entries"]
+        for raw_namespace in sorted(raw_entries):
+            namespace = self._shared_artifact_component(
+                str(raw_namespace), field="namespace"
+            )
+            if namespace != raw_namespace:
+                raise CampaignIntegrityError(
+                    "Shared artifact registry namespace is not canonical"
+                )
+            namespace_entries = raw_entries[raw_namespace]
+            if not isinstance(namespace_entries, Mapping):
+                raise CampaignIntegrityError(
+                    "Shared artifact namespace entry must be an object"
+                )
+            for raw_key in sorted(namespace_entries):
+                key = self._shared_artifact_component(str(raw_key), field="key")
+                if key != raw_key:
+                    raise CampaignIntegrityError(
+                        "Shared artifact registry key is not canonical"
+                    )
+                payload, entry = self.read_shared_json_artifact(namespace, key)
+                del payload
+                descriptor = entry["artifact_reference"]
+                anchored = any(
+                    record.get("event_type") == "shared_artifact_registered"
+                    and isinstance(record.get("payload"), Mapping)
+                    and record["payload"].get("namespace") == namespace
+                    and record["payload"].get("key") == key
+                    and record["payload"].get("reference_path")
+                    == entry["reference_path"]
+                    and record["payload"].get("reference_sha256")
+                    == entry["reference_sha256"]
+                    and record["payload"].get("content_sha256")
+                    == descriptor["content_sha256"]
+                    and record["payload"].get("bindings_hash")
+                    == entry["bindings_hash"]
+                    for record in ledger_records
+                )
+                if not anchored:
+                    raise CampaignIntegrityError(
+                        f"Shared artifact is not anchored in the ledger: {namespace}/{key}"
+                    )
+                frozen_entries.append(
+                    {
+                        "namespace": namespace,
+                        "key": key,
+                        "reference_path": entry["reference_path"],
+                        "reference_sha256": entry["reference_sha256"],
+                        "artifact_reference": dict(descriptor),
+                        "bindings_hash": entry["bindings_hash"],
+                    }
+                )
+        return {
+            "schema": SHARED_ARTIFACT_REGISTRY_SCHEMA,
+            "version": SHARED_ARTIFACT_REGISTRY_VERSION,
+            "registry_path": self._relative(self.shared_artifacts_path),
+            "registry_sha256": hash_file(self.shared_artifacts_path),
+            "entry_count": len(frozen_entries),
+            "entries": frozen_entries,
+        }
 
     def compact_json_tree(
         self,
@@ -1954,11 +2401,6 @@ class ResearchCampaign:
             )
         if not self.verify_ledger():
             raise CampaignIntegrityError("Cannot freeze evidence: ledger hash chain is invalid.")
-        ledger_records = self._ledger_records()
-        source_checksums = {
-            "matrix.json": hash_file(self.matrix_path),
-            "failure_manifest.json": hash_file(self.failure_manifest_path),
-        }
         terminal_checksums: dict[str, dict[str, Any]] = {}
         for case_id in self.case_ids():
             state = self._load_case_state(case_id)
@@ -1981,44 +2423,85 @@ class ResearchCampaign:
                     "path": self._relative(result_path),
                     "sha256": hash_file(result_path),
                 }
-        snapshot = {
-            "schema_version": SCHEMA_VERSION,
-            "campaign_id": self.manifest["campaign_id"],
-            "frozen_at": utc_now(),
-            "status": "frozen",
-            "git_commit": self.manifest["git_commit"],
-            "config_hash": self.manifest["config_hash"],
-            "data_hash": self.manifest["data_hash"],
-            "matrix_hash": self.manifest["matrix_hash"],
-            "ledger_chain_head": ledger_records[-1]["event_hash"] if ledger_records else None,
-            "ledger_sequence": ledger_records[-1]["sequence"] if ledger_records else 0,
-            "source_checksums": source_checksums,
-            "failure_manifest": {
-                "path": self._relative(self.failure_manifest_path),
-                "sha256": hash_file(self.failure_manifest_path),
-                "failure_count": summary["failure_manifest"]["failure_count"],
-            },
-            "terminal_checksums": terminal_checksums,
-            "summary_hash": hash_json(summary),
-            "summary": summary,
-            "flow_policy": (
-                "All registered completed and failed terminal cases are frozen; "
-                "failure/timeout cases remain in analysis denominators."
-            ),
-        }
-        _atomic_write_json(self.evidence_snapshot_path, snapshot, overwrite=False)
-        sidecar = {
-            "artifact": "evidence_snapshot.json",
-            "sha256": hash_file(self.evidence_snapshot_path),
-            "frozen_at": snapshot["frozen_at"],
-        }
-        _atomic_write_json(self.checksums_dir / "evidence_snapshot.sha256.json", sidecar, overwrite=False)
-        self._append_ledger(
-            "evidence_snapshot_frozen",
-            {"snapshot_sha256": sidecar["sha256"]},
-        )
-        self._set_manifest_status("frozen")
-        return snapshot
+        return self._freeze_snapshot_under_shared_lock(summary, terminal_checksums)
+
+    def _freeze_snapshot_under_shared_lock(
+        self,
+        summary: Mapping[str, Any],
+        terminal_checksums: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically exclude shared publication while sealing the snapshot."""
+
+        with self._thread_lock:
+            with _exclusive_file_lock(self.root / ".shared_artifacts.lock"):
+                if self.evidence_snapshot_path.exists():
+                    raise FileExistsError(
+                        "Evidence snapshot is frozen and cannot be overwritten: "
+                        f"{self.evidence_snapshot_path}"
+                    )
+                ledger_records = self._ledger_records()
+                shared_artifacts = self._shared_artifact_snapshot_evidence()
+                source_checksums = {
+                    "matrix.json": hash_file(self.matrix_path),
+                    "failure_manifest.json": hash_file(self.failure_manifest_path),
+                }
+                if shared_artifacts is not None:
+                    source_checksums["shared_artifacts.json"] = hash_file(
+                        self.shared_artifacts_path
+                    )
+                manifest = self.manifest
+                snapshot = {
+                    "schema_version": SCHEMA_VERSION,
+                    "campaign_id": manifest["campaign_id"],
+                    "frozen_at": utc_now(),
+                    "status": "frozen",
+                    "git_commit": manifest["git_commit"],
+                    "config_hash": manifest["config_hash"],
+                    "data_hash": manifest["data_hash"],
+                    "matrix_hash": manifest["matrix_hash"],
+                    "ledger_chain_head": (
+                        ledger_records[-1]["event_hash"] if ledger_records else None
+                    ),
+                    "ledger_sequence": (
+                        ledger_records[-1]["sequence"] if ledger_records else 0
+                    ),
+                    "source_checksums": source_checksums,
+                    "failure_manifest": {
+                        "path": self._relative(self.failure_manifest_path),
+                        "sha256": hash_file(self.failure_manifest_path),
+                        "failure_count": summary["failure_manifest"]["failure_count"],
+                    },
+                    "terminal_checksums": dict(terminal_checksums),
+                    "summary_hash": hash_json(summary),
+                    "summary": dict(summary),
+                    "flow_policy": (
+                        "All registered completed and failed terminal cases are "
+                        "frozen; failure/timeout cases remain in analysis denominators."
+                    ),
+                }
+                if shared_artifacts is not None:
+                    snapshot["shared_artifacts"] = shared_artifacts
+                _atomic_write_json(
+                    self.evidence_snapshot_path,
+                    snapshot,
+                    overwrite=False,
+                )
+                sidecar = {
+                    "artifact": "evidence_snapshot.json",
+                    "sha256": hash_file(self.evidence_snapshot_path),
+                    "frozen_at": snapshot["frozen_at"],
+                }
+                _atomic_write_json(
+                    self.checksums_dir / "evidence_snapshot.sha256.json",
+                    sidecar,
+                    overwrite=False,
+                )
+                self._append_ledger(
+                    "evidence_snapshot_frozen",
+                    {"snapshot_sha256": sidecar["sha256"]},
+                )
+                self._set_manifest_status("frozen")
+                return snapshot
 
     def verify_evidence_snapshot(self) -> bool:
         """Verify the frozen snapshot and its sidecar checksum."""
@@ -2036,9 +2519,17 @@ class ResearchCampaign:
         # The ledger and manifest intentionally advance when the freeze is logged;
         # verify immutable sources here and rely on the ledger chain separately.
         frozen_failure = snapshot.get("failure_manifest")
+        frozen_shared = snapshot.get("shared_artifacts")
+        shared_contract = self._shared_registry_contract()
+        if frozen_shared is None and shared_contract is not None:
+            return False
+        if frozen_shared is not None and shared_contract is None:
+            return False
         source_names = ["matrix.json"]
         if frozen_failure is not None:
             source_names.append("failure_manifest.json")
+        if frozen_shared is not None:
+            source_names.append("shared_artifacts.json")
         for relative in source_names:
             expected = sources.get(relative)
             source_path = self.root / relative
@@ -2059,6 +2550,22 @@ class ResearchCampaign:
             ):
                 return False
             if not self.verify_failure_manifest():
+                return False
+        if frozen_shared is not None:
+            if not isinstance(frozen_shared, Mapping):
+                return False
+            try:
+                current_shared = self._shared_artifact_snapshot_evidence()
+            except (
+                CampaignError,
+                ArtifactStoreError,
+                OSError,
+                ValueError,
+                TypeError,
+                json.JSONDecodeError,
+            ):
+                return False
+            if current_shared != frozen_shared:
                 return False
         terminal_checksums = snapshot.get("terminal_checksums", {})
         if not isinstance(terminal_checksums, Mapping):

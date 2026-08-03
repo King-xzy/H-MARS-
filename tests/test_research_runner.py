@@ -21,6 +21,11 @@ from scripts.research.run_campaign import (
     UnsupportedTreatmentError,
     _apply_replanning_pairing_integrity,
     _dynamic_event_evidence,
+    _load_persisted_replanning_baseline,
+    _recover_persisted_replanning_baselines,
+    _replanning_baseline_package,
+    _replanning_baseline_reference_path,
+    _replanning_baseline_registry_bindings,
     _validate_debate_treatment_contract,
     analysis_treatment_id,
     build_production_experiment_treatment,
@@ -33,7 +38,12 @@ from scripts.research.run_campaign import (
     _tracked_worktree_dirty,
 )
 from hmars.algorithms.game_scoring import GameScoringConfig
-from hmars.monitoring.research_campaign import hash_file, hash_json
+from hmars.monitoring.research_campaign import (
+    CampaignIntegrityError,
+    ResearchCampaign,
+    hash_file,
+    hash_json,
+)
 
 
 class FakeExecutor:
@@ -284,6 +294,23 @@ def _campaign(tmp_path: Path):
         scales=("small",),
         seeds=(1,),
         treatments=("A0",),
+        run_modes=("mock",),
+        repeats=1,
+        git_commit="a" * 40,
+    )
+
+
+def _replanning_campaign(tmp_path: Path) -> ResearchCampaign:
+    return create_campaign(
+        campaign_root=tmp_path / "replanning-campaign",
+        dataset_root=tmp_path / "replanning-datasets",
+        campaign_id="replanning-shared-baseline",
+        phase="development",
+        topologies=("parallel_standard",),
+        profiles=("balanced",),
+        scales=("small",),
+        seeds=(1,),
+        treatments=("D0", "D5"),
         run_modes=("mock",),
         repeats=1,
         git_commit="a" * 40,
@@ -754,6 +781,21 @@ def test_missing_canonical_score_and_weight_evidence_fail_closed(
     )
 
 
+def test_result_summary_exposes_replanning_storage_provenance_fields(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    summary = _summarize(case, scheduling, simulation)
+
+    assert {
+        "replanning_baseline_storage_source",
+        "replanning_baseline_artifact_reference",
+        "replanning_baseline_artifact_content_sha256",
+        "replanning_baseline_plan_fingerprint",
+    }.issubset(summary)
+    assert summary["replanning_baseline_storage_source"] is None
+
+
 def test_missing_required_runtime_metric_is_invalid_not_zero(
     tmp_path: Path,
 ) -> None:
@@ -1111,12 +1153,222 @@ def test_replanning_policies_share_one_frozen_m4_mock_baseline(
     assert calls[0]["experiment_treatment"]["treatment_id"] == "M4"
     assert first["baseline_source"] == "frozen_M4_mock"
     assert first["baseline_cache_hit"] is False
+    assert first["baseline_storage_source"] == "legacy_process_local"
+    assert first["baseline_artifact_reference"] is None
     assert second["baseline_cache_hit"] is True
+    assert second["baseline_storage_source"] == "legacy_process_local"
     assert first["best_plan"]["plan_id"] == second["best_plan"]["plan_id"]
     assert (
         first["baseline_scheduling_evidence_hash"]
         == second["baseline_scheduling_evidence_hash"]
     )
+
+
+def test_replanning_baseline_survives_fresh_campaign_and_executor_process(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    plan = _runner_plan(tmp_path)
+
+    class FakeGraphRunner:
+        def __init__(self, **kwargs):
+            calls.append(dict(kwargs))
+
+        def run(self):
+            return {
+                "errors": [],
+                "best_plan": deepcopy(plan),
+                "initial_best_plan": deepcopy(plan),
+                "candidate_plans": [deepcopy(plan)],
+                "judge_selected_candidate_id": plan["plan_id"],
+                "adopted_optimized_plan_id": plan["plan_id"],
+                "metadata": {},
+            }
+
+    monkeypatch.setattr(
+        "hmars.orchestration.graph_runner.HMARSLangGraphRunner",
+        FakeGraphRunner,
+    )
+    campaign = _replanning_campaign(tmp_path)
+    cases = {
+        case["parameters"]["treatment_id"]: case
+        for case in campaign.iter_case_specs()
+    }
+    first = ProductionCaseExecutor(campaign=campaign).run_scheduling(
+        cases["D0"],
+        tmp_path / "first-process",
+        "case-d0",
+    )
+    block_id = cases["D0"]["parameters"]["initial_plan_block_id"]
+    reference = _replanning_baseline_reference_path(campaign, block_id)
+
+    assert first["baseline_storage_source"] == "campaign_cas_v1"
+    assert first["baseline_artifact_reference"] == reference.relative_to(
+        campaign.root
+    ).as_posix()
+    assert first["baseline_artifact_content_sha256"]
+    assert reference.is_file()
+
+    # A new object pair models a separate resumed process.  Recovery occurs
+    # before any case claim and the graph must not execute a second time.
+    reopened = ResearchCampaign(campaign.root)
+    storage_mode, recovered = _recover_persisted_replanning_baselines(
+        reopened,
+        {},
+    )
+    second = ProductionCaseExecutor(
+        campaign=reopened,
+        recovered_replanning_baselines=recovered,
+    ).run_scheduling(
+        cases["D5"],
+        tmp_path / "second-process",
+        "case-d5",
+    )
+
+    assert storage_mode == "campaign_cas_v1"
+    assert len(calls) == 1
+    assert second["baseline_cache_hit"] is True
+    assert second["best_plan"]["plan_id"] == first["best_plan"]["plan_id"]
+    assert second["baseline_plan_fingerprint"] == first[
+        "baseline_plan_fingerprint"
+    ]
+    assert second["baseline_scheduling_evidence_hash"] == first[
+        "baseline_scheduling_evidence_hash"
+    ]
+
+
+def test_replanning_baseline_package_rejects_wrong_event_binding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    plan = _runner_plan(tmp_path)
+
+    class FakeGraphRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def run(self):
+            return {
+                "errors": [],
+                "best_plan": deepcopy(plan),
+                "initial_best_plan": deepcopy(plan),
+                "candidate_plans": [deepcopy(plan)],
+                "judge_selected_candidate_id": plan["plan_id"],
+                "adopted_optimized_plan_id": plan["plan_id"],
+                "metadata": {},
+            }
+
+    monkeypatch.setattr(
+        "hmars.orchestration.graph_runner.HMARSLangGraphRunner",
+        FakeGraphRunner,
+    )
+    campaign = _replanning_campaign(tmp_path)
+    case = next(
+        case
+        for case in campaign.iter_case_specs()
+        if case["parameters"]["treatment_id"] == "D0"
+    )
+    parameters = case["parameters"]
+    scheduling = ProductionCaseExecutor().run_scheduling(
+        case,
+        tmp_path / "malformed-source",
+        "case-d0",
+    )
+    package = _replanning_baseline_package(
+        campaign,
+        parameters,
+        scheduling,
+    )
+    package["block_binding"]["event_input_hash"] = "wrong-event-input"
+    block_id = parameters["initial_plan_block_id"]
+    campaign.register_shared_json_artifact(
+        "replanning_baseline",
+        block_id,
+        _replanning_baseline_reference_path(campaign, block_id),
+        package,
+        bindings=_replanning_baseline_registry_bindings(package),
+    )
+
+    with pytest.raises(
+        CampaignIntegrityError,
+        match="block binding mismatch: event_input_hash",
+    ):
+        _load_persisted_replanning_baseline(campaign, parameters)
+
+
+def test_completed_replanning_sibling_without_shared_reference_fails_preflight(
+    tmp_path: Path,
+) -> None:
+    campaign = _replanning_campaign(tmp_path)
+    case = next(iter(campaign.iter_case_specs()))
+    block_id = case["parameters"]["initial_plan_block_id"]
+    claim = campaign.claim_case(case["case_id"], resume=True)
+    reference = _replanning_baseline_reference_path(campaign, block_id)
+    campaign.write_json_artifact(
+        reference,
+        {"placeholder": "sealed-before-loss"},
+        overwrite=False,
+    )
+    campaign.complete_attempt(
+        case["case_id"],
+        claim.attempt_id or "",
+        result_summary={"treatment_family": "replanning"},
+        output_paths=[reference],
+    )
+    reference.unlink()
+
+    with pytest.raises(
+        CampaignIntegrityError,
+        match="Completed replanning sibling has no campaign-wide baseline",
+    ):
+        _recover_persisted_replanning_baselines(campaign, {})
+
+
+def test_development_campaign_without_baseline_contract_is_explicitly_legacy(
+    tmp_path: Path,
+) -> None:
+    source = _replanning_campaign(tmp_path)
+    cases = [
+        {
+            "case_id": case["case_id"],
+            "parameters": deepcopy(case["parameters"]),
+            "metadata": deepcopy(case.get("metadata", {})),
+        }
+        for case in source.iter_case_specs()
+    ]
+    dataset_path = Path(cases[0]["parameters"]["dataset_path"])
+    legacy = ResearchCampaign.create(
+        tmp_path / "legacy-development",
+        campaign_id="legacy-development",
+        cases=cases,
+        config={"formal_phase": False},
+        data_paths=[dataset_path],
+        git_commit="a" * 40,
+    )
+
+    storage_mode, recovered = _recover_persisted_replanning_baselines(
+        legacy,
+        {},
+    )
+
+    assert storage_mode == "legacy_process_local"
+    assert recovered == {}
+
+    formal = ResearchCampaign.create(
+        tmp_path / "legacy-formal",
+        campaign_id="legacy-formal",
+        cases=cases,
+        config={"formal_phase": True},
+        data_paths=[dataset_path],
+        git_commit=None,
+        repo_root=Path.cwd(),
+    )
+    with pytest.raises(
+        CampaignIntegrityError,
+        match="lacks the campaign-wide baseline storage contract",
+    ):
+        _recover_persisted_replanning_baselines(formal, {})
 
 
 @pytest.mark.parametrize("run_mode", ("fast_real", "full_real"))

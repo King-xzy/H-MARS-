@@ -77,7 +77,10 @@ from scripts.research.dataset_factory import (
 )
 
 
-CAMPAIGN_SCHEMA_VERSION = "2.0"
+CAMPAIGN_SCHEMA_VERSION = "2.1"
+REPLANNING_BASELINE_STORAGE_CONTRACT = "campaign_cas_v1"
+REPLANNING_BASELINE_PACKAGE_SCHEMA = "replanning_baseline_package_v1"
+REPLANNING_BASELINE_NAMESPACE = "replanning_baseline"
 SUPPORTED_PHASES = (
     "development",
     "validation",
@@ -750,6 +753,9 @@ def create_campaign(
         "terminal_parking_policy": TERMINAL_PARKING_POLICY,
         "missing_group_policy": "unsupported treatments are failed, never imputed",
         "llm_evidence_policy": "mock and fallback traces are never classified as real_api",
+        "replanning_baseline_storage_contract": (
+            REPLANNING_BASELINE_STORAGE_CONTRACT
+        ),
         "analysis_plan": _analysis_plan_payload(),
     }
     return ResearchCampaign.create(
@@ -990,13 +996,25 @@ class CaseExecutor(Protocol):
 class ProductionCaseExecutor:
     """Adapter over the real ToolChain, LangGraph, and Simulation services."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        campaign: ResearchCampaign | None = None,
+        recovered_replanning_baselines: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
         # D0/D1/D2/D4/D5 are paired simulation-policy interventions.  Their
         # scheduling input must therefore be one immutable M4 result, not five
-        # independently sampled algorithm runs.  The cache is process-local;
-        # a deterministic block run id and the evidence hash below make a
-        # resumed execution independently verifiable.
-        self._replanning_baseline_cache: dict[str, dict[str, Any]] = {}
+        # independently sampled algorithm runs.  New campaigns seed this
+        # in-memory hot cache from the campaign-wide immutable CAS registry;
+        # legacy development campaigns retain the historical process-local
+        # behavior and are labelled explicitly as such.
+        self._campaign = campaign
+        self._replanning_baseline_cache: dict[str, dict[str, Any]] = {
+            str(block_id): deepcopy(dict(scheduling))
+            for block_id, scheduling in (
+                recovered_replanning_baselines or {}
+            ).items()
+        }
 
     def run_scheduling(
         self,
@@ -1152,6 +1170,23 @@ class ProductionCaseExecutor:
             )
             scheduling["baseline_scheduling_evidence"] = evidence
             scheduling["baseline_scheduling_evidence_hash"] = hash_json(evidence)
+            if self._campaign is not None:
+                scheduling = _persist_replanning_baseline(
+                    self._campaign,
+                    parameters,
+                    scheduling,
+                )
+            else:
+                scheduling.update(
+                    {
+                        "baseline_storage_source": "legacy_process_local",
+                        "baseline_artifact_reference": None,
+                        "baseline_artifact_content_sha256": None,
+                        "baseline_plan_fingerprint": build_plan_fingerprint(
+                            scheduling.get("best_plan", {})
+                        ),
+                    }
+                )
             self._replanning_baseline_cache[block_id] = deepcopy(scheduling)
         else:
             scheduling = deepcopy(cached)
@@ -1170,6 +1205,18 @@ class ProductionCaseExecutor:
                 "baseline_scheduling_evidence_hash": scheduling[
                     "baseline_scheduling_evidence_hash"
                 ],
+                "baseline_storage_source": scheduling.get(
+                    "baseline_storage_source"
+                ),
+                "baseline_artifact_reference": scheduling.get(
+                    "baseline_artifact_reference"
+                ),
+                "baseline_artifact_content_sha256": scheduling.get(
+                    "baseline_artifact_content_sha256"
+                ),
+                "baseline_plan_fingerprint": scheduling.get(
+                    "baseline_plan_fingerprint"
+                ),
             },
         )
         return scheduling
@@ -1341,6 +1388,8 @@ def _validate_replanning_baseline_scheduling(
     """Fail closed when a D treatment did not inherit the frozen M4 plan."""
 
     failures: list[str] = []
+    if scheduling.get("success") is not True:
+        failures.append("replanning_baseline_scheduling_not_successful")
     if scheduling.get("baseline_source") != "frozen_M4_mock":
         failures.append("baseline_source_not_frozen_M4_mock")
     if scheduling.get("effective_llm_mode") != "mock":
@@ -1383,6 +1432,353 @@ def _validate_replanning_baseline_scheduling(
         raise TreatmentIntegrityError("; ".join(sorted(set(failures))))
 
 
+def _replanning_baseline_reference_path(
+    campaign: ResearchCampaign,
+    initial_plan_block_id: str,
+) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{64}", initial_plan_block_id):
+        raise TreatmentIntegrityError(
+            "initial_plan_block_id must be a lowercase SHA-256 digest."
+        )
+    return (
+        campaign.root
+        / "shared"
+        / "replanning_baselines"
+        / f"{initial_plan_block_id}.artifact-ref.json"
+    )
+
+
+def _replanning_baseline_package(
+    campaign: ResearchCampaign,
+    parameters: Mapping[str, Any],
+    scheduling: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build an immutable, campaign-bound scheduling package for one D block."""
+
+    _validate_replanning_baseline_scheduling(parameters, scheduling)
+    block_id = str(parameters.get("initial_plan_block_id") or "")
+    _replanning_baseline_reference_path(campaign, block_id)
+    evidence = scheduling.get("baseline_scheduling_evidence")
+    evidence = dict(evidence) if isinstance(evidence, Mapping) else {}
+    evidence_hash = str(
+        scheduling.get("baseline_scheduling_evidence_hash") or ""
+    )
+    plan = scheduling.get("best_plan")
+    plan = dict(plan) if isinstance(plan, Mapping) else {}
+    plan_fingerprint = build_plan_fingerprint(plan)
+    if not plan_fingerprint:
+        raise TreatmentIntegrityError(
+            "Cannot persist a replanning baseline without a plan fingerprint."
+        )
+    stable_scheduling = {
+        key: deepcopy(value)
+        for key, value in scheduling.items()
+        if key
+        not in {
+            # ``result`` duplicates workflow_state and may contain attempt-local
+            # paths.  These mutable cache annotations are reconstructed after
+            # the immutable package is loaded.
+            "result",
+            "baseline_cache_hit",
+            "baseline_scheduling_evidence",
+            "baseline_scheduling_evidence_hash",
+            "baseline_storage_source",
+            "baseline_artifact_reference",
+            "baseline_artifact_content_sha256",
+            "baseline_plan_fingerprint",
+        }
+    }
+    manifest = campaign.manifest
+    config = manifest.get("config", {})
+    config = dict(config) if isinstance(config, Mapping) else {}
+    return sanitize_for_persistence(
+        {
+            "schema_version": REPLANNING_BASELINE_PACKAGE_SCHEMA,
+            "campaign_binding": {
+                "campaign_id": manifest.get("campaign_id"),
+                "git_commit": manifest.get("git_commit"),
+                "config_hash": manifest.get("config_hash"),
+                "data_hash": manifest.get("data_hash"),
+                "matrix_hash": manifest.get("matrix_hash"),
+                "evaluation_weight_hash": config.get(
+                    "evaluation_weight_hash"
+                ),
+            },
+            "block_binding": {
+                "initial_plan_block_id": block_id,
+                "dataset_hash": parameters.get("dataset_hash"),
+                "layout_hash": parameters.get("layout_hash"),
+                "event_input_hash": parameters.get("event_input_hash"),
+                "standard_event_schedule_hash": parameters.get(
+                    "standard_event_schedule_hash"
+                ),
+                "terminal_semantics_version": parameters.get(
+                    "terminal_semantics_version"
+                ),
+                "terminal_parking_policy": parameters.get(
+                    "terminal_parking_policy"
+                ),
+            },
+            "baseline_identity": {
+                "baseline_source": "frozen_M4_mock",
+                "baseline_run_id": scheduling.get("baseline_run_id"),
+                "effective_llm_mode": "mock",
+                "treatment_id": "M4",
+                "plan_id": plan.get("plan_id"),
+                "plan_fingerprint": plan_fingerprint,
+                "scheduling_evidence_hash": evidence_hash,
+            },
+            "scheduling": stable_scheduling,
+            "baseline_scheduling_evidence": evidence,
+        }
+    )
+
+
+def _validate_replanning_baseline_package(
+    campaign: ResearchCampaign,
+    parameters: Mapping[str, Any],
+    payload: Any,
+) -> dict[str, Any]:
+    """Validate every campaign, block, event, plan, and evidence binding."""
+
+    if not isinstance(payload, Mapping):
+        raise CampaignIntegrityError("Replanning baseline package is not an object.")
+    package = dict(payload)
+    if package.get("schema_version") != REPLANNING_BASELINE_PACKAGE_SCHEMA:
+        raise CampaignIntegrityError("Unsupported replanning baseline package schema.")
+    manifest = campaign.manifest
+    config = manifest.get("config", {})
+    config = dict(config) if isinstance(config, Mapping) else {}
+    expected_campaign = {
+        "campaign_id": manifest.get("campaign_id"),
+        "git_commit": manifest.get("git_commit"),
+        "config_hash": manifest.get("config_hash"),
+        "data_hash": manifest.get("data_hash"),
+        "matrix_hash": manifest.get("matrix_hash"),
+        "evaluation_weight_hash": config.get("evaluation_weight_hash"),
+    }
+    observed_campaign = package.get("campaign_binding")
+    if not isinstance(observed_campaign, Mapping):
+        raise CampaignIntegrityError("Missing replanning baseline campaign binding.")
+    for field, expected in expected_campaign.items():
+        if observed_campaign.get(field) != expected:
+            raise CampaignIntegrityError(
+                f"Replanning baseline campaign binding mismatch: {field}."
+            )
+    expected_block = {
+        "initial_plan_block_id": parameters.get("initial_plan_block_id"),
+        "dataset_hash": parameters.get("dataset_hash"),
+        "layout_hash": parameters.get("layout_hash"),
+        "event_input_hash": parameters.get("event_input_hash"),
+        "standard_event_schedule_hash": parameters.get(
+            "standard_event_schedule_hash"
+        ),
+        "terminal_semantics_version": parameters.get(
+            "terminal_semantics_version"
+        ),
+        "terminal_parking_policy": parameters.get("terminal_parking_policy"),
+    }
+    observed_block = package.get("block_binding")
+    if not isinstance(observed_block, Mapping):
+        raise CampaignIntegrityError("Missing replanning baseline block binding.")
+    for field, expected in expected_block.items():
+        if observed_block.get(field) != expected:
+            raise CampaignIntegrityError(
+                f"Replanning baseline block binding mismatch: {field}."
+            )
+    identity = package.get("baseline_identity")
+    if not isinstance(identity, Mapping):
+        raise CampaignIntegrityError("Missing replanning baseline identity.")
+    required_identity = {
+        "baseline_source": "frozen_M4_mock",
+        "baseline_run_id": (
+            f"{str(parameters.get('initial_plan_block_id'))[:12]}"
+            "__frozen_M4_mock"
+        ),
+        "effective_llm_mode": "mock",
+        "treatment_id": "M4",
+    }
+    for field, expected in required_identity.items():
+        if identity.get(field) != expected:
+            raise CampaignIntegrityError(
+                f"Replanning baseline identity mismatch: {field}."
+            )
+    scheduling = package.get("scheduling")
+    if not isinstance(scheduling, Mapping):
+        raise CampaignIntegrityError("Missing persisted replanning scheduling.")
+    scheduling = deepcopy(dict(scheduling))
+    evidence = package.get("baseline_scheduling_evidence")
+    if not isinstance(evidence, Mapping):
+        raise CampaignIntegrityError("Missing persisted replanning evidence.")
+    scheduling["baseline_scheduling_evidence"] = deepcopy(dict(evidence))
+    evidence_hash = str(identity.get("scheduling_evidence_hash") or "")
+    scheduling["baseline_scheduling_evidence_hash"] = evidence_hash
+    if not evidence_hash or hash_json(evidence) != evidence_hash:
+        raise CampaignIntegrityError(
+            "Replanning baseline scheduling evidence hash mismatch."
+        )
+    plan = scheduling.get("best_plan")
+    plan = dict(plan) if isinstance(plan, Mapping) else {}
+    plan_fingerprint = build_plan_fingerprint(plan)
+    if (
+        not plan_fingerprint
+        or identity.get("plan_id") != plan.get("plan_id")
+        or identity.get("plan_fingerprint") != plan_fingerprint
+    ):
+        raise CampaignIntegrityError("Replanning baseline plan identity mismatch.")
+    try:
+        _validate_replanning_baseline_scheduling(parameters, scheduling)
+    except TreatmentIntegrityError as exc:
+        raise CampaignIntegrityError(
+            f"Persisted replanning baseline contract failed: {exc}"
+        ) from exc
+    return scheduling
+
+
+def _replanning_baseline_registry_bindings(
+    package: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        "schema_version": package.get("schema_version"),
+        "campaign_binding": package.get("campaign_binding"),
+        "block_binding": package.get("block_binding"),
+        "baseline_identity": package.get("baseline_identity"),
+    }
+
+
+def _validate_replanning_baseline_registry_entry(
+    campaign: ResearchCampaign,
+    parameters: Mapping[str, Any],
+    package: Mapping[str, Any],
+    entry: Mapping[str, Any],
+) -> None:
+    """Cross-bind the generic registry envelope to the domain package."""
+
+    if not isinstance(package, Mapping):
+        raise CampaignIntegrityError(
+            "Replanning baseline registry payload is not an object."
+        )
+    block_id = str(parameters.get("initial_plan_block_id") or "")
+    expected_reference = _replanning_baseline_reference_path(
+        campaign,
+        block_id,
+    ).relative_to(campaign.root).as_posix()
+    if entry.get("reference_path") != expected_reference:
+        raise CampaignIntegrityError(
+            "Replanning baseline registry reference path mismatch."
+        )
+    expected_bindings = _replanning_baseline_registry_bindings(package)
+    if entry.get("bindings") != expected_bindings:
+        raise CampaignIntegrityError(
+            "Replanning baseline registry bindings do not match the package."
+        )
+
+
+def _annotate_persisted_replanning_baseline(
+    campaign: ResearchCampaign,
+    parameters: Mapping[str, Any],
+    scheduling: Mapping[str, Any],
+    *,
+    cache_hit: bool,
+) -> dict[str, Any]:
+    block_id = str(parameters.get("initial_plan_block_id") or "")
+    reference_path = _replanning_baseline_reference_path(campaign, block_id)
+    descriptor = campaign.artifact_store.read_reference(reference_path)
+    annotated = deepcopy(dict(scheduling))
+    annotated.update(
+        {
+            "baseline_cache_hit": cache_hit,
+            "baseline_storage_source": REPLANNING_BASELINE_STORAGE_CONTRACT,
+            "baseline_artifact_reference": reference_path.relative_to(
+                campaign.root
+            ).as_posix(),
+            "baseline_artifact_content_sha256": descriptor["content_sha256"],
+            "baseline_plan_fingerprint": build_plan_fingerprint(
+                annotated.get("best_plan", {})
+            ),
+        }
+    )
+    return annotated
+
+
+def _persist_replanning_baseline(
+    campaign: ResearchCampaign,
+    parameters: Mapping[str, Any],
+    scheduling: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Publish one immutable D baseline and accept only an equivalent winner."""
+
+    block_id = str(parameters.get("initial_plan_block_id") or "")
+    reference_path = _replanning_baseline_reference_path(campaign, block_id)
+    package = _replanning_baseline_package(campaign, parameters, scheduling)
+    proposed_identity = package["baseline_identity"]
+    existed_before = reference_path.is_file()
+    campaign.register_shared_json_artifact(
+        REPLANNING_BASELINE_NAMESPACE,
+        block_id,
+        reference_path,
+        package,
+        bindings=_replanning_baseline_registry_bindings(package),
+    )
+    winner, entry = campaign.read_shared_json_artifact(
+        REPLANNING_BASELINE_NAMESPACE,
+        block_id,
+    )
+    _validate_replanning_baseline_registry_entry(
+        campaign,
+        parameters,
+        winner,
+        entry,
+    )
+    recovered = _validate_replanning_baseline_package(
+        campaign,
+        parameters,
+        winner,
+    )
+    winner_identity = dict(winner.get("baseline_identity", {}))
+    for field in ("plan_id", "plan_fingerprint", "scheduling_evidence_hash"):
+        if winner_identity.get(field) != proposed_identity.get(field):
+            raise CampaignIntegrityError(
+                "Concurrent replanning baseline winner is not equivalent: "
+                f"{field}."
+            )
+    return _annotate_persisted_replanning_baseline(
+        campaign,
+        parameters,
+        recovered,
+        cache_hit=existed_before or hash_json(winner) != hash_json(package),
+    )
+
+
+def _load_persisted_replanning_baseline(
+    campaign: ResearchCampaign,
+    parameters: Mapping[str, Any],
+) -> dict[str, Any]:
+    block_id = str(parameters.get("initial_plan_block_id") or "")
+    _replanning_baseline_reference_path(campaign, block_id)
+    payload, entry = campaign.read_shared_json_artifact(
+        REPLANNING_BASELINE_NAMESPACE,
+        block_id,
+    )
+    _validate_replanning_baseline_registry_entry(
+        campaign,
+        parameters,
+        payload,
+        entry,
+    )
+    scheduling = _validate_replanning_baseline_package(
+        campaign,
+        parameters,
+        payload,
+    )
+    return _annotate_persisted_replanning_baseline(
+        campaign,
+        parameters,
+        scheduling,
+        cache_hit=True,
+    )
+
+
 def _load_completed_replanning_baselines(
     campaign: ResearchCampaign,
 ) -> dict[str, dict[str, Any]]:
@@ -1397,6 +1793,231 @@ def _load_completed_replanning_baselines(
             continue
         _apply_replanning_pairing_integrity(dict(summary), registry)
     return registry
+
+
+def _registered_replanning_blocks(
+    campaign: ResearchCampaign,
+) -> dict[str, dict[str, Any]]:
+    """Return one canonical parameter binding for every registered D block."""
+
+    blocks: dict[str, dict[str, Any]] = {}
+    binding_fields = (
+        "initial_plan_block_id",
+        "dataset_hash",
+        "layout_hash",
+        "event_input_hash",
+        "standard_event_schedule_hash",
+        "terminal_semantics_version",
+        "terminal_parking_policy",
+    )
+    for case in campaign.iter_case_specs():
+        parameters = _parameters(case)
+        if parameters.get("treatment_family") != "replanning":
+            continue
+        block_id = str(parameters.get("initial_plan_block_id") or "")
+        _replanning_baseline_reference_path(campaign, block_id)
+        binding = {
+            field: deepcopy(parameters.get(field)) for field in binding_fields
+        }
+        previous = blocks.get(block_id)
+        if previous is None:
+            blocks[block_id] = binding
+            continue
+        for field in binding_fields:
+            if previous.get(field) != binding.get(field):
+                raise CampaignIntegrityError(
+                    "Registered replanning cases disagree within initial-plan "
+                    f"block {block_id}: {field}."
+                )
+    return blocks
+
+
+def _completed_replanning_block_ids(
+    campaign: ResearchCampaign,
+) -> set[str]:
+    """Detect completed D siblings even when their artifacts are now invalid."""
+
+    completed: set[str] = set()
+    for case in campaign.iter_case_specs():
+        parameters = _parameters(case)
+        if parameters.get("treatment_family") != "replanning":
+            continue
+        # Deliberately inspect registered case state rather than rebuilt valid
+        # summaries.  If a shared reference was deleted, rebuild_summary marks
+        # the completed case invalid; losing that history here would otherwise
+        # permit an impermissible baseline recomputation.
+        state = campaign._load_case_state(str(case["case_id"]))
+        if state.get("status") == "completed":
+            completed.add(str(parameters.get("initial_plan_block_id") or ""))
+    return completed
+
+
+def _validate_completed_replanning_signature(
+    block_id: str,
+    scheduling: Mapping[str, Any],
+    completed_signature: Mapping[str, Any],
+) -> None:
+    """Bind a recovered package to evidence already sealed by a sibling case."""
+
+    plan = scheduling.get("best_plan")
+    plan = dict(plan) if isinstance(plan, Mapping) else {}
+    observed = {
+        "baseline_source": scheduling.get("baseline_source"),
+        "dataset_hash": _nested(
+            scheduling,
+            "baseline_scheduling_evidence",
+            "dataset_hash",
+        ),
+        "event_input_hash": _nested(
+            scheduling,
+            "baseline_scheduling_evidence",
+            "event_input_hash",
+        ),
+        "standard_event_schedule_hash": _nested(
+            scheduling,
+            "baseline_scheduling_evidence",
+            "standard_event_schedule_hash",
+        ),
+        "plan_id": plan.get("plan_id"),
+        "plan_fingerprint": build_plan_fingerprint(plan),
+        "scheduling_evidence_hash": scheduling.get(
+            "baseline_scheduling_evidence_hash"
+        ),
+    }
+    for field, expected in completed_signature.items():
+        if observed.get(field) != expected:
+            raise CampaignIntegrityError(
+                "Persisted replanning baseline disagrees with completed sibling "
+                f"evidence for block {block_id}: {field}."
+            )
+
+
+def _recover_persisted_replanning_baselines(
+    campaign: ResearchCampaign,
+    completed_signatures: Mapping[str, Mapping[str, Any]],
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Recover D baselines before claims, or explicitly select legacy mode.
+
+    A formal campaign never silently recomputes a baseline after any sibling D
+    case has completed.  The fixed shared reference is the authoritative source;
+    absence or corruption is therefore an integrity failure before scheduling or
+    simulation starts.  Old non-formal development campaigns remain readable
+    and use the historical process-local cache under an explicit label.
+    """
+
+    blocks = _registered_replanning_blocks(campaign)
+    config = campaign.manifest.get("config", {})
+    config = dict(config) if isinstance(config, Mapping) else {}
+    formal = config.get("formal_phase") is True
+    contract = config.get("replanning_baseline_storage_contract")
+    if not blocks:
+        return "not_applicable", {}
+    if contract in {None, ""}:
+        if formal:
+            raise CampaignIntegrityError(
+                "Formal replanning campaign lacks the campaign-wide baseline "
+                "storage contract."
+            )
+        return "legacy_process_local", {}
+    if contract != REPLANNING_BASELINE_STORAGE_CONTRACT:
+        raise CampaignIntegrityError(
+            f"Unsupported replanning baseline storage contract: {contract!r}."
+        )
+    if campaign.manifest.get("shared_artifact_registry") is None:
+        raise CampaignIntegrityError(
+            "Campaign declares campaign_cas_v1 but lacks the shared artifact "
+            "registry contract."
+        )
+
+    entries = campaign.shared_artifact_entries(REPLANNING_BASELINE_NAMESPACE)
+    completed_block_ids = _completed_replanning_block_ids(campaign)
+    unknown = sorted(set(entries) - set(blocks))
+    if unknown and formal:
+        raise CampaignIntegrityError(
+            "Formal campaign contains unregistered replanning baseline keys: "
+            + ", ".join(unknown)
+        )
+
+    recovered: dict[str, dict[str, Any]] = {}
+    for block_id, parameters in blocks.items():
+        if block_id not in entries:
+            if (
+                block_id in completed_signatures
+                or block_id in completed_block_ids
+            ):
+                raise CampaignIntegrityError(
+                    "Completed replanning sibling has no campaign-wide baseline "
+                    f"reference for block {block_id}."
+                )
+            # No sibling has completed yet: the first claimant may compute and
+            # atomically publish this block's deterministic M4 baseline.
+            continue
+        scheduling = _load_persisted_replanning_baseline(
+            campaign,
+            parameters,
+        )
+        completed = completed_signatures.get(block_id)
+        if completed is not None:
+            _validate_completed_replanning_signature(
+                block_id,
+                scheduling,
+                completed,
+            )
+        recovered[block_id] = scheduling
+    return REPLANNING_BASELINE_STORAGE_CONTRACT, recovered
+
+
+def _validate_campaign_replanning_storage(
+    campaign: ResearchCampaign,
+    parameters: Mapping[str, Any],
+    scheduling: Mapping[str, Any],
+) -> None:
+    """Require a scheduling result to match its registered CAS baseline."""
+
+    if (
+        scheduling.get("baseline_storage_source")
+        != REPLANNING_BASELINE_STORAGE_CONTRACT
+    ):
+        raise CampaignIntegrityError(
+            "Replanning scheduling result is not bound to campaign_cas_v1."
+        )
+    persisted = _load_persisted_replanning_baseline(campaign, parameters)
+    proposed_plan = scheduling.get("best_plan")
+    proposed_plan = (
+        dict(proposed_plan) if isinstance(proposed_plan, Mapping) else {}
+    )
+    persisted_plan = persisted.get("best_plan")
+    persisted_plan = (
+        dict(persisted_plan) if isinstance(persisted_plan, Mapping) else {}
+    )
+    comparisons = {
+        "plan_id": (
+            proposed_plan.get("plan_id"),
+            persisted_plan.get("plan_id"),
+        ),
+        "plan_fingerprint": (
+            build_plan_fingerprint(proposed_plan),
+            build_plan_fingerprint(persisted_plan),
+        ),
+        "scheduling_evidence_hash": (
+            scheduling.get("baseline_scheduling_evidence_hash"),
+            persisted.get("baseline_scheduling_evidence_hash"),
+        ),
+        "artifact_reference": (
+            scheduling.get("baseline_artifact_reference"),
+            persisted.get("baseline_artifact_reference"),
+        ),
+        "artifact_content_sha256": (
+            scheduling.get("baseline_artifact_content_sha256"),
+            persisted.get("baseline_artifact_content_sha256"),
+        ),
+    }
+    for field, (observed, expected) in comparisons.items():
+        if observed != expected or expected in {None, ""}:
+            raise CampaignIntegrityError(
+                "Replanning scheduling result does not match the registered "
+                f"baseline: {field}."
+            )
 
 
 def _apply_replanning_pairing_integrity(
@@ -1486,10 +2107,29 @@ def execute_campaign(
     unknown = sorted(selected - set(campaign.case_ids()))
     if unknown:
         raise KeyError(f"Unregistered case_id(s): {', '.join(unknown)}")
-    adapter = executor or ProductionCaseExecutor()
     counts = {"completed": 0, "skipped": 0, "failed": 0}
     failures: list[dict[str, str]] = []
     replanning_baselines = _load_completed_replanning_baselines(campaign)
+    baseline_storage_mode, recovered_replanning_baselines = (
+        _recover_persisted_replanning_baselines(
+            campaign,
+            replanning_baselines,
+        )
+    )
+    if executor is None:
+        adapter: CaseExecutor = ProductionCaseExecutor(
+            campaign=(
+                campaign
+                if baseline_storage_mode
+                == REPLANNING_BASELINE_STORAGE_CONTRACT
+                else None
+            ),
+            recovered_replanning_baselines=recovered_replanning_baselines,
+        )
+    else:
+        # Custom executors are an explicit injection boundary used by smoke
+        # tests and external runners; do not silently alter their semantics.
+        adapter = executor
 
     for case in campaign.iter_case_specs():
         case_id = str(case["case_id"])
@@ -1583,11 +2223,69 @@ def execute_campaign(
                 raise TreatmentIntegrityError(
                     "Production scheduling returned success=false"
                 )
+            if (
+                _parameters(case).get("treatment_family") == "replanning"
+                and baseline_storage_mode
+                == REPLANNING_BASELINE_STORAGE_CONTRACT
+            ):
+                try:
+                    _validate_campaign_replanning_storage(
+                        campaign,
+                        _parameters(case),
+                        scheduling,
+                    )
+                except Exception as exc:
+                    schedule_stage.fail(
+                        exc,
+                        metadata={
+                            "duration_seconds_measured": schedule_seconds,
+                            "replanning_baseline_storage_source": scheduling.get(
+                                "baseline_storage_source"
+                            ),
+                        },
+                    )
+                    raise
+            scheduling_outputs = [schedule_path]
+            baseline_reference = scheduling.get(
+                "baseline_artifact_reference"
+            )
+            if baseline_reference:
+                if (
+                    scheduling.get("baseline_storage_source")
+                    != REPLANNING_BASELINE_STORAGE_CONTRACT
+                ):
+                    raise CampaignIntegrityError(
+                        "Replanning baseline reference is present without the "
+                        "campaign_cas_v1 storage contract."
+                    )
+                baseline_reference_path = (
+                    campaign.root / str(baseline_reference)
+                ).resolve()
+                expected_reference_path = _replanning_baseline_reference_path(
+                    campaign,
+                    str(
+                        _parameters(case).get("initial_plan_block_id") or ""
+                    ),
+                )
+                if baseline_reference_path != expected_reference_path:
+                    raise CampaignIntegrityError(
+                        "Scheduling baseline reference does not match the fixed "
+                        "initial-plan block path."
+                    )
+                # Anchor the shared reference in the scheduling checkpoint and
+                # final completion record.  If simulation later fails, the
+                # reusable baseline remains independently sealed and verifiable.
+                scheduling_outputs.append(baseline_reference_path)
+                produced_paths.append(baseline_reference_path)
             schedule_stage.complete(
-                output_paths=[schedule_path],
+                output_paths=scheduling_outputs,
                 metadata={
                     "duration_seconds_measured": schedule_seconds,
                     "runtime_artifact_compaction": "deferred_until_simulation_consumed_schedule",
+                    "replanning_baseline_storage_source": scheduling.get(
+                        "baseline_storage_source"
+                    ),
+                    "replanning_baseline_artifact_reference": baseline_reference,
                 },
             )
 
@@ -2520,6 +3218,18 @@ def build_result_summary(
         ),
         "replanning_baseline_scheduling_evidence_hash": scheduling.get(
             "baseline_scheduling_evidence_hash"
+        ),
+        "replanning_baseline_storage_source": scheduling.get(
+            "baseline_storage_source"
+        ),
+        "replanning_baseline_artifact_reference": scheduling.get(
+            "baseline_artifact_reference"
+        ),
+        "replanning_baseline_artifact_content_sha256": scheduling.get(
+            "baseline_artifact_content_sha256"
+        ),
+        "replanning_baseline_plan_fingerprint": scheduling.get(
+            "baseline_plan_fingerprint"
         ),
         "initial_plan_block_id": parameters.get("initial_plan_block_id"),
         "production_control": parameters.get("production_control"),
