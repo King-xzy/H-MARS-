@@ -21,7 +21,12 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 
-GENERATOR_VERSION = "1.3"
+GENERATOR_VERSION = "1.4"
+TERMINAL_PARKING_SEMANTICS_VERSION = 1
+TERMINAL_PARKING_POLICY = "fixed_home_bay"
+# Fixed topology-level capacity covering the largest registered standard
+# scale.  Requests above this capacity fail closed instead of inventing bays.
+TERMINAL_PARKING_BAY_COUNT = 16
 SYNTHETIC_DATA_ORIGIN = "controlled_synthetic_experiment_input"
 SYNTHETIC_DISCLOSURE = (
     "本数据集由 H-MARS 研究数据集工厂按固定拓扑、负载剖面与随机种子合成，"
@@ -157,6 +162,12 @@ class GeneratedScenario:
                 "layout_id": self.layout_id,
                 "layout_hash": self.layout_hash,
                 "dataset_hash": self.dataset_hash,
+                "terminal_semantics_version": definition.get(
+                    "terminal_semantics_version"
+                ),
+                "terminal_parking_policy": definition.get(
+                    "terminal_parking_policy"
+                ),
             },
             "metadata": {
                 "dataset_path": str(self.dataset_dir.resolve()),
@@ -435,7 +446,10 @@ def _rng(seed: int, namespace: str) -> random.Random:
     return random.Random(int.from_bytes(hashlib.sha256(material).digest()[:16], "big"))
 
 
-def _map_payload(template: _TopologyTemplate) -> dict[str, Any]:
+def _map_payload(
+    template: _TopologyTemplate,
+    parking_bays: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
     capacities = {
         "workstations": {
             _position_key(point): template.workstation_capacity for point in template.workstations
@@ -448,6 +462,15 @@ def _map_payload(template: _TopologyTemplate) -> dict[str, Any]:
         },
         "chargers": {
             _position_key(point): template.charging_capacity for point in template.charging_zones
+        },
+        "parking_bays": {
+            _position_key(
+                (
+                    int(bay["position"]["x"]),
+                    int(bay["position"]["y"]),
+                )
+            ): int(bay["capacity"])
+            for bay in parking_bays
         },
     }
     payload = {
@@ -482,6 +505,15 @@ def _map_payload(template: _TopologyTemplate) -> dict[str, Any]:
             "narrow_aisle_capacities": {
                 str(index): 1
                 for index, _ in enumerate(template.narrow_aisles)
+            },
+            "terminal_parking": {
+                "semantics_version": TERMINAL_PARKING_SEMANTICS_VERSION,
+                "policy": TERMINAL_PARKING_POLICY,
+                "home_assignment_rule": "robot_initial_position_matches_parking_bay",
+                "terminal_occupancy": (
+                    "physical_hold_until_next_departure_or_validation_horizon"
+                ),
+                "bays": [dict(bay) for bay in parking_bays],
             },
             "bottleneck_cells": [_position(point) for point in template.bottleneck_cells],
         },
@@ -604,6 +636,56 @@ def _derive_shelf_points(template: _TopologyTemplate) -> list[PositionTuple]:
     return sorted(candidates, key=lambda item: (item[1], item[0]))
 
 
+def _terminal_parking_bays(
+    template: _TopologyTemplate,
+) -> list[dict[str, Any]]:
+    """Return fixed, topology-level home bays outside shared work areas.
+
+    The bay set is independent of scenario seed, profile, and scale so it is
+    part of the warehouse layout hash rather than a treatment-dependent load
+    variable.  Robot instances later select distinct bays from this fixed set.
+    """
+
+    free = _free_cells(template)
+    narrow_cells = {
+        point for aisle in template.narrow_aisles for point in aisle
+    }
+    excluded = (
+        set(_derive_shelf_points(template))
+        | set(template.workstations)
+        | set(template.delivery_points)
+        | set(template.charging_zones)
+        | set(template.congestion_zones)
+        | narrow_cells
+    )
+    candidates: set[PositionTuple] = set()
+    for x1, y1, x2, y2 in template.spawn_regions:
+        for x in range(x1, x2 + 1):
+            for y in range(y1, y2 + 1):
+                point = (x, y)
+                if point in free and point not in excluded:
+                    candidates.add(point)
+    if len(candidates) < TERMINAL_PARKING_BAY_COUNT:
+        raise DatasetFactoryError(
+            f"Topology {template.layout_id} has only {len(candidates)} safe "
+            f"terminal parking candidates; {TERMINAL_PARKING_BAY_COUNT} are required"
+        )
+    selected = _farthest_points(
+        sorted(candidates),
+        TERMINAL_PARKING_BAY_COUNT,
+        _rng(0, f"terminal-parking:{template.layout_id}"),
+    )
+    selected.sort(key=lambda item: (item[1], item[0]))
+    return [
+        {
+            "parking_id": f"parking_{index:03d}",
+            "position": _position(point),
+            "capacity": 1,
+        }
+        for index, point in enumerate(selected, start=1)
+    ]
+
+
 def _spawn_positions(
     template: _TopologyTemplate,
     count: int,
@@ -625,14 +707,27 @@ def _robot_rows(
     request: ScenarioRequest,
     template: _TopologyTemplate,
     shelf_points: Sequence[PositionTuple],
+    parking_bays: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    excluded = (
-        set(shelf_points)
-        | set(template.workstations)
-        | set(template.delivery_points)
-        | set(template.charging_zones)
+    del shelf_points  # Bay legality was established at topology construction.
+    if request.scale.robot_count > len(parking_bays):
+        raise DatasetFactoryError(
+            f"Scale {request.scale.name} requests {request.scale.robot_count} robots "
+            f"but topology {template.layout_id} declares only {len(parking_bays)} "
+            "fixed home parking bays"
+        )
+    bays_by_point = {
+        (
+            int(bay["position"]["x"]),
+            int(bay["position"]["y"]),
+        ): bay
+        for bay in parking_bays
+    }
+    spawns = _farthest_points(
+        sorted(bays_by_point),
+        request.scale.robot_count,
+        _rng(request.seed, "robot-home-parking-bindings"),
     )
-    spawns = _spawn_positions(template, request.scale.robot_count, excluded, request.seed)
     randomizer = _rng(request.seed, f"robots:{request.profile_id}")
     csv_rows: list[dict[str, Any]] = []
     json_rows: list[dict[str, Any]] = []
@@ -648,6 +743,7 @@ def _robot_rows(
         max_payload = (14, 18, 22, 24)[(index - 1) % 4]
         speed = (0.9, 1.0, 1.1, 1.0)[(index - 1) % 4]
         robot_id = f"robot_{index:03d}"
+        home_parking_id = str(bays_by_point[point]["parking_id"])
         csv_rows.append(
             {
                 "robot_id": robot_id,
@@ -659,6 +755,7 @@ def _robot_rows(
                 "status": "idle",
                 "assigned_task_id": "",
                 "speed": speed,
+                "home_parking_id": home_parking_id,
             }
         )
         json_rows.append(
@@ -669,6 +766,7 @@ def _robot_rows(
                 "max_payload": max_payload,
                 "status": "idle",
                 "speed": speed,
+                "home_parking_id": home_parking_id,
             }
         )
     return csv_rows, json_rows
@@ -1198,10 +1296,16 @@ def generate_research_dataset(
     target.mkdir(parents=True, exist_ok=True)
 
     template = _build_topology(request.topology_id)
-    map_payload = _map_payload(template)
+    parking_bays = _terminal_parking_bays(template)
+    map_payload = _map_payload(template, parking_bays)
     layout_hash = str(map_payload["metadata"]["layout_hash"])
     shelf_points = _selected_shelf_points(template, request.scale.order_count)
-    robot_rows, robot_json_rows = _robot_rows(request, template, shelf_points)
+    robot_rows, robot_json_rows = _robot_rows(
+        request,
+        template,
+        shelf_points,
+        parking_bays,
+    )
     shelf_rows, item_rows, order_rows = _inventory_and_orders(
         request,
         template,
@@ -1251,6 +1355,11 @@ def generate_research_dataset(
             "data_origin": SYNTHETIC_DATA_ORIGIN,
             "synthetic": True,
             "physical_measurement": False,
+            "terminal_parking": {
+                "semantics_version": TERMINAL_PARKING_SEMANTICS_VERSION,
+                "policy": TERMINAL_PARKING_POLICY,
+                "declared_bay_count": len(parking_bays),
+            },
         },
     }
 
@@ -1286,6 +1395,7 @@ def generate_research_dataset(
             "status",
             "assigned_task_id",
             "speed",
+            "home_parking_id",
         ),
         robot_rows,
     )
@@ -1328,6 +1438,8 @@ def generate_research_dataset(
         "data_origin": SYNTHETIC_DATA_ORIGIN,
         "synthetic": True,
         "physical_measurement": False,
+        "terminal_semantics_version": TERMINAL_PARKING_SEMANTICS_VERSION,
+        "terminal_parking_policy": TERMINAL_PARKING_POLICY,
         "disclosure": SYNTHETIC_DISCLOSURE,
         "request": request_payload,
         "layout": {
@@ -1343,6 +1455,7 @@ def generate_research_dataset(
             "chargers": len(charger_rows),
             "items": len(item_rows),
             "events": len(events_payload["events"]),
+            "parking_bays": len(parking_bays),
         },
         "event_registration": events_payload["event_registration"],
         "artifact_hashes": artifact_hashes,
@@ -1729,8 +1842,11 @@ def validate_research_dataset(
             errors.append(f"invalid_facility_capacity:chargers:{point}:{value}")
 
     narrow_capacities = metadata.get("narrow_aisle_capacities", {})
+    narrow_cells: set[PositionTuple] = set()
     for aisle_index, aisle in enumerate(map_payload.get("narrow_aisles", [])):
-        invalid = [point for point in _points(aisle) if point not in free]
+        aisle_points = _points(aisle)
+        narrow_cells.update(aisle_points)
+        invalid = [point for point in aisle_points if point not in free]
         if invalid:
             errors.append(f"blocked_narrow_aisle:{aisle_index}:{invalid[:3]}")
         capacity = narrow_capacities.get(str(aisle_index))
@@ -1739,7 +1855,89 @@ def validate_research_dataset(
                 f"invalid_narrow_aisle_capacity:{aisle_index}:{capacity}"
             )
 
+    terminal_parking = metadata.get("terminal_parking")
+    parking_by_id: dict[str, tuple[PositionTuple, int]] = {}
+    parking_points: set[PositionTuple] = set()
+    if not isinstance(terminal_parking, dict):
+        errors.append("missing_terminal_parking_contract")
+        terminal_parking = {}
+    if (
+        terminal_parking.get("semantics_version")
+        != TERMINAL_PARKING_SEMANTICS_VERSION
+    ):
+        errors.append(
+            "invalid_terminal_parking_semantics_version:"
+            f"{terminal_parking.get('semantics_version')}"
+        )
+    if terminal_parking.get("policy") != TERMINAL_PARKING_POLICY:
+        errors.append(
+            f"invalid_terminal_parking_policy:{terminal_parking.get('policy')}"
+        )
+    raw_bays = terminal_parking.get("bays")
+    if not isinstance(raw_bays, list) or not raw_bays:
+        errors.append("missing_terminal_parking_bays")
+        raw_bays = []
+    facility_cells = set().union(*facility_groups.values())
+    congestion_cells = set(_points(map_payload.get("congestion_zones", [])))
+    for index, bay in enumerate(raw_bays):
+        if not isinstance(bay, dict) or not isinstance(bay.get("position"), dict):
+            errors.append(f"invalid_terminal_parking_bay:{index}")
+            continue
+        parking_id = str(bay.get("parking_id", "")).strip()
+        try:
+            point = (
+                int(bay["position"]["x"]),
+                int(bay["position"]["y"]),
+            )
+            capacity = int(bay.get("capacity", 0))
+        except (KeyError, TypeError, ValueError):
+            errors.append(f"invalid_terminal_parking_bay:{index}")
+            continue
+        if not parking_id:
+            errors.append(f"blank_terminal_parking_id:{index}")
+        elif parking_id in parking_by_id:
+            errors.append(f"duplicate_terminal_parking_id:{parking_id}")
+        if point in parking_points:
+            errors.append(f"duplicate_terminal_parking_position:{point}")
+        if point not in free:
+            errors.append(f"invalid_terminal_parking_position:{parking_id}:{point}")
+        if point in facility_cells:
+            errors.append(f"terminal_parking_on_facility:{parking_id}:{point}")
+        if point in narrow_cells:
+            errors.append(f"terminal_parking_in_narrow_aisle:{parking_id}:{point}")
+        if point in congestion_cells:
+            errors.append(f"terminal_parking_in_congestion_zone:{parking_id}:{point}")
+        if capacity != 1:
+            errors.append(
+                f"invalid_terminal_parking_capacity:{parking_id}:{capacity}"
+            )
+        declared_capacity = capacities.get("parking_bays", {}).get(
+            _position_key(point)
+        )
+        if declared_capacity != capacity:
+            errors.append(
+                "terminal_parking_capacity_map_mismatch:"
+                f"{parking_id}:{declared_capacity}:{capacity}"
+            )
+        parking_by_id[parking_id] = (point, capacity)
+        parking_points.add(point)
+
+    try:
+        definition_terminal_version = int(
+            definition.get("terminal_semantics_version", 0)
+        )
+    except (TypeError, ValueError):
+        definition_terminal_version = 0
+    if definition_terminal_version < TERMINAL_PARKING_SEMANTICS_VERSION:
+        errors.append(
+            "scenario_definition_terminal_semantics_outdated:"
+            f"{definition_terminal_version}"
+        )
+    if definition.get("terminal_parking_policy") != TERMINAL_PARKING_POLICY:
+        errors.append("scenario_definition_terminal_parking_policy_mismatch")
+
     robot_points: list[PositionTuple] = []
+    robot_home_parking_ids: list[str] = []
     for robot in robots:
         point = (int(robot["x"]), int(robot["y"]))
         robot_points.append(point)
@@ -1751,8 +1949,23 @@ def validate_research_dataset(
             errors.append(f"invalid_robot_battery:{robot.get('robot_id')}")
         if float(robot["max_payload"]) <= 0:
             errors.append(f"invalid_robot_payload:{robot.get('robot_id')}")
+        home_parking_id = str(robot.get("home_parking_id", "")).strip()
+        robot_home_parking_ids.append(home_parking_id)
+        parking = parking_by_id.get(home_parking_id)
+        if parking is None:
+            errors.append(
+                f"robot_home_parking_missing:{robot.get('robot_id')}:"
+                f"{home_parking_id or 'blank'}"
+            )
+        elif parking[0] != point:
+            errors.append(
+                f"robot_home_parking_position_mismatch:{robot.get('robot_id')}:"
+                f"{home_parking_id}:{point}:{parking[0]}"
+            )
     if len(robot_points) != len(set(robot_points)):
         errors.append("duplicate_robot_positions")
+    if len(robot_home_parking_ids) != len(set(robot_home_parking_ids)):
+        errors.append("duplicate_robot_home_parking_bindings")
     nearest_distances = [
         min(
             abs(point[0] - other[0]) + abs(point[1] - other[1])
@@ -1871,6 +2084,15 @@ def validate_research_dataset(
         "shelf_count": len(shelves),
         "charger_count": len(chargers),
         "minimum_robot_spawn_manhattan_separation": minimum_spawn_separation,
+        "terminal_semantics_version": definition_terminal_version,
+        "terminal_parking_policy": terminal_parking.get("policy"),
+        "terminal_parking_bay_count": len(parking_by_id),
+        "assigned_home_parking_count": len(
+            {value for value in robot_home_parking_ids if value}
+        ),
+        "terminal_parking_narrow_aisle_overlap_count": len(
+            parking_points & narrow_cells
+        ),
         "unreachable_order_count": unreachable_orders,
         "layout_id": metadata.get("layout_id"),
         "layout_hash": actual_layout_hash,

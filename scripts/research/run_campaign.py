@@ -60,8 +60,11 @@ from hmars.simulation import SimulationConfig, SimulationService
 from hmars.simulation.serialization import save_simulation_report, save_simulation_result
 from scripts.research.dataset_factory import (
     DEFAULT_SCALES,
+    GENERATOR_VERSION,
     PROFILE_IDS,
     SYNTHETIC_DATA_ORIGIN,
+    TERMINAL_PARKING_POLICY,
+    TERMINAL_PARKING_SEMANTICS_VERSION,
     TOPOLOGY_IDS,
     GeneratedScenario,
     ScenarioRequest,
@@ -724,6 +727,9 @@ def create_campaign(
         "evaluation_weights": evaluation_weights,
         "evaluation_weight_hash": evaluation_weight_hash,
         "formal_phase": phase in FORMAL_PHASES,
+        "dataset_generator_version": GENERATOR_VERSION,
+        "terminal_semantics_version": TERMINAL_PARKING_SEMANTICS_VERSION,
+        "terminal_parking_policy": TERMINAL_PARKING_POLICY,
         "missing_group_policy": "unsupported treatments are failed, never imputed",
         "llm_evidence_policy": "mock and fallback traces are never classified as real_api",
         "analysis_plan": _analysis_plan_payload(),
@@ -762,6 +768,23 @@ def _registered_cases(
     case_number = 0
     for scenario in generated:
         definition = _read_json(scenario.scenario_definition_path)
+        try:
+            terminal_semantics_version = int(
+                definition.get("terminal_semantics_version", 0)
+            )
+        except (TypeError, ValueError):
+            terminal_semantics_version = 0
+        terminal_parking_policy = definition.get("terminal_parking_policy")
+        if terminal_semantics_version < TERMINAL_PARKING_SEMANTICS_VERSION:
+            raise TreatmentIntegrityError(
+                "Research dataset lacks terminal parking semantics v1: "
+                f"{scenario.scenario_id} declares {terminal_semantics_version}."
+            )
+        if terminal_parking_policy != TERMINAL_PARKING_POLICY:
+            raise TreatmentIntegrityError(
+                "Research dataset terminal parking policy mismatch: "
+                f"{scenario.scenario_id} declares {terminal_parking_policy!r}."
+            )
         event_regime = str(definition["request"]["event_regime"])
         event_path = scenario.dataset_dir / "events.json"
         event_input_hash = hash_file(event_path) if event_path.is_file() else None
@@ -829,6 +852,12 @@ def _registered_cases(
                                 "dataset_hash": scenario.dataset_hash,
                                 "layout_id": scenario.layout_id,
                                 "layout_hash": scenario.layout_hash,
+                                "terminal_semantics_version": (
+                                    terminal_semantics_version
+                                ),
+                                "terminal_parking_policy": (
+                                    terminal_parking_policy
+                                ),
                                 "topology_id": definition["request"]["topology_id"],
                                 "profile_id": definition["request"]["profile_id"],
                                 "scale": definition["request"]["scale"],
@@ -1224,6 +1253,10 @@ def _build_replanning_baseline_evidence(
         "baseline_source": "frozen_M4_mock",
         "initial_plan_block_id": parameters.get("initial_plan_block_id"),
         "dataset_hash": parameters.get("dataset_hash"),
+        "terminal_semantics_version": parameters.get(
+            "terminal_semantics_version"
+        ),
+        "terminal_parking_policy": parameters.get("terminal_parking_policy"),
         "layout_hash": parameters.get("layout_hash"),
         "standard_event_schedule_hash": parameters.get(
             "standard_event_schedule_hash"
@@ -2918,6 +2951,32 @@ def build_plan_fingerprint(plan: Mapping[str, Any]) -> str | None:
                     "source": point.get("source"),
                 }
             )
+        terminal_egress = item.get("terminal_egress")
+        canonical_terminal_egress = None
+        if isinstance(terminal_egress, Mapping):
+            destination = terminal_egress.get("destination_position")
+            canonical_terminal_egress = {
+                "egress_id": terminal_egress.get("egress_id"),
+                "robot_id": terminal_egress.get("robot_id"),
+                "after_task_id": terminal_egress.get("after_task_id"),
+                "planned_start_time": terminal_egress.get(
+                    "planned_start_time"
+                ),
+                "planned_end_time": terminal_egress.get("planned_end_time"),
+                "path": _canonical_path(terminal_egress.get("path")),
+                "destination_type": terminal_egress.get("destination_type"),
+                "destination_id": terminal_egress.get("destination_id"),
+                "destination_position": _canonical_path(destination),
+                "hold_until": terminal_egress.get("hold_until"),
+                "expected_movement_edges": terminal_egress.get(
+                    "expected_movement_edges"
+                ),
+                "expected_energy_consumption": terminal_egress.get(
+                    "expected_energy_consumption"
+                ),
+                "selection_source": terminal_egress.get("selection_source"),
+                "provenance": terminal_egress.get("provenance"),
+            }
         robot_schedules.append(
             {
                 "robot_id": item.get("robot_id"),
@@ -2927,6 +2986,7 @@ def build_plan_fingerprint(plan: Mapping[str, Any]) -> str | None:
                 "charging_actions": charging_actions,
                 "battery_curve": battery_curve,
                 "route": _canonical_path(item.get("route", [])),
+                "terminal_egress": canonical_terminal_egress,
                 "status": item.get("status"),
             }
         )

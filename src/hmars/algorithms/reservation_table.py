@@ -40,6 +40,55 @@ class ReservationTable:
                 self.edge_reservations.setdefault(edge_key, set()).add(robot_path.robot_id)
             previous = step.position
 
+    def reserve_continuation(
+        self,
+        *,
+        robot_id: str,
+        origin: Position,
+        origin_time: int,
+        continuation: RobotPath,
+    ) -> None:
+        """Reserve a typed suffix whose shared origin lives in another path.
+
+        A :class:`TerminalEgressPlan` starts at ``task_end + 1`` and therefore
+        must not duplicate the task-delivery sample in its own path.  This
+        helper preserves the otherwise invisible first movement edge from the
+        delivery cell to the first egress sample and validates the one-tick
+        hand-off before mutating the reservation table.
+        """
+
+        if continuation.robot_id != robot_id:
+            raise ValueError(
+                "Continuation robot does not match reservation owner: "
+                f"{continuation.robot_id!r} != {robot_id!r}."
+            )
+        previous_position = deepcopy(origin)
+        previous_time = int(origin_time)
+        for step in continuation.path:
+            if int(step.t) != previous_time + 1:
+                raise ValueError(
+                    "Continuation must advance exactly one time step: "
+                    f"expected {previous_time + 1}, observed {step.t}."
+                )
+            distance = (
+                abs(int(step.position.x) - int(previous_position.x))
+                + abs(int(step.position.y) - int(previous_position.y))
+            )
+            if distance > 1:
+                raise ValueError(
+                    "Continuation contains a non-adjacent transition: "
+                    f"distance={distance} at t={step.t}."
+                )
+            self.reserve_vertex(robot_id, step.position, int(step.t))
+            self.reserve_edge(
+                robot_id,
+                previous_position,
+                step.position,
+                int(step.t),
+            )
+            previous_position = step.position
+            previous_time = int(step.t)
+
     @classmethod
     def build_from_paths(cls, paths: list[RobotPath]) -> "ReservationTable":
         """Build a reservation table from a list of paths."""

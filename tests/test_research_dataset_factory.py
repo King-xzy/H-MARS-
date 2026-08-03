@@ -283,6 +283,14 @@ def test_campaign_case_and_matrix_are_composable_without_running_algorithms(
     assert len({case["case_id"] for case in cases}) == 4
     assert all(case["metadata"]["data_origin"] == SYNTHETIC_DATA_ORIGIN for case in cases)
     assert all(len(case["parameters"]["dataset_hash"]) == 64 for case in cases)
+    assert all(
+        case["parameters"]["terminal_semantics_version"] == 1
+        for case in cases
+    )
+    assert all(
+        case["parameters"]["terminal_parking_policy"] == "fixed_home_bay"
+        for case in cases
+    )
     assert all(Path(case["metadata"]["dataset_path"]).is_dir() for case in cases)
 
 

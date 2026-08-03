@@ -214,15 +214,29 @@ class RuntimeStateStore:
         plan: SchedulePlan,
         time_step: int,
         affected_task_ids: set[str] | None = None,
+        affected_robot_ids: set[str] | None = None,
     ) -> None:
         """Atomically replace pending assignments after validated replanning."""
 
-        scoped_tasks = set(affected_task_ids or [item.task_id for item in plan.assignments])
+        scoped_tasks = (
+            {item.task_id for item in plan.assignments}
+            if affected_task_ids is None
+            else set(affected_task_ids)
+        )
+        explicitly_scoped_robots = set(affected_robot_ids or ())
         scoped_robots = {
             item.robot_id
             for item in plan.assignments
             if item.task_id in scoped_tasks
         }
+        scoped_robots.update(explicitly_scoped_robots)
+        for schedule in plan.robot_schedules:
+            egress = schedule.terminal_egress
+            if egress is not None and (
+                egress.after_task_id in scoped_tasks
+                or egress.robot_id in explicitly_scoped_robots
+            ):
+                scoped_robots.add(egress.robot_id)
         previous_scoped_robots = {
             robot.robot_id
             for robot in self.robots.values()
@@ -231,10 +245,16 @@ class RuntimeStateStore:
         reset_robot_ids = scoped_robots | previous_scoped_robots
         for robot in self.robots.values():
             if robot.status != RobotStatus.FAULT and robot.robot_id in reset_robot_ids:
-                robot.current_task_id = None
+                if robot.current_task_id in scoped_tasks:
+                    robot.current_task_id = None
                 robot.current_path_index = 0
                 robot.blocked = False
-                robot.status = RobotStatus.IDLE
+                robot.metadata.pop("active_terminal_egress_id", None)
+                robot.metadata.pop("completed_terminal_egress_id", None)
+                robot.metadata.pop("terminal_egress_failure_reason", None)
+                robot.metadata.pop("occupancy_released", None)
+                if robot.current_task_id is None:
+                    robot.status = RobotStatus.IDLE
         first_assignment_by_robot = {}
         for assignment in sorted(
             plan.assignments,
@@ -255,6 +275,28 @@ class RuntimeStateStore:
             robot = self.robots[robot_id]
             robot.current_task_id = assignment.task_id
             robot.status = RobotStatus.BUSY
+        egress_by_robot = {
+            schedule.robot_id: schedule.terminal_egress
+            for schedule in plan.robot_schedules
+            if schedule.terminal_egress is not None
+        }
+        for robot_id in reset_robot_ids:
+            robot = self.robots.get(robot_id)
+            egress = egress_by_robot.get(robot_id)
+            if (
+                robot is None
+                or robot.status == RobotStatus.FAULT
+                or egress is None
+                or int(egress.planned_end_time) < int(time_step)
+                or robot.current_task_id is not None
+            ):
+                continue
+            robot.status = RobotStatus.BUSY
+            robot.task_phase = "terminal_egress_pending"
+            robot.next_target = deepcopy(egress.destination_position)
+            robot.metadata["active_terminal_egress_id"] = egress.egress_id
+            robot.metadata["terminal_egress_status"] = "pending"
+            robot.metadata["parking_bay_id"] = egress.destination_id
         self.current_time = time_step
         self.active_plan = deepcopy(plan)
         for robot_id in reset_robot_ids:
@@ -279,6 +321,19 @@ class RuntimeStateStore:
                 if bucket and bucket[-1] == payload:
                     continue
                 bucket.append(payload)
+        for robot_id in sorted(reset_robot_ids):
+            egress = egress_by_robot.get(robot_id)
+            if egress is None:
+                continue
+            bucket = replacement_reservations.setdefault(robot_id, [])
+            for step in egress.path.path:
+                if int(step.t) < int(time_step):
+                    continue
+                payload = step.model_dump(mode="json")
+                if bucket and bucket[-1] == payload:
+                    continue
+                bucket.append(payload)
+            bucket.sort(key=lambda item: int(item.get("t", 0)))
         self.reservations.update(replacement_reservations)
 
     def get_robot(self, robot_id: str) -> RuntimeRobotState | None:

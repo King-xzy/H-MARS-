@@ -9,8 +9,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 from hmars.algorithms.mapf_prioritized import PrioritizedMAPFPlanner
+from hmars.algorithms.time_expanded_astar import TimeExpandedAStarPlanner
 from hmars.core.enums import ChargerStatus, RobotStatus, TaskStatus
-from hmars.core.models import Position, ReplanResult, RobotTaskSequence, SchedulePlan, Task, TaskWave, WarehouseState
+from hmars.core.models import Position, ReplanResult, RobotPath, RobotTaskSequence, SchedulePlan, Task, TaskWave, WarehouseState
 from hmars.mcp_tools.tool_chain import ToolChainRunner
 from hmars.mcp_tools.tool_registry import create_default_registry
 from hmars.simulation.impact_analyzer import ImpactAnalyzer
@@ -73,6 +74,21 @@ class ReplanService:
             }
             initial_task_ids = {task_id for task_id in impact.affected_task_ids if task_id in remaining}
             if not initial_task_ids:
+                affected_egress_robot_ids = _active_terminal_egress_robot_ids(
+                    current_plan,
+                    runtime_store,
+                    set(trigger.affected_robot_ids),
+                    execution_start_time,
+                )
+                if affected_egress_robot_ids:
+                    return self._replan_terminal_egress(
+                        trigger,
+                        current_state,
+                        current_plan,
+                        runtime_store,
+                        affected_egress_robot_ids,
+                        execution_start_time,
+                    )
                 return ReplanResult(
                     replan_id=str(uuid.uuid4()),
                     reason=trigger.reason,
@@ -193,6 +209,197 @@ class ReplanService:
                 success=False,
                 explanation=f"Replanning failed: {type(exc).__name__}: {exc}",
             )
+
+    def _replan_terminal_egress(
+        self,
+        trigger: ReplanTrigger,
+        current_state: WarehouseState,
+        current_plan: SchedulePlan,
+        runtime_store: RuntimeStateStore,
+        robot_ids: set[str],
+        execution_start_time: int,
+    ) -> ReplanResult:
+        """Replace only future egress motion while preserving completed tasks."""
+
+        blocked_cells = _blocked_cell_tuples(trigger)
+        updated_map = deepcopy(current_state.warehouse_map)
+        known_obstacles = {
+            (int(position.x), int(position.y))
+            for position in updated_map.obstacles
+        }
+        updated_map.obstacles.extend(
+            Position(x=x, y=y)
+            for x, y in sorted(blocked_cells - known_obstacles)
+        )
+        context = RuntimeReservationContext.build(
+            current_plan,
+            runtime_store,
+            updated_map,
+            current_state.chargers,
+            affected_task_ids=set(),
+            affected_egress_robot_ids=robot_ids,
+            current_time=execution_start_time,
+            blocked_cells=blocked_cells,
+            terminal_dwell_steps=self.config.terminal_dwell_steps,
+            horizon_padding=self.config.reservation_horizon_padding,
+            minimum_horizon=execution_start_time + self.config.mapf_max_time,
+        )
+        table = context.reservation_table.clone()
+        replacement = deepcopy(current_plan)
+        schedules = {
+            schedule.robot_id: schedule
+            for schedule in replacement.robot_schedules
+        }
+        changed_ids: list[str] = []
+        for robot_id in sorted(robot_ids):
+            robot = runtime_store.get_robot(robot_id)
+            schedule = schedules.get(robot_id)
+            egress = schedule.terminal_egress if schedule is not None else None
+            if (
+                robot is None
+                or schedule is None
+                or egress is None
+                or robot.status == RobotStatus.FAULT
+                or robot.blocked
+            ):
+                return ReplanResult(
+                    replan_id=str(uuid.uuid4()),
+                    reason=trigger.reason,
+                    affected_tasks=[],
+                    old_plan_id=current_plan.plan_id,
+                    new_plan_id=None,
+                    success=False,
+                    explanation=(
+                        "Terminal egress replanning was rejected because the "
+                        "affected robot is unavailable or lacks a typed egress."
+                    ),
+                    metadata={
+                        "terminal_egress_replan": True,
+                        "affected_egress_robot_ids": sorted(robot_ids),
+                        "execution_start_time": execution_start_time,
+                    },
+                )
+            table.release_robot_future(robot_id, execution_start_time)
+            planner = TimeExpandedAStarPlanner(
+                updated_map,
+                reservation_table=table,
+                max_time=self.config.mapf_max_time,
+                allow_wait=True,
+            )
+            steps = planner.plan_positions(
+                robot_id,
+                robot.position,
+                egress.destination_position,
+                start_time=execution_start_time,
+                goal_hold_until=context.horizon,
+            )
+            movement_edges = _path_movement_edges(steps)
+            egress.path = RobotPath(
+                robot_id=robot_id,
+                path=steps,
+                distance=float(movement_edges),
+                estimated_time=(
+                    int(steps[-1].t) - int(steps[0].t) if steps else 0
+                ),
+            )
+            egress.planned_start_time = int(steps[0].t)
+            egress.planned_end_time = int(steps[-1].t)
+            egress.hold_until = max(
+                int(egress.hold_until or 0),
+                int(context.horizon),
+            )
+            egress.expected_movement_edges = movement_edges
+            egress.expected_energy_consumption = round(
+                movement_edges * self.config.movement_energy_rate_per_edge,
+                6,
+            )
+            egress.provenance = {
+                **dict(egress.provenance),
+                "runtime_replanned": True,
+                "trigger_id": trigger.trigger_id,
+                "event_id": trigger.event_id,
+                "execution_start_time": execution_start_time,
+            }
+            schedule.route = [
+                step
+                for assignment in replacement.assignments
+                if assignment.robot_id == robot_id and assignment.path is not None
+                for step in assignment.path.path
+            ] + deepcopy(steps)
+            schedule.planned_end_time = int(egress.planned_end_time)
+            table.reserve_path(egress.path)
+            table.reserve_stationary_interval(
+                robot_id,
+                egress.destination_position,
+                int(egress.planned_end_time) + 1,
+                int(egress.hold_until),
+            )
+            changed_ids.append(egress.egress_id)
+
+        replacement.plan_id = (
+            f"{current_plan.plan_id}_egress_replan_t{execution_start_time}_"
+            f"{str(uuid.uuid4())[:8]}"
+        )
+        replacement.metrics = {
+            **replacement.metrics,
+            "runtime_terminal_egress_replan": True,
+            "runtime_terminal_egress_replan_count": int(
+                replacement.metrics.get(
+                    "runtime_terminal_egress_replan_count",
+                    0,
+                )
+            ) + 1,
+            "runtime_replanned_terminal_egress_ids": changed_ids,
+        }
+        validation = self.safety_validator.validate(
+            replacement,
+            runtime_store,
+            updated_map,
+            current_state.chargers,
+            current_time=execution_start_time - 1,
+            blocked_cells=blocked_cells,
+            terminal_dwell_steps=self.config.terminal_dwell_steps,
+            movement_energy_rate_per_edge=self.config.movement_energy_rate_per_edge,
+            idle_energy_rate_per_step=self.config.idle_energy_rate_per_step,
+        )
+        if not validation.feasible:
+            return ReplanResult(
+                replan_id=str(uuid.uuid4()),
+                reason=trigger.reason,
+                affected_tasks=[],
+                old_plan_id=current_plan.plan_id,
+                new_plan_id=None,
+                success=False,
+                explanation="Terminal egress replacement failed merged-plan validation.",
+                metadata={
+                    "terminal_egress_replan": True,
+                    "affected_egress_robot_ids": sorted(robot_ids),
+                    "merged_plan_validation": validation.to_dict(),
+                    "execution_start_time": execution_start_time,
+                },
+            )
+        return ReplanResult(
+            replan_id=str(uuid.uuid4()),
+            reason=trigger.reason,
+            affected_tasks=[],
+            old_plan_id=current_plan.plan_id,
+            new_plan_id=replacement.plan_id,
+            success=True,
+            explanation=(
+                "Replanned only the affected terminal egress from the robot's "
+                "observed position; completed task evidence was preserved."
+            ),
+            metadata={
+                "terminal_egress_replan": True,
+                "affected_egress_robot_ids": sorted(robot_ids),
+                "replanned_terminal_egress_ids": changed_ids,
+                "merged_plan_validation": validation.to_dict(),
+                "event_time_step": int(trigger.time_step),
+                "execution_start_time": execution_start_time,
+                "reservation_context": context.to_metadata(),
+            },
+            new_plan=replacement,
+        )
 
     def _build_attempt_scopes(
         self,
@@ -609,6 +816,37 @@ def _task_service_end_times(plan: SchedulePlan) -> dict[str, int]:
     return result
 
 
+def _active_terminal_egress_robot_ids(
+    plan: SchedulePlan,
+    runtime_store: RuntimeStateStore,
+    requested_robot_ids: set[str],
+    execution_start_time: int,
+) -> set[str]:
+    """Return event-scoped robots whose future lifecycle path still exists."""
+
+    result: set[str] = set()
+    for schedule in plan.robot_schedules:
+        egress = schedule.terminal_egress
+        robot = runtime_store.get_robot(schedule.robot_id)
+        if (
+            egress is None
+            or schedule.robot_id not in requested_robot_ids
+            or robot is None
+            or int(egress.planned_end_time) < int(execution_start_time)
+        ):
+            continue
+        result.add(schedule.robot_id)
+    return result
+
+
+def _path_movement_edges(steps: list) -> int:
+    return sum(
+        abs(int(current.position.x) - int(previous.position.x))
+        + abs(int(current.position.y) - int(previous.position.y))
+        for previous, current in zip(steps, steps[1:])
+    )
+
+
 def _blocked_cell_tuples(trigger: ReplanTrigger) -> set[tuple[int, int]]:
     raw = trigger.metadata.get("blocked_cells", trigger.metadata.get("blocked_position", []))
     values = raw if isinstance(raw, list) else [raw]
@@ -670,7 +908,15 @@ def _rebuild_robot_schedules(
             for action in schedule.charging_actions
         )
     }
-    schedule_robot_ids = set(grouped) | ongoing_charge_robot_ids
+    terminal_egress_robot_ids = {
+        robot_id
+        for robot_id, schedule in {**current_schedules, **local_schedules}.items()
+        if schedule.terminal_egress is not None
+        and int(schedule.terminal_egress.planned_end_time) >= int(current_time)
+    }
+    schedule_robot_ids = (
+        set(grouped) | ongoing_charge_robot_ids | terminal_egress_robot_ids
+    )
     schedules = []
     for robot_id in sorted(schedule_robot_ids):
         assignments = grouped.get(robot_id, [])
@@ -693,6 +939,31 @@ def _rebuild_robot_schedules(
             current_time,
             robot_id in local_robot_ids,
         )
+        terminal_egress = _merge_terminal_egress(
+            current_schedule,
+            local_schedule,
+            affected,
+            current_time,
+            robot_id in local_robot_ids,
+        )
+        if terminal_egress is not None:
+            route.extend(deepcopy(terminal_egress.path.path))
+        interval_ends = [
+            *(
+                int(
+                    item.planned_end_time
+                    or (
+                        item.path.path[-1].t
+                        if item.path and item.path.path
+                        else 0
+                    )
+                )
+                for item in assignments
+            ),
+            *(int(action.planned_end_time) for action in actions),
+        ]
+        if terminal_egress is not None:
+            interval_ends.append(int(terminal_egress.planned_end_time))
         schedules.append(
             RobotTaskSequence(
                 robot_id=robot_id,
@@ -705,35 +976,53 @@ def _rebuild_robot_schedules(
                         default=current_time,
                     )
                 ),
-                planned_end_time=(
-                    max(
-                        (
-                            item.planned_end_time
-                            or (
-                                item.path.path[-1].t
-                                if item.path and item.path.path
-                                else 0
-                            )
-                        )
-                        for item in assignments
-                    )
-                    if assignments
-                    else max(
-                        (action.planned_end_time for action in actions),
-                        default=current_time,
-                    )
-                ),
+                planned_end_time=max(interval_ends, default=current_time),
                 battery_curve=battery_curve,
                 charging_actions=actions,
+                terminal_egress=terminal_egress,
                 route=route,
                 status=(
                     "runtime_charging_continuation"
                     if not assignments and actions
+                    else "runtime_terminal_egress_continuation"
+                    if not assignments and terminal_egress is not None
                     else "runtime_replanned"
                 ),
             )
         )
     return schedules
+
+
+def _merge_terminal_egress(
+    current_schedule: RobotTaskSequence | None,
+    local_schedule: RobotTaskSequence | None,
+    affected_task_ids: set[str],
+    current_time: int,
+    locally_replanned: bool,
+):
+    """Select one authoritative future terminal lifecycle segment."""
+
+    current = (
+        deepcopy(current_schedule.terminal_egress)
+        if current_schedule is not None
+        else None
+    )
+    local = (
+        deepcopy(local_schedule.terminal_egress)
+        if local_schedule is not None
+        else None
+    )
+    if locally_replanned and local is not None:
+        return local
+    if current is None:
+        return local
+    if (
+        locally_replanned
+        and current.after_task_id in affected_task_ids
+        and int(current.planned_end_time) > int(current_time)
+    ):
+        return local
+    return current
 
 
 def _merge_charging_actions(

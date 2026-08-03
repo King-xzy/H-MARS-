@@ -433,6 +433,12 @@ def test_fake_smoke_run_is_isolated_completed_and_resumable(tmp_path: Path) -> N
     assert case["parameters"]["layout_hash"]
     assert case["parameters"]["dataset_hash"]
     assert case["parameters"]["run_mode"] == "deterministic"
+    assert case["parameters"]["terminal_semantics_version"] == 1
+    assert case["parameters"]["terminal_parking_policy"] == "fixed_home_bay"
+    assert campaign.manifest["config"]["terminal_semantics_version"] == 1
+    assert campaign.manifest["config"]["terminal_parking_policy"] == (
+        "fixed_home_bay"
+    )
 
     fake = FakeExecutor()
     first = execute_campaign(
@@ -816,6 +822,57 @@ def test_plan_fingerprint_detects_task_sequence_charging_and_route_changes() -> 
     assert original != build_plan_fingerprint(reordered)
     assert original != build_plan_fingerprint(charged)
     assert original != build_plan_fingerprint(rerouted)
+
+
+def test_plan_fingerprint_detects_terminal_egress_changes() -> None:
+    base = {
+        "plan_id": "p1",
+        "assignments": [{"task_id": "t1", "robot_id": "r1"}],
+        "robot_schedules": [
+            {
+                "robot_id": "r1",
+                "task_sequence": ["t1"],
+                "terminal_egress": {
+                    "egress_id": "egress-r1-t1",
+                    "robot_id": "r1",
+                    "after_task_id": "t1",
+                    "planned_start_time": 11,
+                    "planned_end_time": 13,
+                    "path": {
+                        "robot_id": "r1",
+                        "path": [
+                            {"t": 11, "position": {"x": 3, "y": 2}},
+                            {"t": 12, "position": {"x": 2, "y": 2}},
+                            {"t": 13, "position": {"x": 1, "y": 2}},
+                        ],
+                    },
+                    "destination_type": "parking_bay",
+                    "destination_id": "parking-r1",
+                    "destination_position": {"x": 1, "y": 2},
+                    "hold_until": 50,
+                    "expected_movement_edges": 2,
+                    "expected_energy_consumption": 0.4,
+                    "selection_source": "fixed_home_bay",
+                    "provenance": {"terminal_semantics_version": 1},
+                },
+            }
+        ],
+    }
+    rerouted = deepcopy(base)
+    rerouted["robot_schedules"][0]["terminal_egress"]["path"]["path"][1][
+        "position"
+    ]["y"] = 1
+    retargeted = deepcopy(base)
+    retargeted["robot_schedules"][0]["terminal_egress"][
+        "destination_position"
+    ]["x"] = 0
+    retimed = deepcopy(base)
+    retimed["robot_schedules"][0]["terminal_egress"]["planned_end_time"] = 14
+
+    original = build_plan_fingerprint(base)
+    assert original != build_plan_fingerprint(rerouted)
+    assert original != build_plan_fingerprint(retargeted)
+    assert original != build_plan_fingerprint(retimed)
 
 
 def test_isolated_output_root_restores_process_environment(tmp_path: Path) -> None:

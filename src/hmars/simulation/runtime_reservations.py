@@ -64,6 +64,7 @@ class RuntimeReservationContext:
         chargers: list[Charger],
         *,
         affected_task_ids: set[str],
+        affected_egress_robot_ids: set[str] | None = None,
         current_time: int,
         blocked_cells: Iterable[tuple[int, int]] = (),
         terminal_dwell_steps: int = 2,
@@ -79,7 +80,22 @@ class RuntimeReservationContext:
             and not _runtime_task_completed(runtime_store, assignment.task_id)
             and _assignment_end(assignment) >= current_time
         ]
-        latest = max((_assignment_end(item) for item in retained), default=current_time)
+        affected_egress_robots = set(affected_egress_robot_ids or ())
+        retained_egresses = {
+            schedule.robot_id: schedule.terminal_egress
+            for schedule in current_plan.robot_schedules
+            if schedule.terminal_egress is not None
+            and schedule.terminal_egress.after_task_id not in affected_task_ids
+            and schedule.robot_id not in affected_egress_robots
+            and int(schedule.terminal_egress.planned_end_time) >= int(current_time)
+        }
+        latest = max(
+            [*(_assignment_end(item) for item in retained), *(
+                int(egress.planned_end_time)
+                for egress in retained_egresses.values()
+            )],
+            default=current_time,
+        )
         horizon = max(
             max(current_time, latest) + max(1, int(horizon_padding)),
             int(minimum_horizon) if minimum_horizon is not None else current_time,
@@ -96,6 +112,26 @@ class RuntimeReservationContext:
         for assignment in retained:
             grouped[assignment.robot_id].append(assignment)
             calendars[assignment.robot_id].append(_calendar_interval(assignment))
+        for robot_id, egress in retained_egresses.items():
+            steps = egress.path.path
+            calendars[robot_id].append(
+                RobotCalendarInterval(
+                    robot_id=robot_id,
+                    task_id=f"terminal_egress:{egress.egress_id}",
+                    start_time=int(egress.planned_start_time),
+                    end_time=int(egress.planned_end_time),
+                    start_position=(
+                        (steps[0].position.x, steps[0].position.y)
+                        if steps
+                        else None
+                    ),
+                    end_position=(
+                        (steps[-1].position.x, steps[-1].position.y)
+                        if steps
+                        else None
+                    ),
+                )
+            )
 
         # Every physical robot occupies its observed cell at the trigger time.
         # Retained plan suffixes then reserve paths, inter-task waits, and a
@@ -128,6 +164,31 @@ class RuntimeReservationContext:
                     previous = step
                 cursor_time = future_steps[-1].t
                 cursor_position = future_steps[-1].position
+            egress = retained_egresses.get(robot_id)
+            egress_steps = [
+                step
+                for step in (egress.path.path if egress is not None else [])
+                if step.t >= current_time
+            ]
+            if egress_steps:
+                first = egress_steps[0]
+                for time_step in range(cursor_time + 1, first.t):
+                    table.reserve_vertex(robot_id, cursor_position, time_step)
+                previous_position = cursor_position
+                previous_time = cursor_time
+                for step in egress_steps:
+                    table.reserve_vertex(robot_id, step.position, step.t)
+                    if int(step.t) == int(previous_time) + 1:
+                        table.reserve_edge(
+                            robot_id,
+                            previous_position,
+                            step.position,
+                            step.t,
+                        )
+                    previous_position = step.position
+                    previous_time = step.t
+                cursor_time = egress_steps[-1].t
+                cursor_position = egress_steps[-1].position
             terminal_end = horizon
             for time_step in range(cursor_time + 1, terminal_end + 1):
                 table.reserve_vertex(robot_id, cursor_position, time_step)
@@ -166,6 +227,12 @@ class RuntimeReservationContext:
             "current_time": self.current_time,
             "horizon": self.horizon,
             "preserved_task_ids": list(self.preserved_task_ids),
+            "retained_terminal_egress_ids": sorted(
+                interval.task_id.removeprefix("terminal_egress:")
+                for intervals in self.robot_calendars.values()
+                for interval in intervals
+                if interval.task_id.startswith("terminal_egress:")
+            ),
             "robot_calendars": {
                 robot_id: [asdict(interval) for interval in intervals]
                 for robot_id, intervals in self.robot_calendars.items()
@@ -265,13 +332,44 @@ class MergedPlanSafetyValidator:
             )
             future_assignments.append(assignment)
 
+        future_egresses: dict[str, Any] = {}
+        for schedule in plan.robot_schedules:
+            egress = schedule.terminal_egress
+            if egress is None or int(egress.planned_end_time) < int(current_time):
+                continue
+            if egress.robot_id != schedule.robot_id:
+                violations.append(
+                    _violation(
+                        "terminal_egress_robot_mismatch",
+                        robot_ids=sorted({schedule.robot_id, egress.robot_id}),
+                        egress_id=egress.egress_id,
+                    )
+                )
+                continue
+            self._validate_terminal_egress(
+                egress,
+                current_time,
+                blocked,
+                warehouse_map.width,
+                warehouse_map.height,
+                violations,
+            )
+            future_egresses[schedule.robot_id] = egress
+
         grouped: dict[str, list[ScheduleAssignment]] = defaultdict(list)
         for assignment in future_assignments:
             grouped[assignment.robot_id].append(assignment)
-        self._validate_robot_calendars(grouped, runtime_store, current_time, violations)
+        self._validate_robot_calendars(
+            grouped,
+            future_egresses,
+            runtime_store,
+            current_time,
+            violations,
+        )
         self._validate_charging_and_energy(
             plan,
             grouped,
+            future_egresses,
             runtime_store,
             warehouse_map,
             chargers,
@@ -283,6 +381,7 @@ class MergedPlanSafetyValidator:
 
         occupancy, movements, horizon = self._build_occupancy(
             grouped,
+            future_egresses,
             runtime_store,
             current_time,
             terminal_dwell_steps=max(0, int(terminal_dwell_steps)),
@@ -356,6 +455,93 @@ class MergedPlanSafetyValidator:
         )
 
     @staticmethod
+    def _validate_terminal_egress(
+        egress: Any,
+        current_time: int,
+        blocked: set[tuple[int, int]],
+        map_width: int,
+        map_height: int,
+        violations: list[dict[str, Any]],
+    ) -> None:
+        """Validate the typed post-service path independently from a task."""
+
+        steps = list(egress.path.path)
+        if not steps:
+            violations.append(
+                _violation(
+                    "terminal_egress_path_missing",
+                    robot_ids=[egress.robot_id],
+                    egress_id=egress.egress_id,
+                )
+            )
+            return
+        if (
+            int(steps[0].t) != int(egress.planned_start_time)
+            or int(steps[-1].t) != int(egress.planned_end_time)
+        ):
+            violations.append(
+                _violation(
+                    "terminal_egress_interval_mismatch",
+                    robot_ids=[egress.robot_id],
+                    egress_id=egress.egress_id,
+                    path_start=int(steps[0].t),
+                    path_end=int(steps[-1].t),
+                    planned_start=int(egress.planned_start_time),
+                    planned_end=int(egress.planned_end_time),
+                )
+            )
+        if steps[-1].position != egress.destination_position:
+            violations.append(
+                _violation(
+                    "terminal_egress_destination_mismatch",
+                    robot_ids=[egress.robot_id],
+                    egress_id=egress.egress_id,
+                )
+            )
+        previous = None
+        for step in steps:
+            if int(step.t) < int(current_time):
+                previous = step
+                continue
+            position = (int(step.position.x), int(step.position.y))
+            if not (0 <= position[0] < map_width and 0 <= position[1] < map_height):
+                violations.append(
+                    _violation(
+                        "terminal_egress_out_of_bounds",
+                        robot_ids=[egress.robot_id],
+                        egress_id=egress.egress_id,
+                        time_step=int(step.t),
+                        location={"x": position[0], "y": position[1]},
+                    )
+                )
+            if position in blocked:
+                violations.append(
+                    _violation(
+                        "terminal_egress_blocked_cell",
+                        robot_ids=[egress.robot_id],
+                        egress_id=egress.egress_id,
+                        time_step=int(step.t),
+                        location={"x": position[0], "y": position[1]},
+                    )
+                )
+            if previous is not None:
+                distance = abs(step.position.x - previous.position.x) + abs(
+                    step.position.y - previous.position.y
+                )
+                if int(step.t) != int(previous.t) + 1 or distance > 1:
+                    violations.append(
+                        _violation(
+                            "terminal_egress_path_discontinuity",
+                            robot_ids=[egress.robot_id],
+                            egress_id=egress.egress_id,
+                            time_step=int(step.t),
+                            distance=distance,
+                        )
+                    )
+                    break
+            previous = step
+
+    @staticmethod
     def _validate_path(
         assignment: ScheduleAssignment,
         current_time: int,
@@ -419,12 +605,15 @@ class MergedPlanSafetyValidator:
     @staticmethod
     def _validate_robot_calendars(
         grouped: dict[str, list[ScheduleAssignment]],
+        terminal_egresses: dict[str, Any],
         runtime_store: RuntimeStateStore,
         current_time: int,
         violations: list[dict[str, Any]],
     ) -> None:
-        for robot_id, assignments in grouped.items():
+        for robot_id in sorted(set(grouped) | set(terminal_egresses)):
+            assignments = grouped.get(robot_id, [])
             ordered = sorted(assignments, key=lambda item: (_assignment_start(item), _assignment_end(item), item.task_id))
+            egress = terminal_egresses.get(robot_id)
             runtime_robot = runtime_store.get_robot(robot_id)
             first_future = next(
                 (
@@ -459,6 +648,33 @@ class MergedPlanSafetyValidator:
                             ),
                         )
                     )
+            elif egress is not None and egress.path.path:
+                first_step = next(
+                    (
+                        step
+                        for step in egress.path.path
+                        if int(step.t) >= int(current_time)
+                    ),
+                    None,
+                )
+                if first_step is not None:
+                    distance = abs(
+                        int(first_step.position.x)
+                        - int(runtime_robot.position.x)
+                    ) + abs(
+                        int(first_step.position.y)
+                        - int(runtime_robot.position.y)
+                    )
+                    if distance > 1:
+                        violations.append(
+                            _violation(
+                                "terminal_egress_runtime_start_discontinuity",
+                                robot_ids=[robot_id],
+                                egress_id=egress.egress_id,
+                                time_step=int(first_step.t),
+                                distance=distance,
+                            )
+                        )
             for previous, current in zip(ordered, ordered[1:]):
                 previous_end = _assignment_end(previous)
                 current_start = _assignment_start(current)
@@ -495,11 +711,41 @@ class MergedPlanSafetyValidator:
                             },
                         )
                     )
+            if egress is not None and ordered and egress.path.path:
+                previous = max(
+                    ordered,
+                    key=lambda item: (_assignment_end(item), item.task_id),
+                )
+                previous_position = _last_position(previous)
+                first_step = egress.path.path[0]
+                distance = (
+                    abs(previous_position[0] - int(first_step.position.x))
+                    + abs(previous_position[1] - int(first_step.position.y))
+                    if previous_position is not None
+                    else 0
+                )
+                if (
+                    int(egress.planned_start_time)
+                    != int(_assignment_end(previous)) + 1
+                    or distance > 1
+                ):
+                    violations.append(
+                        _violation(
+                            "terminal_egress_handoff_discontinuity",
+                            robot_ids=[robot_id],
+                            task_id=previous.task_id,
+                            egress_id=egress.egress_id,
+                            task_end=int(_assignment_end(previous)),
+                            egress_start=int(egress.planned_start_time),
+                            distance=distance,
+                        )
+                    )
 
     @staticmethod
     def _validate_charging_and_energy(
         plan: SchedulePlan,
         grouped: dict[str, list[ScheduleAssignment]],
+        terminal_egresses: dict[str, Any],
         runtime_store: RuntimeStateStore,
         warehouse_map: WarehouseMap,
         chargers: list[Charger],
@@ -537,7 +783,8 @@ class MergedPlanSafetyValidator:
             (int(charger.position.x), int(charger.position.y))
             for charger in chargers
         }
-        for robot_id, assignments in grouped.items():
+        for robot_id in sorted(set(grouped) | set(terminal_egresses)):
+            assignments = grouped.get(robot_id, [])
             runtime_robot = runtime_store.get_robot(robot_id)
             if runtime_robot is None:
                 continue
@@ -551,6 +798,24 @@ class MergedPlanSafetyValidator:
                     key = (int(step.position.x), int(step.position.y))
                     existing = path_by_time.get(int(step.t))
                     if existing is not None and existing != key:
+                        continue
+                    path_by_time[int(step.t)] = key
+            egress = terminal_egresses.get(robot_id)
+            if egress is not None:
+                for step in egress.path.path:
+                    if int(step.t) <= int(current_time):
+                        continue
+                    key = (int(step.position.x), int(step.position.y))
+                    existing = path_by_time.get(int(step.t))
+                    if existing is not None and existing != key:
+                        violations.append(
+                            _violation(
+                                "terminal_egress_calendar_overlap",
+                                robot_ids=[robot_id],
+                                egress_id=egress.egress_id,
+                                time_step=int(step.t),
+                            )
+                        )
                         continue
                     path_by_time[int(step.t)] = key
 
@@ -682,6 +947,7 @@ class MergedPlanSafetyValidator:
     @staticmethod
     def _build_occupancy(
         grouped: dict[str, list[ScheduleAssignment]],
+        terminal_egresses: dict[str, Any],
         runtime_store: RuntimeStateStore,
         current_time: int,
         *,
@@ -694,15 +960,28 @@ class MergedPlanSafetyValidator:
         occupancy: dict[tuple[tuple[int, int], int], list[str]] = defaultdict(list)
         movements: list[tuple[str, int, tuple[int, int], tuple[int, int]]] = []
         horizon = max(
-            (
+            [
+                current_time,
+                *(
                 step.t
                 for assignments in grouped.values()
                 for assignment in assignments
                 if assignment.path is not None
                 for step in assignment.path.path
                 if step.t >= current_time
-            ),
-            default=current_time,
+                ),
+                *(
+                    step.t
+                    for egress in terminal_egresses.values()
+                    for step in egress.path.path
+                    if step.t >= current_time
+                ),
+                *(
+                    int(egress.hold_until)
+                    for egress in terminal_egresses.values()
+                    if egress.hold_until is not None
+                ),
+            ],
         ) + terminal_dwell_steps
         for robot_id, runtime_robot in runtime_store.robots.items():
             ordered = sorted(
@@ -718,6 +997,14 @@ class MergedPlanSafetyValidator:
                 for step in assignment.path.path:
                     if step.t >= current_time:
                         timeline[step.t] = (step.position.x, step.position.y)
+            egress = terminal_egresses.get(robot_id)
+            if egress is not None:
+                for step in egress.path.path:
+                    if step.t >= current_time:
+                        timeline[int(step.t)] = (
+                            int(step.position.x),
+                            int(step.position.y),
+                        )
             if timeline:
                 final_time = max(timeline)
                 final_position = timeline[final_time]

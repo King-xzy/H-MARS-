@@ -81,10 +81,11 @@ class GameScoring:
         )
         charging_raw = self._charging_efficiency_evidence(plan)
         balance_raw = self._load_balance_evidence(plan)
+        path_raw = self._path_efficiency_evidence(plan)
 
         order_score = self._order_fulfillment_score(order_raw)
         deadline_score = self._deadline_satisfaction_score(deadline_raw)
-        path_score = self._path_efficiency_score(plan)
+        path_score = self._path_efficiency_score(plan, path_raw)
         traffic_score = self._traffic_safety_score(plan)
         energy_score = self._energy_safety_score(plan)
         charging_score = self._charging_efficiency_score(charging_raw)
@@ -123,7 +124,7 @@ class GameScoring:
         raw_values = {
             "order_fulfillment": order_raw,
             "deadline_satisfaction": deadline_raw,
-            "path_efficiency": self._raw_objective_value("path_efficiency", plan),
+            "path_efficiency": path_raw,
             "traffic_safety": self._raw_objective_value("traffic_safety", plan),
             "energy_safety": self._raw_objective_value("energy_safety", plan),
             "charging_efficiency": charging_raw,
@@ -182,13 +183,8 @@ class GameScoring:
     ) -> dict[str, Any]:
         """Return auditable, unnormalized evidence for one objective."""
 
-        assignment_count = len(plan.assignments)
         if name == "path_efficiency":
-            return {
-                "total_distance": _metric(plan, "total_path_distance", 0),
-                "average_distance": _metric(plan, "total_path_distance", 0) / max(assignment_count, 1),
-                "makespan": max((item.planned_end_time or 0 for item in plan.assignments), default=0),
-            }
+            return self._path_efficiency_evidence(plan)
         if name == "traffic_safety":
             return {
                 "conflicts": _metric(plan, "traffic_conflict_count", 0),
@@ -196,8 +192,10 @@ class GameScoring:
                 "severity": _metric(plan, "traffic_severity_score", 0),
             }
         if name == "energy_safety":
+            terminal_infeasible = _terminal_egress_infeasible_count(plan)
             return {
                 "infeasible_assignments": _metric(plan, "energy_infeasible_assignment_count", 0),
+                "infeasible_terminal_egress": terminal_infeasible,
                 "low_battery_robots": _metric(plan, "energy_low_battery_robot_count", 0),
                 "critical_robots": _metric(plan, "energy_critical_robot_count", 0),
                 "risk": _metric(plan, "energy_risk_score", 0),
@@ -331,18 +329,115 @@ class GameScoring:
             return 0.0
         return round(_clamp(float(evidence["satisfaction_sum"]) / total), 4)
 
-    def _path_efficiency_score(self, plan: SchedulePlan) -> float:
-        total_distance = _metric(plan, "total_path_distance", _metric(plan, "total_estimated_distance", 0))
-        assignment_count = max(len(plan.assignments), 1)
-        average_distance = total_distance / assignment_count
-        average_time = sum(
-            assignment.path.estimated_time
-            for assignment in plan.assignments
-            if assignment.path is not None
-        ) / max(sum(assignment.path is not None for assignment in plan.assignments), 1)
+    def _path_efficiency_score(
+        self,
+        plan: SchedulePlan,
+        evidence: dict[str, Any] | None = None,
+    ) -> float:
+        evidence = evidence or self._path_efficiency_evidence(plan)
+        average_distance = float(evidence["average_distance"])
+        average_time = float(evidence["average_execution_time"])
         distance_score = 1.0 / (1.0 + average_distance / 50.0)
         time_score = 1.0 / (1.0 + average_time / 50.0)
         return round(_clamp(0.65 * distance_score + 0.35 * time_score), 4)
+
+    @staticmethod
+    def _path_efficiency_evidence(plan: SchedulePlan) -> dict[str, Any]:
+        """Recompute task plus typed terminal movement from executable paths."""
+
+        assignments_by_task = {
+            assignment.task_id: assignment for assignment in plan.assignments
+        }
+        path_assignments = [
+            assignment
+            for assignment in plan.assignments
+            if assignment.path is not None and assignment.path.path
+        ]
+        if path_assignments:
+            task_distance = sum(
+                _movement_distance(assignment.path.path)
+                for assignment in path_assignments
+            )
+            task_time = sum(
+                max(
+                    0,
+                    int(assignment.path.path[-1].t)
+                    - int(assignment.path.path[0].t),
+                )
+                for assignment in path_assignments
+            )
+        else:
+            task_distance = _metric(
+                plan,
+                "total_task_path_distance",
+                _metric(
+                    plan,
+                    "total_path_distance",
+                    _metric(plan, "total_estimated_distance", 0),
+                ),
+            )
+            task_time = 0.0
+
+        terminal_distance = 0.0
+        terminal_time = 0.0
+        terminal_count = 0
+        execution_end_times = [
+            int(assignment.planned_end_time or 0)
+            for assignment in plan.assignments
+        ]
+        for schedule in plan.robot_schedules:
+            egress = schedule.terminal_egress
+            if egress is None:
+                continue
+            terminal_count += 1
+            assignment = assignments_by_task.get(egress.after_task_id)
+            runtime_replanned = bool(
+                isinstance(egress.provenance, dict)
+                and egress.provenance.get("runtime_replanned")
+            )
+            origin = (
+                assignment.path.path[-1].position
+                if not runtime_replanned
+                and assignment is not None
+                and assignment.path is not None
+                and assignment.path.path
+                else None
+            )
+            terminal_distance += _movement_distance(
+                egress.path.path,
+                origin=origin,
+            )
+            egress_origin_time = (
+                int(assignment.planned_end_time)
+                if not runtime_replanned
+                and assignment is not None
+                and assignment.planned_end_time is not None
+                else int(egress.planned_start_time) - 1
+            )
+            terminal_time += max(
+                0,
+                int(egress.planned_end_time)
+                - egress_origin_time,
+            )
+            execution_end_times.append(int(egress.planned_end_time))
+
+        total_distance = float(task_distance) + terminal_distance
+        total_time = float(task_time) + terminal_time
+        denominator = max(len(plan.assignments), 1)
+        return {
+            "task_distance": round(float(task_distance), 4),
+            "terminal_egress_distance": round(terminal_distance, 4),
+            "total_distance": round(total_distance, 4),
+            "average_distance": round(total_distance / denominator, 4),
+            "task_execution_time": round(float(task_time), 4),
+            "terminal_egress_time": round(terminal_time, 4),
+            "total_execution_time": round(total_time, 4),
+            "average_execution_time": round(total_time / denominator, 4),
+            "terminal_egress_count": terminal_count,
+            "makespan": max(execution_end_times, default=0),
+            "deadline_boundary": "task_assignment_planned_end_only",
+            "path_boundary": "task_paths_plus_terminal_egress",
+        }
 
     def _traffic_safety_score(self, plan: SchedulePlan) -> float:
         assignment_count = max(len(plan.assignments), 1)
@@ -357,7 +452,10 @@ class GameScoring:
     def _energy_safety_score(self, plan: SchedulePlan) -> float:
         assignment_count = max(len(plan.assignments), 1)
         risk = _metric(plan, "energy_risk_score", 0)
-        infeasible = _metric(plan, "energy_infeasible_assignment_count", 0)
+        infeasible = (
+            _metric(plan, "energy_infeasible_assignment_count", 0)
+            + _terminal_egress_infeasible_count(plan)
+        )
         low = _metric(plan, "energy_low_battery_robot_count", 0)
         critical = _metric(plan, "energy_critical_robot_count", 0)
         risk_ratio = risk / max(risk + assignment_count, 1.0)
@@ -766,7 +864,11 @@ class GameScoring:
             penalty += 0.2
         if bool(plan.metrics.get("has_critical_conflict", False)):
             penalty += 0.25
-        if _metric(plan, "energy_infeasible_assignment_count", 0) > 0:
+        if (
+            _metric(plan, "energy_infeasible_assignment_count", 0)
+            + _terminal_egress_infeasible_count(plan)
+            > 0
+        ):
             penalty += 0.25
         return round(_clamp(penalty), 4)
 
@@ -792,6 +894,44 @@ class GameScoring:
             f"Weaknesses: {', '.join(f'{name}={value:.2f}' for name, value in weaknesses)}. "
             f"Penalties: replan={values['replan_penalty']:.2f}, violations={values['violation_penalty']:.2f}."
         )
+
+
+def _movement_distance(steps: list[Any], *, origin: Any | None = None) -> float:
+    """Recompute movement edges, including an external shared origin."""
+
+    positions = [step.position for step in steps]
+    if origin is not None:
+        positions.insert(0, origin)
+    return float(
+        sum(
+            abs(int(current.x) - int(previous.x))
+            + abs(int(current.y) - int(previous.y))
+            for previous, current in zip(positions, positions[1:])
+        )
+    )
+
+
+def _terminal_egress_infeasible_count(plan: SchedulePlan) -> float:
+    """Read recomputed typed-segment failures from persisted energy evidence."""
+
+    observed = sum(
+        1
+        for detail in plan.metrics.get("energy_robot_details", [])
+        if isinstance(detail, dict)
+        and detail.get("segment_type") == "terminal_egress"
+        and detail.get("feasible") is False
+    )
+    return float(
+        max(
+            observed,
+            _nonnegative_int(
+                plan.metrics.get(
+                    "energy_infeasible_terminal_egress_count",
+                    0,
+                )
+            ),
+        )
+    )
 
 
 def _metric(plan: SchedulePlan, name: str, default: float) -> float:

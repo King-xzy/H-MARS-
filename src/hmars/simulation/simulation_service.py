@@ -208,6 +208,12 @@ class SimulationService:
                                 current_plan,
                                 time_step,
                                 affected_task_ids=set(replan_result.affected_tasks),
+                                affected_robot_ids=set(
+                                    replan_result.metadata.get(
+                                        "affected_egress_robot_ids",
+                                        [],
+                                    )
+                                ),
                             )
                         replan_result.metadata["execution_plan_applied"] = applied
                         replan_result.metadata["time_step"] = time_step
@@ -486,24 +492,13 @@ class SimulationService:
 
 
 def _post_service_motion_pending(plan: SchedulePlan, current_time: int) -> bool:
-    """Return whether a completed delivery still has a reserved egress suffix."""
+    """Return whether a typed terminal egress has not reached parking yet."""
 
-    service_end_times = (
-        plan.metrics.get("task_service_end_times", {})
-        if isinstance(plan.metrics, dict)
-        else {}
-    )
-    if not isinstance(service_end_times, dict):
-        return False
-    for assignment in plan.assignments:
-        if assignment.path is None or not assignment.path.path:
-            continue
-        try:
-            service_end = int(service_end_times.get(assignment.task_id))
-        except (TypeError, ValueError):
-            continue
-        path_end = int(assignment.path.path[-1].t)
-        if service_end <= int(current_time) < path_end:
+    for schedule in plan.robot_schedules:
+        egress = schedule.terminal_egress
+        if egress is not None and int(current_time) < int(
+            egress.planned_end_time
+        ):
             return True
     return False
 
@@ -529,6 +524,8 @@ def derive_simulation_end_time(
     for schedule in plan.robot_schedules:
         for action in schedule.charging_actions:
             values.append(int(action.planned_end_time))
+        if schedule.terminal_egress is not None:
+            values.append(int(schedule.terminal_egress.planned_end_time))
     if not ignore_future_events:
         values.extend(
             int(event.trigger_time)

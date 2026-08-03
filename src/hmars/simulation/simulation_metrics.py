@@ -52,6 +52,50 @@ class SimulationMetricsCalculator:
         applied_replan_count = sum(
             1 for result in replan_results if _is_applied_replan(result)
         )
+        observed_egress_versions = {
+            schedule.terminal_egress.egress_id
+            for candidate_plan in [
+                initial_plan,
+                *(
+                    result.new_plan
+                    for result in replan_results
+                    if result.new_plan is not None
+                    and _is_applied_replan(result)
+                ),
+            ]
+            for schedule in candidate_plan.robot_schedules
+            if schedule.terminal_egress is not None
+        }
+        observed_egress_lifecycles = {
+            (
+                schedule.terminal_egress.robot_id,
+                schedule.terminal_egress.after_task_id,
+            )
+            for candidate_plan in [
+                initial_plan,
+                *(
+                    result.new_plan
+                    for result in replan_results
+                    if result.new_plan is not None
+                    and _is_applied_replan(result)
+                ),
+            ]
+            for schedule in candidate_plan.robot_schedules
+            if schedule.terminal_egress is not None
+        }
+        planned_terminal_egress_count = len(observed_egress_lifecycles)
+        completed_terminal_egress_count = sum(
+            robot.metadata.get("terminal_egress_status") == "completed"
+            for robot in robot_states
+        )
+        failed_terminal_egress_count = sum(
+            robot.metadata.get("terminal_egress_status") == "failed"
+            for robot in robot_states
+        )
+        terminal_egress_movement_edges = sum(
+            int(robot.metadata.get("terminal_egress_movement_edges", 0) or 0)
+            for robot in robot_states
+        )
         metrics: dict[str, Any] = {
             "total_time_steps": len(frames),
             "completed_task_count": len(completed),
@@ -78,6 +122,30 @@ class SimulationMetricsCalculator:
             "charging_energy_received": round(charging_energy, 6),
             "idle_robot_count": sum(1 for robot in robot_states if robot.status == RobotStatus.IDLE),
             "active_robot_count": sum(1 for robot in robot_states if robot.status == RobotStatus.BUSY),
+            "planned_terminal_egress_count": planned_terminal_egress_count,
+            "terminal_egress_plan_version_count": len(
+                observed_egress_versions
+            ),
+            "completed_terminal_egress_count": completed_terminal_egress_count,
+            "failed_terminal_egress_count": failed_terminal_egress_count,
+            "terminal_egress_completion_rate": round(
+                completed_terminal_egress_count
+                / max(planned_terminal_egress_count, 1),
+                4,
+            ),
+            "terminal_egress_movement_edges": terminal_egress_movement_edges,
+            "parked_robot_count": sum(
+                robot.task_phase == "parked" for robot in robot_states
+            ),
+            "legacy_hold_in_place_robot_count": sum(
+                robot.task_phase == "legacy_hold_in_place"
+                for robot in robot_states
+            ),
+            "terminal_egress_replan_count": sum(
+                bool(result.metadata.get("terminal_egress_replan"))
+                and _is_applied_replan(result)
+                for result in replan_results
+            ),
             "deadline_delay": deadline_metrics["total_lateness"],
             "execution_on_time_rate": deadline_metrics[
                 "execution_on_time_rate"

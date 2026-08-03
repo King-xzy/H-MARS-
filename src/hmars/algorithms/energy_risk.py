@@ -26,6 +26,11 @@ class EnergyRiskSummary:
     risk_score: float
     high_risk_assignments: list[dict[str, Any]]
     robot_energy_details: list[dict[str, Any]]
+    terminal_egress_count: int
+    feasible_terminal_egress_count: int
+    infeasible_terminal_egress_count: int
+    terminal_egress_energy_consumption: float
+    terminal_egress_energy_details: list[dict[str, Any]]
 
 
 class EnergyRiskAnalyzer:
@@ -42,6 +47,7 @@ class EnergyRiskAnalyzer:
         robots_by_id = {robot.robot_id: robot for robot in robots}
         tasks_by_id = {task.task_id: task for task in tasks}
         details: list[dict[str, Any]] = []
+        terminal_egress_details: list[dict[str, Any]] = []
         warnings: list[str] = []
         schedules = {schedule.robot_id: schedule for schedule in plan.robot_schedules}
         charging_approach_infeasible_actions = [
@@ -115,17 +121,45 @@ class EnergyRiskAnalyzer:
                 detail["battery_before"] = round(robot.battery, 4)
                 detail["applied_planned_charging_actions"] = len(applied_actions)
                 detail["sequence_index"] = len(details)
+                detail["segment_type"] = "task_assignment"
                 details.append(detail)
                 robot.battery = result.remaining_battery
                 robot.position = deepcopy(task.delivery_location)
 
-        consumptions = [float(detail["total_consumption"]) for detail in details]
+            terminal_egress = (
+                schedule.terminal_egress
+                if schedule is not None
+                else None
+            )
+            if terminal_egress is not None:
+                egress_detail = _terminal_egress_energy_detail(
+                    self.battery_model,
+                    robot,
+                    terminal_egress,
+                )
+                egress_detail["sequence_index"] = len(details)
+                terminal_egress_details.append(egress_detail)
+                robot.battery = float(egress_detail["remaining_battery"])
+                robot.position = deepcopy(
+                    terminal_egress.destination_position
+                )
+
+        all_details = [*details, *terminal_egress_details]
+        consumptions = [
+            float(detail["total_consumption"]) for detail in all_details
+        ]
         infeasible = [detail for detail in details if not detail["feasible"]]
-        low = [detail for detail in details if detail["risk_level"] in {"low_battery", "critical", "infeasible"}]
-        critical = [detail for detail in details if detail["risk_level"] in {"critical", "infeasible"}]
-        high_risk = [detail for detail in details if detail["risk_level"] in {"low_battery", "critical", "infeasible"}]
+        infeasible_egress = [
+            detail
+            for detail in terminal_egress_details
+            if not detail["feasible"]
+        ]
+        all_infeasible = [*infeasible, *infeasible_egress]
+        low = [detail for detail in all_details if detail["risk_level"] in {"low_battery", "critical", "infeasible"}]
+        critical = [detail for detail in all_details if detail["risk_level"] in {"critical", "infeasible"}]
+        high_risk = [detail for detail in all_details if detail["risk_level"] in {"low_battery", "critical", "infeasible"}]
         risk_score = (
-            len(infeasible) * 5.0
+            len(all_infeasible) * 5.0
             + len(critical) * 3.0
             + len(low) * 1.5
             + (mean(consumptions) / 20.0 if consumptions else 0.0)
@@ -141,18 +175,124 @@ class EnergyRiskAnalyzer:
             total_consumption=round(sum(consumptions), 4),
             risk_score=round(risk_score, 4),
             high_risk_assignments=high_risk,
-            robot_energy_details=details,
+            robot_energy_details=all_details,
+            terminal_egress_count=len(terminal_egress_details),
+            feasible_terminal_egress_count=(
+                len(terminal_egress_details) - len(infeasible_egress)
+            ),
+            infeasible_terminal_egress_count=len(infeasible_egress),
+            terminal_egress_energy_consumption=round(
+                sum(
+                    float(detail["total_consumption"])
+                    for detail in terminal_egress_details
+                ),
+                4,
+            ),
+            terminal_egress_energy_details=terminal_egress_details,
         )
         data = asdict(summary)
         data["normalized_risk_score"] = round(
-            risk_score / max(risk_score + len(plan.assignments), 1.0),
+            risk_score / max(risk_score + len(all_details), 1.0),
             4,
         )
+        data["task_energy_details"] = details
         data["warnings"] = warnings
         data["charging_approach_infeasible_actions"] = (
             charging_approach_infeasible_actions
         )
         return data
+
+
+def _terminal_egress_energy_detail(
+    battery_model: BatteryModel,
+    robot: Robot,
+    terminal_egress: Any,
+) -> dict[str, Any]:
+    """Recompute zero-payload energy for the post-delivery parking suffix."""
+
+    runtime_replanned = bool(
+        isinstance(terminal_egress.provenance, dict)
+        and terminal_egress.provenance.get("runtime_replanned")
+    )
+    path_steps = list(terminal_egress.path.path)
+    previous_position = (
+        deepcopy(path_steps[0].position)
+        if runtime_replanned and path_steps
+        else deepcopy(robot.position)
+    )
+    previous_direction: tuple[int, int] | None = None
+    movement_edges = 0
+    turns = 0
+    for step in path_steps[1:] if runtime_replanned else path_steps:
+        direction = (
+            int(step.position.x) - int(previous_position.x),
+            int(step.position.y) - int(previous_position.y),
+        )
+        edge_distance = abs(direction[0]) + abs(direction[1])
+        movement_edges += edge_distance
+        if direction != (0, 0):
+            if (
+                previous_direction is not None
+                and direction != previous_direction
+            ):
+                turns += 1
+            previous_direction = direction
+        previous_position = step.position
+
+    base_consumption = movement_edges * battery_model.base_rate
+    payload_consumption = 0.0
+    turn_penalty = turns * battery_model.turn_rate
+    congestion_penalty = (
+        movement_edges
+        * float(terminal_egress.path.congestion_risk)
+        * battery_model.congestion_rate
+    )
+    total = round(
+        base_consumption
+        + payload_consumption
+        + turn_penalty
+        + congestion_penalty,
+        4,
+    )
+    remaining = round(float(robot.battery) - total, 4)
+    feasible = remaining >= battery_model.reserve_battery
+    risk_level = (
+        "infeasible"
+        if not feasible
+        else battery_model.classify_battery_risk(remaining)
+    )
+    return {
+        "robot_id": robot.robot_id,
+        # Retaining the task reference keeps old violation/report consumers
+        # useful while ``segment_type`` makes the quality boundary explicit.
+        "task_id": terminal_egress.after_task_id,
+        "after_task_id": terminal_egress.after_task_id,
+        "egress_id": terminal_egress.egress_id,
+        "segment_type": "terminal_egress",
+        "path_distance": round(float(movement_edges), 4),
+        "payload": 0.0,
+        "base_consumption": round(base_consumption, 4),
+        "payload_consumption": 0.0,
+        "turn_penalty": round(turn_penalty, 4),
+        "congestion_penalty": round(congestion_penalty, 4),
+        "total_consumption": total,
+        "battery_before": round(float(robot.battery), 4),
+        "remaining_battery": remaining,
+        "feasible": feasible,
+        "risk_level": risk_level,
+        "expected_movement_edges": int(
+            terminal_egress.expected_movement_edges
+        ),
+        "declared_expected_energy_consumption": round(
+            float(terminal_egress.expected_energy_consumption),
+            4,
+        ),
+        "reason": (
+            f"Robot {robot.robot_id} consumes {total:.2f}% with zero payload "
+            f"to reach terminal parking; remaining battery "
+            f"{remaining:.2f}% classified as {risk_level}."
+        ),
+    }
 
 
 def _assignment_after_charge(

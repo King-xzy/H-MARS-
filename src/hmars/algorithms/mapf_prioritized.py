@@ -13,9 +13,11 @@ from hmars.core.models import (
     Position,
     Robot,
     RobotPath,
+    RobotTaskSequence,
     ScheduleAssignment,
     SchedulePlan,
     Task,
+    TerminalEgressPlan,
     WarehouseMap,
 )
 from hmars.core.resource_capacity import resource_capacity_map
@@ -60,7 +62,7 @@ class PrioritizedMAPFPlanner:
         planned_plan = deepcopy(plan)
         robots_by_id = {robot.robot_id: deepcopy(robot) for robot in robots}
         tasks_by_id = {task.task_id: task for task in tasks}
-        terminal_parking_positions = _terminal_parking_positions(
+        terminal_parking_targets = _terminal_parking_targets(
             self.warehouse_map,
             robots,
             tasks,
@@ -122,11 +124,22 @@ class PrioritizedMAPFPlanner:
         planned_count = 0
         failed_count = 0
         total_distance = 0.0
+        total_task_distance = 0.0
         max_path_time = 0
+        max_task_path_time = 0
         task_service_start_times: dict[str, int] = {}
         task_service_end_times: dict[str, int] = {}
         post_service_egress_count = 0
         post_service_egress_distance = 0
+        post_service_egress_time = 0
+        terminal_egress_by_robot: dict[str, TerminalEgressPlan] = {}
+        terminal_egress_failures: list[dict[str, object]] = []
+
+        # A copied plan may already carry a terminal suffix from an earlier
+        # planning round.  It is derived evidence and must never survive a
+        # fresh MAPF pass unless it is rebuilt against the new assignments.
+        for schedule in planned_plan.robot_schedules:
+            schedule.terminal_egress = None
 
         charging_by_task, orphaned_charging_count, charging_bindings = self._bind_charging_actions(
             planned_plan
@@ -220,13 +233,19 @@ class PrioritizedMAPFPlanner:
                 service_end_time = (
                     task_path.path[-1].t if task_path.path else start_time
                 )
-                physical_path = task_path
+                terminal_egress: TerminalEgressPlan | None = None
                 if next_start is None:
-                    home_position = terminal_parking_positions.get(robot.robot_id)
-                    if (
-                        home_position is not None
-                        and home_position != task.delivery_location
-                    ):
+                    parking_target = terminal_parking_targets.get(robot.robot_id)
+                    home_position = (
+                        parking_target[1]
+                        if parking_target is not None
+                        else None
+                    )
+                    try:
+                        if home_position is None:
+                            raise PathPlanningError(
+                                f"No terminal parking bay for {robot.robot_id}"
+                            )
                         egress_planner = TimeExpandedAStarPlanner(
                             self.warehouse_map,
                             reservation_table=reservation_table,
@@ -238,26 +257,77 @@ class PrioritizedMAPFPlanner:
                             task.delivery_location,
                             home_position,
                             start_time=service_end_time,
+                            goal_not_before=service_end_time + 1,
                             goal_hold_until=stationary_horizon,
                         )
-                        physical_path = RobotPath(
+                        # ``plan_positions`` includes the task-delivery sample
+                        # at ``service_end_time``.  The typed terminal segment
+                        # starts one tick later, so the shared boundary sample
+                        # intentionally remains only in the assignment path.
+                        egress_path_steps = [
+                            deepcopy(step) for step in egress_steps[1:]
+                        ]
+                        movement_edges = _movement_distance(egress_steps)
+                        egress_path = RobotPath(
                             robot_id=robot.robot_id,
-                            path=_merge_steps(task_path.path, egress_steps),
-                            distance=float(
-                                _movement_distance(
-                                    _merge_steps(task_path.path, egress_steps)
-                                )
+                            path=egress_path_steps,
+                            distance=float(movement_edges),
+                            estimated_time=max(
+                                0,
+                                egress_steps[-1].t - service_end_time,
                             ),
-                            estimated_time=(
-                                egress_steps[-1].t - task_path.path[0].t
-                                if egress_steps and task_path.path
-                                else 0
+                            congestion_risk=_congestion_risk(
+                                egress_path_steps,
+                                self.warehouse_map,
                             ),
-                            congestion_risk=task_path.congestion_risk,
+                        )
+                        terminal_egress = TerminalEgressPlan(
+                            egress_id=(
+                                f"egress-{robot.robot_id}-{assignment.task_id}"
+                            ),
+                            robot_id=robot.robot_id,
+                            after_task_id=assignment.task_id,
+                            planned_start_time=service_end_time + 1,
+                            planned_end_time=egress_steps[-1].t,
+                            path=egress_path,
+                            destination_id=parking_target[0],
+                            destination_position=deepcopy(home_position),
+                            hold_until=max(
+                                stationary_horizon,
+                                egress_steps[-1].t,
+                            ),
+                            expected_movement_edges=movement_edges,
+                            expected_energy_consumption=round(
+                                movement_edges
+                                * self.movement_energy_rate_per_edge,
+                                4,
+                            ),
+                            selection_source=parking_target[2],
+                            provenance={
+                                "terminal_semantics_version": 1,
+                                "planner": "prioritized_mapf",
+                                "task_service_end_time": service_end_time,
+                                "parking_selection": "boundary_first_nearest",
+                            },
                         )
                         post_service_egress_count += 1
-                        post_service_egress_distance += _movement_distance(
-                            egress_steps
+                        post_service_egress_distance += movement_edges
+                        post_service_egress_time += max(
+                            0,
+                            terminal_egress.planned_end_time
+                            - service_end_time,
+                        )
+                    except PathPlanningError as exc:
+                        terminal_egress_failures.append(
+                            {
+                                "robot_id": robot.robot_id,
+                                "after_task_id": assignment.task_id,
+                                "reason": str(exc),
+                            }
+                        )
+                        planned_plan.violations.append(
+                            "terminal_egress_planning_failed:"
+                            f"{assignment.task_id}:{assignment.robot_id}:{exc}"
                         )
             except PathPlanningError as exc:
                 self._set_stationary_hold(
@@ -271,7 +341,7 @@ class PrioritizedMAPFPlanner:
                 planned_plan.violations.append(f"path_planning_failed:{assignment.task_id}:{assignment.robot_id}:{exc}")
                 failed_count += 1
                 continue
-            combined_steps = _merge_steps(prefix_steps, physical_path.path)
+            combined_steps = _merge_steps(prefix_steps, task_path.path)
             robot_path = RobotPath(
                 robot_id=robot.robot_id,
                 path=combined_steps,
@@ -303,11 +373,29 @@ class PrioritizedMAPFPlanner:
             # robot calendar unambiguous while preserving spatial continuity.
             robot_available_time[robot.robot_id] = assignment.planned_end_time + 1
             next_start = next_start_by_task.get(assignment.task_id)
-            hold_end = (
-                max(robot_available_time[robot.robot_id], int(next_start))
-                if next_start is not None
-                else stationary_horizon
-            )
+            if terminal_egress is not None:
+                reservation_table.reserve_continuation(
+                    robot_id=robot.robot_id,
+                    origin=robot_path.path[-1].position,
+                    origin_time=assignment.planned_end_time,
+                    continuation=terminal_egress.path,
+                )
+                terminal_egress_by_robot[robot.robot_id] = terminal_egress
+                robot.position = deepcopy(terminal_egress.destination_position)
+                robot_available_time[robot.robot_id] = (
+                    terminal_egress.planned_end_time + 1
+                )
+                hold_end = int(
+                    terminal_egress.hold_until
+                    if terminal_egress.hold_until is not None
+                    else terminal_egress.planned_end_time
+                )
+            else:
+                hold_end = (
+                    max(robot_available_time[robot.robot_id], int(next_start))
+                    if next_start is not None
+                    else stationary_horizon
+                )
             self._set_stationary_hold(
                 reservation_table,
                 stationary_holds,
@@ -317,10 +405,33 @@ class PrioritizedMAPFPlanner:
                 hold_end,
             )
             planned_count += 1
-            total_distance += robot_path.distance
-            max_path_time = max(max_path_time, robot_path.estimated_time)
+            total_task_distance += robot_path.distance
+            execution_distance = robot_path.distance + (
+                float(terminal_egress.expected_movement_edges)
+                if terminal_egress is not None
+                else 0.0
+            )
+            total_distance += execution_distance
+            max_task_path_time = max(
+                max_task_path_time,
+                robot_path.estimated_time,
+            )
+            max_path_time = max(
+                max_path_time,
+                (
+                    terminal_egress.planned_end_time
+                    - assignment.planned_start_time
+                    if terminal_egress is not None
+                    and assignment.planned_start_time is not None
+                    else robot_path.estimated_time
+                ),
+            )
 
         planned_plan.metrics["task_service_end_times"] = task_service_end_times
+        self._attach_terminal_egress(
+            planned_plan,
+            terminal_egress_by_robot,
+        )
         self._synchronize_global_schedule(planned_plan)
 
         planned_plan.metrics.update(
@@ -329,7 +440,10 @@ class PrioritizedMAPFPlanner:
                 "path_planned_count": planned_count,
                 "path_failed_count": failed_count,
                 "total_path_distance": round(total_distance, 4),
+                "total_task_path_distance": round(total_task_distance, 4),
+                "total_execution_distance": round(total_distance, 4),
                 "max_path_time": max_path_time,
+                "max_task_path_time": max_task_path_time,
                 "charging_actions_bound_to_assignments": sum(
                     len(actions) for actions in charging_by_task.values()
                 ),
@@ -346,12 +460,36 @@ class PrioritizedMAPFPlanner:
                 "task_service_end_times": task_service_end_times,
                 "post_service_egress_count": post_service_egress_count,
                 "post_service_egress_distance": post_service_egress_distance,
+                "post_service_egress_time": post_service_egress_time,
+                "terminal_egress_contract_version": 1,
+                "terminal_egress_required": True,
+                "terminal_egress_required_robot_ids": sorted(
+                    {
+                        assignment.robot_id
+                        for assignment in planned_plan.assignments
+                    }
+                ),
+                "terminal_egress_planned_robot_ids": sorted(
+                    terminal_egress_by_robot
+                ),
+                "terminal_egress_failed_count": len(
+                    terminal_egress_failures
+                ),
+                "terminal_egress_failures": terminal_egress_failures,
                 "post_service_egress_semantics": (
-                    "delivery_completion_then_physical_egress_to_reserved_parking"
+                    "typed_segment_after_delivery_then_reserved_parking_hold"
                 ),
                 "terminal_parking_positions": {
-                    robot_id: position.model_dump(mode="json")
-                    for robot_id, position in terminal_parking_positions.items()
+                    robot_id: target[1].model_dump(mode="json")
+                    for robot_id, target in terminal_parking_targets.items()
+                },
+                "terminal_parking_ids": {
+                    robot_id: target[0]
+                    for robot_id, target in terminal_parking_targets.items()
+                },
+                "terminal_parking_selection_sources": {
+                    robot_id: target[2]
+                    for robot_id, target in terminal_parking_targets.items()
                 },
             }
         )
@@ -726,28 +864,43 @@ class PrioritizedMAPFPlanner:
             f"({target.x}, {target.y})"
         )
 
+    @staticmethod
+    def _attach_terminal_egress(
+        plan: SchedulePlan,
+        egress_by_robot: dict[str, TerminalEgressPlan],
+    ) -> None:
+        """Attach freshly planned terminal segments to typed robot schedules."""
+
+        schedules = {schedule.robot_id: schedule for schedule in plan.robot_schedules}
+        for robot_id, terminal_egress in sorted(egress_by_robot.items()):
+            schedule = schedules.get(robot_id)
+            if schedule is None:
+                schedule = RobotTaskSequence(robot_id=robot_id)
+                plan.robot_schedules.append(schedule)
+                schedules[robot_id] = schedule
+            schedule.terminal_egress = deepcopy(terminal_egress)
+
     def _synchronize_global_schedule(self, plan: SchedulePlan) -> None:
         """Backfill task timing and per-robot routes after sequential MAPF."""
 
-        if plan.plan_scope != "global":
-            return
         assignments_by_task = {assignment.task_id: assignment for assignment in plan.assignments}
         service_end_times = plan.metrics.get("task_service_end_times", {})
         if not isinstance(service_end_times, dict):
             service_end_times = {}
-        for record in plan.task_records:
-            assignment = assignments_by_task.get(record.task_id)
-            if assignment is None:
-                continue
-            record.assigned_robot = assignment.robot_id
-            record.status = assignment.status
-            record.planned_start_time = assignment.planned_start_time
-            record.planned_end_time = int(
-                service_end_times.get(
-                    record.task_id,
-                    assignment.planned_end_time,
-                )
-            ) if assignment.planned_end_time is not None else None
+        if plan.plan_scope == "global":
+            for record in plan.task_records:
+                assignment = assignments_by_task.get(record.task_id)
+                if assignment is None:
+                    continue
+                record.assigned_robot = assignment.robot_id
+                record.status = assignment.status
+                record.planned_start_time = assignment.planned_start_time
+                record.planned_end_time = int(
+                    service_end_times.get(
+                        record.task_id,
+                        assignment.planned_end_time,
+                    )
+                ) if assignment.planned_end_time is not None else None
 
         assignments_by_robot: dict[str, list[ScheduleAssignment]] = {}
         for assignment in plan.assignments:
@@ -772,6 +925,11 @@ class PrioritizedMAPFPlanner:
                 if route and steps and route[-1] == steps[0]:
                     steps = steps[1:]
                 route.extend(steps)
+            if schedule.terminal_egress is not None:
+                route.extend(deepcopy(schedule.terminal_egress.path.path))
+                schedule.planned_end_time = (
+                    schedule.terminal_egress.planned_end_time
+                )
             schedule.route = route
             schedule.status = "path_planned" if route else schedule.status
 
@@ -794,18 +952,82 @@ class PrioritizedMAPFPlanner:
         )
 
 
-def _terminal_parking_positions(
+def _terminal_parking_targets(
     warehouse_map: WarehouseMap,
     robots: list[Robot],
     tasks: list[Task],
-) -> dict[str, Position]:
-    """Assign deterministic non-resource staging cells for terminal egress.
+) -> dict[str, tuple[str, Position, str]]:
+    """Resolve fixed home bays, with a deterministic legacy-map fallback.
 
     A robot cannot disappear after delivery, but leaving it indefinitely on a
     shared workstation or delivery point also makes later service physically
-    impossible.  Boundary staging cells keep this lifecycle explicit without
-    inventing capacity at operational resources.
+    impossible.  Research datasets declare auditable fixed home bays.  Older
+    maps remain usable through derived boundary staging cells, with that source
+    recorded explicitly in the resulting plan.
     """
+
+    raw_terminal = warehouse_map.metadata.get("terminal_parking", {})
+    if not isinstance(raw_terminal, dict):
+        raw_terminal = {}
+    raw_bays = raw_terminal.get("bays", [])
+    if not isinstance(raw_bays, list):
+        raw_bays = []
+    declared_bays: dict[str, Position] = {}
+    for raw_bay in raw_bays:
+        if not isinstance(raw_bay, dict):
+            continue
+        parking_id = str(raw_bay.get("parking_id", "")).strip()
+        raw_position = raw_bay.get("position")
+        if not parking_id or not isinstance(raw_position, dict):
+            continue
+        try:
+            declared_bays[parking_id] = Position(
+                x=int(raw_position["x"]),
+                y=int(raw_position["y"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    selected: set[tuple[int, int]] = set()
+    result: dict[str, tuple[str, Position, str]] = {}
+    for robot in sorted(robots, key=lambda item: item.robot_id):
+        home_id = str(robot.metadata.get("home_parking_id", "")).strip()
+        home_position = declared_bays.get(home_id)
+        if (
+            home_position is not None
+            and (home_position.x, home_position.y) not in selected
+        ):
+            selected.add((home_position.x, home_position.y))
+            result[robot.robot_id] = (
+                home_id,
+                deepcopy(home_position),
+                "fixed_home_bay",
+            )
+
+    for robot in sorted(robots, key=lambda item: item.robot_id):
+        if robot.robot_id in result:
+            continue
+        available_declared = [
+            (parking_id, position)
+            for parking_id, position in declared_bays.items()
+            if (position.x, position.y) not in selected
+        ]
+        if not available_declared:
+            continue
+        parking_id, target = min(
+            available_declared,
+            key=lambda item: (
+                abs(item[1].x - robot.position.x)
+                + abs(item[1].y - robot.position.y),
+                item[0],
+            ),
+        )
+        selected.add((target.x, target.y))
+        result[robot.robot_id] = (
+            parking_id,
+            deepcopy(target),
+            "declared_parking_bay_fallback",
+        )
 
     forbidden = {
         (position.x, position.y)
@@ -827,9 +1049,9 @@ def _terminal_parking_positions(
         for x in range(int(warehouse_map.width))
         if (x, y) not in forbidden
     ]
-    selected: set[tuple[int, int]] = set()
-    result: dict[str, Position] = {}
     for robot in sorted(robots, key=lambda item: item.robot_id):
+        if robot.robot_id in result:
+            continue
         available = [
             position
             for position in candidates
@@ -854,7 +1076,11 @@ def _terminal_parking_positions(
             # the real initial position is safer than releasing occupancy.
             target = deepcopy(robot.position)
         selected.add((target.x, target.y))
-        result[robot.robot_id] = deepcopy(target)
+        result[robot.robot_id] = (
+            f"derived-parking-{robot.robot_id}",
+            deepcopy(target),
+            "deterministic_non_resource_staging_cell",
+        )
     return result
 
 
@@ -891,6 +1117,25 @@ def _movement_distance(steps: list[PathStep]) -> int:
         + abs(int(current.position.y) - int(previous.position.y))
         for previous, current in zip(steps, steps[1:])
     )
+
+
+def _congestion_risk(
+    steps: list[PathStep],
+    warehouse_map: WarehouseMap,
+) -> float:
+    """Return the observed congestion-zone share for one path segment."""
+
+    if not steps:
+        return 0.0
+    congested = {
+        (int(position.x), int(position.y))
+        for position in warehouse_map.congestion_zones
+    }
+    samples = sum(
+        (int(step.position.x), int(step.position.y)) in congested
+        for step in steps
+    )
+    return round(samples / len(steps), 4)
 
 
 def _vertex_window_available(

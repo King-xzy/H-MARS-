@@ -148,10 +148,21 @@ def test_deadline_aware_uses_absolute_release_and_one_edge_per_tick() -> None:
     assert plan.assignments[0].planned_start_time == 0
     assert plan.assignments[0].planned_end_time == 2
     assert plan.assignments[1].planned_start_time == 3
-    # Deadline evidence is the delivery-completion tick.  The assignment's
-    # temporary physical horizon also includes the explicit parking egress.
+    # Deadline evidence and assignment end remain the delivery-completion
+    # tick.  The independently typed lifecycle segment carries physical
+    # parking motion without delaying the task.
     assert plan.metrics["task_service_end_times"]["late-long"] == 11
-    assert plan.assignments[1].planned_end_time == 22
+    assert plan.assignments[1].planned_end_time == 11
+    schedule = next(
+        item
+        for item in plan.robot_schedules
+        if item.robot_id == plan.assignments[1].robot_id
+    )
+    assert schedule.terminal_egress is not None
+    assert schedule.terminal_egress.planned_start_time == 12
+    assert schedule.terminal_egress.planned_end_time > 11
+    assert schedule.planned_end_time == schedule.terminal_egress.planned_end_time
+    assert schedule.terminal_egress.expected_movement_edges > 0
 
 
 def test_future_tight_deadline_does_not_force_idle_when_work_is_released() -> None:

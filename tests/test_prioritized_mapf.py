@@ -224,11 +224,21 @@ def test_terminal_robot_is_reserved_until_explicit_egress() -> None:
     assert later_path is not None
     assert first_path is not None
     service_end = planned.metrics["task_service_end_times"]["a"]
+    first_schedule = next(
+        item for item in planned.robot_schedules if item.robot_id == "r1"
+    )
+    terminal_egress = first_schedule.terminal_egress
+    assert terminal_egress is not None
+    assert first_path.path[-1].t == service_end
+    assert terminal_egress.planned_start_time == service_end + 1
     assert any(
         step.t > service_end and step.position != Position(x=2, y=1)
-        for step in first_path.path
+        for step in terminal_egress.path.path
     )
-    first_by_time = {step.t: step.position for step in first_path.path}
+    first_by_time = {
+        step.t: step.position
+        for step in [*first_path.path, *terminal_egress.path.path]
+    }
     assert all(
         first_by_time.get(step.t) != step.position
         for step in later_path.path

@@ -163,6 +163,31 @@ class ChargingAction(HmarsBaseModel):
     reason: str = ""
 
 
+class TerminalEgressPlan(HmarsBaseModel):
+    """Explicit post-service motion from the final delivery to parking.
+
+    Task completion remains bound to the final assignment's delivery sample.
+    This separately typed segment preserves the robot's physical trajectory,
+    energy use, and terminal occupancy without extending the task deadline or
+    making the robot disappear after a finite dwell timer.
+    """
+
+    egress_id: str
+    robot_id: str
+    after_task_id: str
+    planned_start_time: int = Field(ge=0)
+    planned_end_time: int = Field(ge=0)
+    path: RobotPath
+    destination_type: Literal["parking_bay"] = "parking_bay"
+    destination_id: str
+    destination_position: Position
+    hold_until: int | None = Field(default=None, ge=0)
+    expected_movement_edges: int = Field(default=0, ge=0)
+    expected_energy_consumption: float = Field(default=0.0, ge=0.0)
+    selection_source: str = "fixed_home_bay"
+    provenance: dict[str, Any] = Field(default_factory=dict)
+
+
 class GlobalTaskRecord(HmarsBaseModel):
     """Global lifecycle and timing record for a task across all WES waves."""
 
@@ -188,6 +213,7 @@ class RobotTaskSequence(HmarsBaseModel):
     planned_end_time: int | None = None
     battery_curve: list[BatteryPoint] = Field(default_factory=list)
     charging_actions: list[ChargingAction] = Field(default_factory=list)
+    terminal_egress: TerminalEgressPlan | None = None
     route: list[PathStep] = Field(default_factory=list)
     status: str = "planned"
 

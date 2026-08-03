@@ -66,6 +66,7 @@ class HardConstraintValidator:
         "unique_task_assignment",
         "robot_calendar_nonoverlap",
         "robot_lifecycle_continuity",
+        "terminal_egress_contract_valid",
         "path_continuity",
         "collision_free",
         "edge_swap_free",
@@ -105,6 +106,15 @@ class HardConstraintValidator:
             assignment.task_id for assignment in plan.assignments
         )
         assigned_task_ids = set(assignment_counts)
+        has_terminal_egress = any(
+            schedule.terminal_egress is not None
+            for schedule in plan.robot_schedules
+        )
+        terminal_egress_contract_required = bool(
+            plan.metrics.get("terminal_egress_contract_version")
+            or plan.metrics.get("terminal_egress_required")
+            or has_terminal_egress
+        )
 
         duplicate_context_tasks = sorted(
             task_id
@@ -158,12 +168,18 @@ class HardConstraintValidator:
                 else {}
             ),
             violations,
+            terminal_egress_contract_required,
         )
         self._validate_robot_calendars(plan.assignments, violations)
         self._validate_robot_lifecycle_continuity(
             plan.assignments,
             robots_by_id,
             violations,
+        )
+        self._validate_terminal_egress_contract(
+            plan,
+            violations,
+            required=terminal_egress_contract_required,
         )
         self._validate_charging_contracts(
             plan,
@@ -198,6 +214,7 @@ class HardConstraintValidator:
         robots_by_id: Mapping[str, Robot],
         task_service_end_times: Mapping[str, Any],
         violations: list[HardViolation],
+        terminal_egress_contract_required: bool = False,
     ) -> None:
         for assignment in assignments:
             robot = robots_by_id.get(assignment.robot_id)
@@ -297,6 +314,34 @@ class HardConstraintValidator:
                     service_end = int(service_end_raw)
                 except (TypeError, ValueError):
                     service_end = None
+                if terminal_egress_contract_required and (
+                    service_end != assignment.planned_end_time
+                    or steps[-1].position != task.delivery_location
+                ):
+                    violations.append(
+                        HardViolation(
+                            code="task_path_extends_beyond_delivery",
+                            task_id=task.task_id,
+                            robot_ids=(robot.robot_id,),
+                            message=(
+                                "Under terminal-egress semantics, the task "
+                                "assignment must end at delivery; post-service "
+                                "motion belongs to TerminalEgressPlan."
+                            ),
+                            evidence={
+                                "task_service_end_time": service_end,
+                                "assignment_end_time": (
+                                    assignment.planned_end_time
+                                ),
+                                "path_end_position": (
+                                    steps[-1].position.model_dump(mode="json")
+                                ),
+                                "delivery_location": (
+                                    task.delivery_location.model_dump(mode="json")
+                                ),
+                            },
+                        )
+                    )
                 pickup_seen = any(
                     step.position == task.pickup_location
                     and (service_end is None or int(step.t) <= service_end)
@@ -478,6 +523,297 @@ class HardConstraintValidator:
                 )
 
     @staticmethod
+    def _validate_terminal_egress_contract(
+        plan: SchedulePlan,
+        violations: list[HardViolation],
+        *,
+        required: bool,
+    ) -> None:
+        """Validate the typed post-delivery suffix without redefining task time."""
+
+        assignments_by_robot: dict[str, list[ScheduleAssignment]] = defaultdict(list)
+        assignments_by_task: dict[str, ScheduleAssignment] = {}
+        for assignment in plan.assignments:
+            assignments_by_robot[assignment.robot_id].append(assignment)
+            assignments_by_task[assignment.task_id] = assignment
+
+        schedules_by_robot = {
+            schedule.robot_id: schedule for schedule in plan.robot_schedules
+        }
+        raw_required_ids = plan.metrics.get(
+            "terminal_egress_required_robot_ids",
+            [],
+        )
+        required_ids = (
+            {str(robot_id) for robot_id in raw_required_ids}
+            if isinstance(raw_required_ids, list)
+            else set()
+        )
+        if required and not required_ids:
+            required_ids = set(assignments_by_robot)
+
+        for robot_id in sorted(required_ids):
+            schedule = schedules_by_robot.get(robot_id)
+            if schedule is None or schedule.terminal_egress is None:
+                violations.append(
+                    HardViolation(
+                        code="terminal_egress_missing",
+                        robot_ids=(robot_id,),
+                        message=(
+                            "The terminal-egress contract requires an explicit "
+                            "parking suffix for every robot with assignments."
+                        ),
+                    )
+                )
+
+        seen_robots: set[str] = set()
+        for schedule in plan.robot_schedules:
+            egress = schedule.terminal_egress
+            if egress is None:
+                continue
+            robot_id = schedule.robot_id
+            if robot_id in seen_robots:
+                violations.append(
+                    HardViolation(
+                        code="duplicate_terminal_egress",
+                        robot_ids=(robot_id,),
+                        message="A robot has more than one terminal-egress record.",
+                    )
+                )
+            seen_robots.add(robot_id)
+            if egress.robot_id != robot_id or egress.path.robot_id != robot_id:
+                violations.append(
+                    HardViolation(
+                        code="terminal_egress_robot_mismatch",
+                        robot_ids=tuple(
+                            sorted(
+                                {
+                                    robot_id,
+                                    egress.robot_id,
+                                    egress.path.robot_id,
+                                }
+                            )
+                        ),
+                        message=(
+                            "Robot schedule, terminal egress, and egress path "
+                            "must identify the same robot."
+                        ),
+                    )
+                )
+
+            robot_assignments = assignments_by_robot.get(robot_id, [])
+            final_assignment = max(
+                robot_assignments,
+                key=lambda item: (
+                    item.planned_end_time
+                    if item.planned_end_time is not None
+                    else -1,
+                    item.task_id,
+                ),
+                default=None,
+            )
+            referenced_assignment = assignments_by_task.get(
+                egress.after_task_id
+            )
+            if (
+                referenced_assignment is None
+                or referenced_assignment.robot_id != robot_id
+                or final_assignment is None
+                or final_assignment.task_id != egress.after_task_id
+            ):
+                violations.append(
+                    HardViolation(
+                        code="terminal_egress_not_after_final_task",
+                        task_id=egress.after_task_id,
+                        robot_ids=(robot_id,),
+                        message=(
+                            "Terminal egress must reference the robot's final "
+                            "task assignment."
+                        ),
+                        evidence={
+                            "declared_after_task_id": egress.after_task_id,
+                            "actual_final_task_id": (
+                                final_assignment.task_id
+                                if final_assignment is not None
+                                else None
+                            ),
+                        },
+                    )
+                )
+                continue
+
+            if (
+                referenced_assignment.path is None
+                or not referenced_assignment.path.path
+                or referenced_assignment.planned_end_time is None
+            ):
+                violations.append(
+                    HardViolation(
+                        code="terminal_egress_origin_missing",
+                        task_id=egress.after_task_id,
+                        robot_ids=(robot_id,),
+                        message=(
+                            "Terminal egress has no executable task-delivery "
+                            "origin."
+                        ),
+                    )
+                )
+                continue
+
+            steps = egress.path.path
+            expected_start = int(referenced_assignment.planned_end_time) + 1
+            if not steps:
+                violations.append(
+                    HardViolation(
+                        code="terminal_egress_path_missing",
+                        task_id=egress.after_task_id,
+                        robot_ids=(robot_id,),
+                        message="Terminal egress has no executable path samples.",
+                    )
+                )
+                continue
+            runtime_replanned = bool(
+                isinstance(egress.provenance, Mapping)
+                and egress.provenance.get("runtime_replanned")
+            )
+            declared_start_is_valid = (
+                int(egress.planned_start_time) >= expected_start
+                if runtime_replanned
+                else int(egress.planned_start_time) == expected_start
+            )
+            if (
+                not declared_start_is_valid
+                or int(steps[0].t) != int(egress.planned_start_time)
+            ):
+                violations.append(
+                    HardViolation(
+                        code="terminal_egress_start_mismatch",
+                        task_id=egress.after_task_id,
+                        robot_ids=(robot_id,),
+                        message=(
+                            "Terminal egress must begin exactly one tick after "
+                            "task delivery."
+                        ),
+                        evidence={
+                            "task_end_time": referenced_assignment.planned_end_time,
+                            "expected_start_time": expected_start,
+                            "declared_start_time": egress.planned_start_time,
+                            "path_start_time": steps[0].t,
+                            "runtime_replanned": runtime_replanned,
+                        },
+                    )
+                )
+            if (
+                int(egress.planned_end_time) != int(steps[-1].t)
+                or int(egress.planned_end_time)
+                < int(egress.planned_start_time)
+            ):
+                violations.append(
+                    HardViolation(
+                        code="terminal_egress_interval_mismatch",
+                        task_id=egress.after_task_id,
+                        robot_ids=(robot_id,),
+                        message="Terminal egress path and declared interval disagree.",
+                        evidence={
+                            "declared_start_time": egress.planned_start_time,
+                            "declared_end_time": egress.planned_end_time,
+                            "path_start_time": steps[0].t,
+                            "path_end_time": steps[-1].t,
+                        },
+                    )
+                )
+
+            previous = (
+                steps[0]
+                if runtime_replanned
+                else referenced_assignment.path.path[-1]
+            )
+            movement_edges = 0
+            discontinuity: dict[str, Any] | None = None
+            path_suffix = steps[1:] if runtime_replanned else steps
+            for current in path_suffix:
+                distance = abs(current.position.x - previous.position.x) + abs(
+                    current.position.y - previous.position.y
+                )
+                movement_edges += distance
+                if current.t != previous.t + 1 or distance > 1:
+                    discontinuity = {
+                        "from": _step_dict(previous),
+                        "to": _step_dict(current),
+                        "manhattan_distance": distance,
+                    }
+                    break
+                previous = current
+            if discontinuity is not None:
+                violations.append(
+                    HardViolation(
+                        code="terminal_egress_path_discontinuity",
+                        task_id=egress.after_task_id,
+                        robot_ids=(robot_id,),
+                        message=(
+                            "Terminal egress contains a non-adjacent "
+                            "time-space transition."
+                        ),
+                        evidence=discontinuity,
+                    )
+                )
+            elif movement_edges != int(egress.expected_movement_edges):
+                violations.append(
+                    HardViolation(
+                        code="terminal_egress_distance_mismatch",
+                        task_id=egress.after_task_id,
+                        robot_ids=(robot_id,),
+                        message=(
+                            "Declared terminal movement edges do not match the "
+                            "physical suffix."
+                        ),
+                        evidence={
+                            "declared_movement_edges": (
+                                egress.expected_movement_edges
+                            ),
+                            "observed_movement_edges": movement_edges,
+                        },
+                    )
+                )
+
+            if steps[-1].position != egress.destination_position:
+                violations.append(
+                    HardViolation(
+                        code="terminal_egress_destination_mismatch",
+                        task_id=egress.after_task_id,
+                        robot_ids=(robot_id,),
+                        message="Terminal egress does not end at its parking bay.",
+                        evidence={
+                            "path_end_position": (
+                                steps[-1].position.model_dump(mode="json")
+                            ),
+                            "destination_position": (
+                                egress.destination_position.model_dump(mode="json")
+                            ),
+                        },
+                    )
+                )
+            if (
+                egress.hold_until is None
+                or int(egress.hold_until) < int(egress.planned_end_time)
+            ):
+                violations.append(
+                    HardViolation(
+                        code="terminal_parking_hold_missing",
+                        task_id=egress.after_task_id,
+                        robot_ids=(robot_id,),
+                        message=(
+                            "Terminal parking must remain reserved through an "
+                            "explicit finite validation horizon."
+                        ),
+                        evidence={
+                            "planned_end_time": egress.planned_end_time,
+                            "hold_until": egress.hold_until,
+                        },
+                    )
+                )
+
+    @staticmethod
     def _validate_charging_contracts(
         plan: SchedulePlan,
         chargers: Iterable[Charger],
@@ -606,6 +942,44 @@ class HardConstraintValidator:
                 if previous is not None:
                     edges[(previous, position, step.t)].add(assignment.robot_id)
                 previous = position
+        assignments_by_task = {
+            assignment.task_id: assignment for assignment in plan.assignments
+        }
+        for schedule in plan.robot_schedules:
+            egress = schedule.terminal_egress
+            if egress is None:
+                continue
+            assignment = assignments_by_task.get(egress.after_task_id)
+            previous = None
+            runtime_replanned = bool(
+                isinstance(egress.provenance, Mapping)
+                and egress.provenance.get("runtime_replanned")
+            )
+            if (
+                not runtime_replanned
+                and assignment is not None
+                and assignment.path is not None
+                and assignment.path.path
+            ):
+                endpoint = assignment.path.path[-1].position
+                previous = (endpoint.x, endpoint.y)
+            for step in egress.path.path:
+                position = (step.position.x, step.position.y)
+                vertices[(position[0], position[1], step.t)].add(
+                    schedule.robot_id
+                )
+                if previous is not None:
+                    edges[(previous, position, step.t)].add(schedule.robot_id)
+                previous = position
+            if egress.path.path and egress.hold_until is not None:
+                destination = egress.destination_position
+                for time_step in range(
+                    int(egress.planned_end_time) + 1,
+                    int(egress.hold_until) + 1,
+                ):
+                    vertices[
+                        (destination.x, destination.y, time_step)
+                    ].add(schedule.robot_id)
         for schedule in plan.robot_schedules:
             for action in schedule.charging_actions:
                 if action.charging_position is None:
@@ -734,10 +1108,43 @@ class HardConstraintValidator:
                     evidence={"warnings": list(analysis["warnings"])},
                 )
             )
+        infeasible_terminal_egress = [
+            item
+            for item in analysis.get("terminal_egress_energy_details", [])
+            if item.get("feasible") is not True
+        ]
+        if infeasible_terminal_egress:
+            violations.append(
+                HardViolation(
+                    code="terminal_egress_energy_infeasible",
+                    message=(
+                        f"Energy recomputation found "
+                        f"{len(infeasible_terminal_egress)} robot(s) unable "
+                        "to reach terminal parking with reserve battery."
+                    ),
+                    robot_ids=tuple(
+                        sorted(
+                            {
+                                str(item.get("robot_id"))
+                                for item in infeasible_terminal_egress
+                            }
+                        )
+                    ),
+                    evidence={
+                        "infeasible_terminal_egress_count": len(
+                            infeasible_terminal_egress
+                        ),
+                        "details": infeasible_terminal_egress,
+                        "energy_model_parameters": parameters,
+                        "payload_semantics": "terminal_egress_payload_is_zero",
+                    },
+                )
+            )
         infeasible = [
             item
             for item in analysis.get("robot_energy_details", [])
             if item.get("feasible") is not True
+            and item.get("segment_type") != "terminal_egress"
         ]
         if infeasible:
             violations.append(
@@ -796,6 +1203,25 @@ class HardConstraintValidator:
                 for step in assignment.path.path:
                     if (step.position.x, step.position.y) in cells:
                         occupancy[int(step.t)].add(assignment.robot_id)
+            for schedule in plan.robot_schedules:
+                egress = schedule.terminal_egress
+                if egress is None:
+                    continue
+                for step in egress.path.path:
+                    if (step.position.x, step.position.y) in cells:
+                        occupancy[int(step.t)].add(schedule.robot_id)
+                if (
+                    egress.hold_until is not None
+                    and (
+                        egress.destination_position.x,
+                        egress.destination_position.y,
+                    ) in cells
+                ):
+                    for time_step in range(
+                        int(egress.planned_end_time) + 1,
+                        int(egress.hold_until) + 1,
+                    ):
+                        occupancy[time_step].add(schedule.robot_id)
             samples = [
                 (time_step, tuple(sorted(robot_ids)))
                 for time_step, robot_ids in sorted(occupancy.items())
@@ -962,6 +1388,38 @@ def _resource_capacities(
     chargers: Iterable[Charger],
 ) -> dict[tuple[int, int], int]:
     capacities, _ = resource_capacity_map(warehouse_map, chargers)
+    if warehouse_map is None:
+        return capacities
+    metadata = warehouse_map.metadata
+    raw_terminal = metadata.get("terminal_parking", {})
+    if not isinstance(raw_terminal, Mapping):
+        return capacities
+    raw_bays = raw_terminal.get("bays", [])
+    if not isinstance(raw_bays, list):
+        return capacities
+    raw_resources = metadata.get("resource_capacities", {})
+    parking_capacities = (
+        raw_resources.get("parking_bays", {})
+        if isinstance(raw_resources, Mapping)
+        else {}
+    )
+    if not isinstance(parking_capacities, Mapping):
+        parking_capacities = {}
+    for bay in raw_bays:
+        if not isinstance(bay, Mapping):
+            continue
+        position = bay.get("position")
+        if not isinstance(position, Mapping):
+            continue
+        try:
+            x, y = int(position["x"]), int(position["y"])
+            raw_capacity = parking_capacities.get(
+                f"{x},{y}",
+                bay.get("capacity", 1),
+            )
+            capacities[(x, y)] = max(1, int(raw_capacity))
+        except (KeyError, TypeError, ValueError):
+            continue
     return capacities
 
 

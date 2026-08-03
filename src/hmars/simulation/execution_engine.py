@@ -45,7 +45,7 @@ class ExecutionEngine:
             charging_robots,
             notes,
         )
-        post_service_robots = self._execute_post_service_paths(
+        terminal_egress_robots = self._execute_terminal_egress_paths(
             time_step,
             plan,
             runtime_store,
@@ -81,7 +81,7 @@ class ExecutionEngine:
             )
 
         energized_robots: set[str] = (
-            set(charging_robots) | pre_service_robots | post_service_robots
+            set(charging_robots) | pre_service_robots | terminal_egress_robots
         )
         for assignment in plan.assignments:
             if assignment.robot_id in ambiguous_robots:
@@ -179,9 +179,12 @@ class ExecutionEngine:
                 task.finish_time = time_step
                 deadline = task.metadata.get("deadline") if isinstance(task.metadata, dict) else None
                 task.delay = max(0, time_step - int(deadline)) if deadline is not None else 0
-                has_post_service_egress = any(
-                    int(step.t) > service_end_time for step in path_steps
+                terminal_egress = _terminal_egress_for_task(
+                    plan,
+                    assignment.robot_id,
+                    assignment.task_id,
                 )
+                has_post_service_egress = terminal_egress is not None
                 robot.status = (
                     RobotStatus.BUSY
                     if has_post_service_egress
@@ -189,15 +192,27 @@ class ExecutionEngine:
                 )
                 robot.current_task_id = None
                 robot.task_phase = (
-                    "post_service_egress"
+                    "terminal_egress_pending"
                     if has_post_service_egress
-                    else "idle"
+                    else "legacy_hold_in_place"
                 )
                 robot.next_target = (
-                    path_steps[-1].position
+                    terminal_egress.destination_position
                     if has_post_service_egress
                     else None
                 )
+                if has_post_service_egress:
+                    robot.metadata["active_terminal_egress_id"] = (
+                        terminal_egress.egress_id
+                    )
+                    robot.metadata["terminal_egress_status"] = "pending"
+                    robot.metadata["parking_bay_id"] = (
+                        terminal_egress.destination_id
+                    )
+                else:
+                    robot.metadata["lifecycle_state"] = (
+                        "legacy_hold_in_place"
+                    )
                 notes.append(f"Task {task.task_id} completed by robot {robot.robot_id}.")
             runtime_store.update_robot(robot)
             runtime_store.update_task(task)
@@ -210,7 +225,7 @@ class ExecutionEngine:
         )
         return notes
 
-    def _execute_post_service_paths(
+    def _execute_terminal_egress_paths(
         self,
         time_step: int,
         plan: SchedulePlan,
@@ -218,18 +233,19 @@ class ExecutionEngine:
         charging_robots: set[str],
         notes: list[str],
     ) -> set[str]:
-        """Execute an explicitly planned physical egress after delivery.
+        """Execute a typed terminal egress independently from task service.
 
         Task completion remains bound to the delivery sample, while the robot
         body continues along the reserved suffix to its home/staging cell.
         """
 
         energized: set[str] = set()
-        for assignment in plan.assignments:
-            if assignment.path is None or assignment.robot_id in charging_robots:
+        for schedule in plan.robot_schedules:
+            egress = schedule.terminal_egress
+            if egress is None or schedule.robot_id in charging_robots:
                 continue
-            task = runtime_store.get_task(assignment.task_id)
-            robot = runtime_store.get_robot(assignment.robot_id)
+            task = runtime_store.get_task(egress.after_task_id)
+            robot = runtime_store.get_robot(egress.robot_id)
             if (
                 task is None
                 or robot is None
@@ -238,29 +254,36 @@ class ExecutionEngine:
                 or robot.blocked
             ):
                 continue
-            service_end = _task_service_end_time(plan, assignment)
-            if time_step <= service_end:
+            if not (
+                int(egress.planned_start_time)
+                <= int(time_step)
+                <= int(egress.planned_end_time)
+            ):
                 continue
             step_index = next(
                 (
                     index
-                    for index, path_step in enumerate(assignment.path.path)
+                    for index, path_step in enumerate(egress.path.path)
                     if int(path_step.t) == int(time_step)
                 ),
                 None,
             )
             if step_index is None:
                 continue
-            next_position = assignment.path.path[step_index].position
+            next_position = egress.path.path[step_index].position
             movement_edges = abs(int(next_position.x) - int(robot.position.x)) + abs(
                 int(next_position.y) - int(robot.position.y)
             )
             if movement_edges > 1:
                 robot.status = RobotStatus.FAULT
                 robot.blocked = True
-                robot.fault_reason = "post_service_path_discontinuity"
+                robot.fault_reason = "terminal_egress_path_discontinuity"
+                robot.metadata["terminal_egress_status"] = "failed"
+                robot.metadata["terminal_egress_failure_reason"] = (
+                    "path_discontinuity"
+                )
                 notes.append(
-                    f"Robot {robot.robot_id} post-service egress was discontinuous at t={time_step}."
+                    f"Robot {robot.robot_id} terminal egress was discontinuous at t={time_step}."
                 )
                 runtime_store.update_robot(robot)
                 continue
@@ -268,6 +291,11 @@ class ExecutionEngine:
             robot.current_path_index = step_index
             robot.current_task_id = None
             robot.completed_path_steps += movement_edges
+            robot.metadata["active_terminal_egress_id"] = egress.egress_id
+            robot.metadata["terminal_egress_status"] = "running"
+            robot.metadata["terminal_egress_movement_edges"] = int(
+                robot.metadata.get("terminal_egress_movement_edges", 0)
+            ) + movement_edges
             if movement_edges:
                 consumed = movement_edges * self.battery_consumption_per_step
                 robot.movement_energy_consumed = round(
@@ -281,22 +309,37 @@ class ExecutionEngine:
             if robot.battery < 0:
                 robot.status = RobotStatus.FAULT
                 robot.blocked = True
-                robot.fault_reason = "battery_depleted_during_post_service_egress"
+                robot.fault_reason = "battery_depleted_during_terminal_egress"
                 robot.task_phase = "fault"
-                notes.append(
-                    f"Robot {robot.robot_id} depleted its battery during post-service egress."
+                robot.metadata["terminal_egress_status"] = "failed"
+                robot.metadata["terminal_egress_failure_reason"] = (
+                    "battery_depleted"
                 )
-            elif step_index == len(assignment.path.path) - 1:
-                robot.status = RobotStatus.IDLE
-                robot.task_phase = "idle"
-                robot.next_target = None
                 notes.append(
-                    f"Robot {robot.robot_id} completed post-service egress at t={time_step}."
+                    f"Robot {robot.robot_id} depleted its battery during terminal egress."
+                )
+            elif (
+                step_index == len(egress.path.path) - 1
+                and robot.position == egress.destination_position
+            ):
+                robot.status = RobotStatus.IDLE
+                robot.task_phase = "parked"
+                robot.next_target = None
+                robot.metadata["terminal_egress_status"] = "completed"
+                robot.metadata["completed_terminal_egress_id"] = (
+                    egress.egress_id
+                )
+                robot.metadata["parking_bay_id"] = egress.destination_id
+                robot.metadata["lifecycle_state"] = "parked"
+                robot.metadata["occupancy_released"] = False
+                robot.metadata.pop("active_terminal_egress_id", None)
+                notes.append(
+                    f"Robot {robot.robot_id} parked after terminal egress at t={time_step}."
                 )
             else:
                 robot.status = RobotStatus.BUSY
-                robot.task_phase = "post_service_egress"
-                robot.next_target = assignment.path.path[-1].position
+                robot.task_phase = "terminal_egress"
+                robot.next_target = egress.destination_position
             runtime_store.update_robot(robot)
         return energized
 
@@ -657,6 +700,25 @@ def _task_service_end_time(plan: SchedulePlan, assignment: Any) -> int:
     if assignment.path is not None and assignment.path.path:
         return int(assignment.path.path[-1].t)
     return int(assignment.planned_start_time or 0)
+
+
+def _terminal_egress_for_task(
+    plan: SchedulePlan,
+    robot_id: str,
+    task_id: str,
+) -> Any | None:
+    """Return the typed lifecycle segment following one final task."""
+
+    for schedule in plan.robot_schedules:
+        egress = schedule.terminal_egress
+        if (
+            schedule.robot_id == robot_id
+            and egress is not None
+            and egress.robot_id == robot_id
+            and egress.after_task_id == task_id
+        ):
+            return egress
+    return None
 
 
 def _next_charging_target(

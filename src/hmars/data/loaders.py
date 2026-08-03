@@ -94,7 +94,14 @@ def load_robots(path: str) -> list[Robot]:
                     "status": _enum_value(record["status"], RobotStatus),
                     "assigned_task_id": _none_if_blank(record.get("assigned_task_id")),
                     "speed": record["speed"],
-                    "metadata": {"source": "sample_csv"},
+                    "metadata": {
+                        "source": "sample_csv",
+                        **(
+                            {"home_parking_id": str(record["home_parking_id"])}
+                            if record.get("home_parking_id") is not None
+                            else {}
+                        ),
+                    },
                 },
             )
         )
