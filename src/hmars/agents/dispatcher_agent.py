@@ -11,6 +11,7 @@ from hmars.core.enums import AgentRole
 from hmars.llm import AgentLLMService
 from hmars.mcp_tools.tool_chain import ToolChainRunner
 from hmars.mcp_tools.tool_registry import ToolRegistry
+from hmars.orchestration.experiment_treatment import normalize_experiment_treatment
 from hmars.orchestration.graph_state import append_event
 from hmars.rag.serialization import to_jsonable
 
@@ -28,10 +29,18 @@ class DispatcherAgent(BaseAgent):
     def run(self, state: dict[str, Any]) -> dict[str, Any]:
         """Run the full scheduling tool chain via ToolChainRunner."""
 
-        result = self.tool_chain_runner.run_full_scheduling_chain(
-            data_dir=state.get("data_dir", "data/sample"),
-            deep_evaluation_top_k=5,
+        treatment = normalize_experiment_treatment(
+            state.get("metadata", {}).get("experiment_treatment")
+            if isinstance(state.get("metadata"), dict)
+            else None
         )
+        run_kwargs: dict[str, Any] = {
+            "data_dir": state.get("data_dir", "data/sample"),
+            "deep_evaluation_top_k": 5,
+        }
+        if treatment is not None:
+            run_kwargs["optimization_profile"] = treatment.to_profile()
+        result = self.tool_chain_runner.run_full_scheduling_chain(**run_kwargs)
         state.setdefault("tool_outputs", {})["tool_chain"] = to_jsonable(result)
         state["tool_logs"] = to_jsonable(self.tool_registry.get_call_logs())
         state["metadata"]["tool_count"] = len(self.tool_registry.list_tools())
@@ -68,6 +77,23 @@ class DispatcherAgent(BaseAgent):
                 "tool_log_path": result.get("tool_log_path"),
             }
         )
+        if (
+            treatment is not None
+            and treatment.strict_role_ablation
+            and AgentRole.DISPATCHER.value not in treatment.enabled_agent_roles
+        ):
+            state["metadata"].setdefault("observed_role_ablation", {})[
+                AgentRole.DISPATCHER.value
+            ] = "algorithm_stage_executed_agent_llm_skipped"
+            state.setdefault("agent_llm_sources", {})["DispatcherAgent"] = (
+                "disabled_by_experiment_treatment"
+            )
+            return append_event(
+                state,
+                "dispatcher",
+                "Dispatcher algorithm stage completed; Agent/LLM decision role was disabled by experiment treatment.",
+                summary,
+            )
         response = self.call_llm(
             "dispatcher",
             {

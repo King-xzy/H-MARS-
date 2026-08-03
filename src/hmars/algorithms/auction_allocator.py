@@ -27,11 +27,17 @@ class RobotBid:
 class AuctionAllocator:
     """Assign tasks by selecting highest scoring feasible robot bids."""
 
-    def __init__(self, current_time: int = 0, max_tasks_per_robot: int = 1):
+    def __init__(
+        self,
+        current_time: int = 0,
+        max_tasks_per_robot: int = 1,
+        low_battery_threshold: float = 30.0,
+    ):
         """Create an auction allocator for one planning cycle."""
 
         self.current_time = current_time
         self.max_tasks_per_robot = max_tasks_per_robot
+        self.low_battery_threshold = low_battery_threshold
 
     def generate_bids(self, tasks: list[Task], robots: list[Robot]) -> list[RobotBid]:
         """Generate robot bids for every robot-task pair."""
@@ -39,7 +45,12 @@ class AuctionAllocator:
         bids: list[RobotBid] = []
         for task in tasks:
             for robot in robots:
-                score_result = score_robot_task_assignment(robot, task, self.current_time)
+                score_result = score_robot_task_assignment(
+                    robot,
+                    task,
+                    self.current_time,
+                    {"low_battery_threshold": self.low_battery_threshold},
+                )
                 bids.append(
                     RobotBid(
                         bid_id=f"bid_{robot.robot_id}_{task.task_id}",

@@ -3,6 +3,7 @@
 from hmars.core.models import SchedulePlan
 from hmars.llm.agent_llm_service import AgentLLMService, _sanitize_prompt_variables
 from hmars.llm.base_client import BaseLLMClient
+from hmars.llm.mock_client import MockLLMClient
 from hmars.llm.schemas import LLMRequest, LLMResponse
 
 
@@ -201,6 +202,38 @@ def test_explicit_max_tokens_is_not_capped_by_fast_real() -> None:
     )
 
     assert service.trace_logger.get_records()[0].prompt_summary["max_tokens"] == 2500
+
+
+def test_trace_records_stable_prompt_and_context_hashes_without_raw_context() -> None:
+    service = AgentLLMService(client=MockLLMClient())
+    variables = {
+        "objective": "验证调度上下文哈希",
+        "tool_chain_summary": {
+            "plan_id": "candidate-a",
+            "secret_like_value": "not-persisted",
+        },
+    }
+
+    service.run_prompt(
+        "dispatcher",
+        variables,
+        response_format="json",
+        metadata={"agent_name": "DispatcherAgent"},
+    )
+    service.run_prompt(
+        "dispatcher",
+        variables,
+        response_format="json",
+        metadata={"agent_name": "DispatcherAgent"},
+    )
+    first, second = service.trace_logger.get_records()
+
+    assert len(first.metadata["prompt_hash"]) == 64
+    assert len(first.metadata["context_hash"]) == 64
+    assert first.metadata["trace_hash_algorithm"] == "sha256"
+    assert first.metadata["prompt_hash"] == second.metadata["prompt_hash"]
+    assert first.metadata["context_hash"] == second.metadata["context_hash"]
+    assert "secret_like_value" not in str(first.model_dump(mode="json"))
 
 
 def test_invalid_advisor_json_triggers_structured_repair() -> None:

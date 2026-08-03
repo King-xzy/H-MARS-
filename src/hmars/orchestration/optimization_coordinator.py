@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from copy import deepcopy
 from typing import Any, Callable
 
 from hmars.a2a.debate import A2ADebateCoordinator
@@ -10,6 +11,7 @@ from hmars.a2a.message_bus import A2AMessageBus
 from hmars.llm import AgentLLMService
 from hmars.mcp_tools.tool_chain import ToolChainRunner
 from hmars.orchestration.graph_state import append_event
+from hmars.orchestration.experiment_treatment import normalize_experiment_treatment
 from hmars.orchestration.optimization_loop import OptimizationLoop
 from hmars.orchestration.agent_contribution import build_agent_contribution_report, save_agent_contribution_report
 
@@ -55,13 +57,58 @@ class OptimizationCoordinator:
         if not state.get("a2a_debate"):
             self.run_debate(state)
         debate = state.get("a2a_debate", {})
-        optimization_opinions = list(state.get("a2a_opinions", []))
+        optimization_opinions = [
+            _without_executable_guidance(item)
+            for item in state.get("a2a_opinions", [])
+            if isinstance(item, dict)
+        ]
+        compromise_directives = [
+            item
+            for item in debate.get("compromise_directives", [])
+            if isinstance(item, dict)
+        ]
+        compromise_actions = [
+            item
+            for item in debate.get("compromise_actions", [])
+            if isinstance(item, dict)
+        ]
+        if compromise_directives or compromise_actions:
+            # Round 2 is evidence only.  The proposals first become executable
+            # here, where OptimizationLoop performs schema validation,
+            # parameter/action validation, algorithm regeneration, and scoring.
+            optimization_opinions.append(
+                {
+                    "agent_name": "A2ADebateCoordinator",
+                    "objective": "multi_agent_compromise",
+                    "position": "suggest",
+                    "plan_id": debate.get("recommended_candidate_id"),
+                    "recommendation": "validate_and_regenerate_compromise",
+                    "confidence": 1.0,
+                    "metadata": {
+                        "proposal_status": "proposed_not_executed",
+                        "debate_treatment_id": debate.get("treatment_id"),
+                        "optimization_directives": compromise_directives,
+                        "optimization_actions": compromise_actions,
+                    },
+                }
+            )
         judge_actions = (state.get("judge_decision") or {}).get("optimization_actions", [])
-        if judge_actions:
+        if judge_actions and debate.get("judge_consumption_enabled", True):
+            structural_actions = [
+                item for item in judge_actions
+                if isinstance(item, dict) and item.get("action_type")
+            ]
+            parameter_directives = [
+                item for item in judge_actions
+                if isinstance(item, dict) and not item.get("action_type")
+            ]
             optimization_opinions.append({
                 "agent_name": "JudgeAgent", "objective": "judge_decision", "position": "decide",
                 "recommendation": "apply_judge_optimization_actions",
-                "metadata": {"optimization_directives": judge_actions},
+                "metadata": {
+                    "optimization_directives": parameter_directives,
+                    "optimization_actions": structural_actions,
+                },
             })
         result = self.loop.run(
             run_id=str(state.get("run_id", "")),
@@ -75,7 +122,34 @@ class OptimizationCoordinator:
             game_summary=state.get("game_summary", {}),
             agent_opinions=optimization_opinions,
             data_dir=str(state.get("data_dir", "data/sample")),
+            experiment_treatment=(
+                state.get("metadata", {}).get("experiment_treatment")
+                if isinstance(state.get("metadata"), dict)
+                else None
+            ),
         )
+        if compromise_directives or compromise_actions:
+            trace_rounds = (
+                result.get("optimization_trace", {}).get("rounds", [])
+                if isinstance(result.get("optimization_trace"), dict)
+                else []
+            )
+            adopted = any(
+                isinstance(item, dict)
+                and item.get("round", item.get("optimization_round", 0)) != 0
+                and bool(item.get("adopted"))
+                for item in trace_rounds
+            )
+            debate["compromise_execution_status"] = (
+                "adopted_after_algorithm_regeneration"
+                if adopted
+                else "reviewed_not_adopted"
+            )
+            debate["compromise_result_plan_id"] = (
+                (result.get("best_plan") or {}).get("plan_id")
+                if adopted and isinstance(result.get("best_plan"), dict)
+                else None
+            )
         best_plan = result.get("best_plan") or state.get("best_plan")
         state["initial_best_plan"] = state.get("algorithmic_best_plan") or state.get("best_plan")
         state["best_plan"] = best_plan
@@ -152,7 +226,47 @@ class OptimizationCoordinator:
 
     def run_debate(self, state: dict[str, Any]) -> dict[str, Any]:
         """Execute debate before Judge selection without running optimization."""
-        debate = self.debate.run(state.get("best_plan") or {}, state.get("candidate_plans", []), state.get("a2a_opinions", []))
+        treatment = normalize_experiment_treatment(
+            state.get("metadata", {}).get("experiment_treatment")
+            if isinstance(state.get("metadata"), dict)
+            else None
+        )
+        if treatment is not None and not treatment.multi_candidate_evaluation:
+            debate = {
+                "treatment_id": "G0",
+                "status": "disabled_by_experiment_treatment",
+                "messages": [],
+                "round_count": 0,
+                "round_message_counts": {"0": 0, "1": 0, "2": 0},
+                "conflict_count": 0,
+                "response_count": 0,
+                "recommended_candidate_id": None,
+                "input_opinion_count": 0,
+                "eligible_opinion_count": 0,
+                "judge_consumption_enabled": False,
+                "compromise_directives": [],
+                "compromise_actions": [],
+                "compromise_status": "not_generated",
+            }
+            state["a2a_debate"] = debate
+            state.setdefault("metadata", {})["a2a_debate"] = debate
+            return append_event(
+                state,
+                "debate",
+                "A2A debate disabled by experiment treatment.",
+                {"treatment_id": treatment.treatment_id},
+            )
+        debate = self.debate.run(
+            state.get("best_plan") or {},
+            state.get("candidate_plans", []),
+            state.get("a2a_opinions", []),
+            treatment_id=(
+                treatment.debate_treatment_id if treatment is not None else "G5"
+            ),
+            enabled_agent_roles=(
+                treatment.enabled_agent_roles if treatment is not None else None
+            ),
+        )
         state["a2a_debate"] = debate
         state.setdefault("a2a_messages", []).extend(debate.get("messages", []))
         state.setdefault("metadata", {})["a2a_debate"] = debate
@@ -202,3 +316,15 @@ def _mark_opinion_adoption(opinions: list[dict[str, Any]], trace: dict[str, Any]
                 if accepted_parameters
                 else f"Reviewed parameters did not enter an adopted round: {sorted(requested_parameters)}"
             )
+
+
+def _without_executable_guidance(opinion: dict[str, Any]) -> dict[str, Any]:
+    """Retain analysis evidence while routing actions through Round2 only."""
+
+    copied = deepcopy(opinion)
+    metadata = copied.get("metadata")
+    if isinstance(metadata, dict):
+        metadata.pop("optimization_directives", None)
+        metadata.pop("optimization_actions", None)
+        metadata.pop("optimization_action", None)
+    return copied

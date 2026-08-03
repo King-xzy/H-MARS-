@@ -1,12 +1,29 @@
-"""Hard feasibility validation separated from soft game utility scoring."""
+"""Deterministic hard-constraint validation from executable plan evidence.
+
+The validator recomputes feasibility from the plan and its full planning
+context. Cached upstream metrics remain supplementary evidence only; they are
+never enough to mark a plan feasible.
+"""
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Iterable, Mapping
 
-from hmars.core.models import SchedulePlan, Task
+from hmars.algorithms.battery_model import BatteryModel
+from hmars.algorithms.energy_risk import EnergyRiskAnalyzer
+from hmars.core.resource_capacity import resource_capacity_map
+from hmars.core.models import (
+    Charger,
+    Robot,
+    ScheduleAssignment,
+    SchedulePlan,
+    Task,
+    WarehouseMap,
+    WarehouseState,
+)
 
 
 @dataclass(frozen=True)
@@ -30,11 +47,27 @@ class HardConstraintResult:
     checked_constraints: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class _ValidationContext:
+    tasks: tuple[Task, ...]
+    robots: tuple[Robot, ...]
+    warehouse_map: WarehouseMap | None
+    chargers: tuple[Charger, ...]
+    missing_fields: tuple[str, ...]
+    energy_parameters: dict[str, float]
+
+
 class HardConstraintValidator:
-    """Validate collisions, reachability, energy, rules, and resource capacity."""
+    """Recompute coverage, time-space, capacity, energy, and critical rules."""
 
     checked_constraints = (
+        "validation_context_complete",
+        "complete_task_coverage",
+        "unique_task_assignment",
+        "robot_calendar_nonoverlap",
+        "path_continuity",
         "collision_free",
+        "edge_swap_free",
         "all_tasks_reachable",
         "energy_feasible",
         "no_severe_rule_violation",
@@ -46,16 +79,45 @@ class HardConstraintValidator:
         plan: SchedulePlan,
         context: dict[str, Any] | None = None,
     ) -> HardConstraintResult:
-        """Return execution feasibility without changing the soft utility score."""
+        """Return fail-closed feasibility based on independently derived facts."""
 
-        context = context or {}
-        tasks = [task for task in context.get("tasks", []) if isinstance(task, Task)]
-        expected_task_ids = {task.task_id for task in tasks}
-        if plan.task_records:
-            expected_task_ids = {record.task_id for record in plan.task_records}
-        assigned_task_ids = {assignment.task_id for assignment in plan.assignments}
+        resolved = _resolve_context(context)
         violations: list[HardViolation] = []
+        if resolved.missing_fields:
+            violations.append(
+                HardViolation(
+                    code="validation_context_incomplete",
+                    message=(
+                        "Hard validation requires the full task, robot, map, and "
+                        "charger context."
+                    ),
+                    evidence={"missing_fields": list(resolved.missing_fields)},
+                )
+            )
 
+        tasks_by_id = {item.task_id: item for item in resolved.tasks}
+        robots_by_id = {item.robot_id: item for item in resolved.robots}
+        expected_task_ids = set(tasks_by_id)
+        assignment_counts = Counter(
+            assignment.task_id for assignment in plan.assignments
+        )
+        assigned_task_ids = set(assignment_counts)
+
+        duplicate_context_tasks = sorted(
+            task_id
+            for task_id, count in Counter(
+                item.task_id for item in resolved.tasks
+            ).items()
+            if count > 1
+        )
+        if duplicate_context_tasks:
+            violations.append(
+                HardViolation(
+                    code="duplicate_context_task",
+                    message="The authoritative task context contains duplicate task IDs.",
+                    evidence={"task_ids": duplicate_context_tasks},
+                )
+            )
         for task_id in sorted(expected_task_ids - assigned_task_ids):
             violations.append(
                 HardViolation(
@@ -64,8 +126,71 @@ class HardConstraintValidator:
                     message=f"Task {task_id} is not covered by the executable plan.",
                 )
             )
-        for assignment in plan.assignments:
-            if assignment.path is None:
+        for task_id in sorted(assigned_task_ids - expected_task_ids):
+            violations.append(
+                HardViolation(
+                    code="unknown_task_assignment",
+                    task_id=task_id,
+                    message=f"Assignment references task {task_id} outside the context.",
+                )
+            )
+        for task_id, count in sorted(assignment_counts.items()):
+            if count > 1:
+                violations.append(
+                    HardViolation(
+                        code="duplicate_task_assignment",
+                        task_id=task_id,
+                        message=f"Task {task_id} is assigned {count} times.",
+                        evidence={"assignment_count": count},
+                    )
+                )
+
+        self._validate_assignment_structure(
+            plan.assignments,
+            tasks_by_id,
+            robots_by_id,
+            violations,
+        )
+        self._validate_robot_calendars(plan.assignments, violations)
+        self._validate_time_space_and_capacity(
+            plan,
+            resolved.warehouse_map,
+            resolved.chargers,
+            violations,
+        )
+        self._validate_energy(plan, resolved, violations)
+        self._validate_critical_rules(plan, violations)
+
+        return HardConstraintResult(
+            plan_id=plan.plan_id,
+            feasible=not violations,
+            hard_violations=tuple(violations),
+            checked_constraints=self.checked_constraints,
+        )
+
+    @staticmethod
+    def _validate_assignment_structure(
+        assignments: Iterable[ScheduleAssignment],
+        tasks_by_id: Mapping[str, Task],
+        robots_by_id: Mapping[str, Robot],
+        violations: list[HardViolation],
+    ) -> None:
+        for assignment in assignments:
+            robot = robots_by_id.get(assignment.robot_id)
+            task = tasks_by_id.get(assignment.task_id)
+            if robot is None:
+                violations.append(
+                    HardViolation(
+                        code="unknown_robot_assignment",
+                        task_id=assignment.task_id,
+                        robot_ids=(assignment.robot_id,),
+                        message=(
+                            f"Task {assignment.task_id} references unknown robot "
+                            f"{assignment.robot_id}."
+                        ),
+                    )
+                )
+            if assignment.path is None or not assignment.path.path:
                 violations.append(
                     HardViolation(
                         code="unreachable_task",
@@ -74,62 +199,456 @@ class HardConstraintValidator:
                         message=f"Task {assignment.task_id} has no executable route.",
                     )
                 )
+                continue
+            if assignment.path.robot_id != assignment.robot_id:
+                violations.append(
+                    HardViolation(
+                        code="path_robot_mismatch",
+                        task_id=assignment.task_id,
+                        robot_ids=(assignment.robot_id, assignment.path.robot_id),
+                        message="Assignment and path refer to different robots.",
+                    )
+                )
+            steps = assignment.path.path
+            if (
+                assignment.planned_start_time is None
+                or assignment.planned_end_time is None
+                or assignment.planned_start_time > assignment.planned_end_time
+            ):
+                violations.append(
+                    HardViolation(
+                        code="invalid_assignment_interval",
+                        task_id=assignment.task_id,
+                        robot_ids=(assignment.robot_id,),
+                        message="Assignment has a missing or inverted time interval.",
+                        evidence={
+                            "planned_start_time": assignment.planned_start_time,
+                            "planned_end_time": assignment.planned_end_time,
+                        },
+                    )
+                )
+            elif (
+                steps[0].t != assignment.planned_start_time
+                or steps[-1].t != assignment.planned_end_time
+            ):
+                violations.append(
+                    HardViolation(
+                        code="path_interval_mismatch",
+                        task_id=assignment.task_id,
+                        robot_ids=(assignment.robot_id,),
+                        message="Path endpoints do not match the assignment interval.",
+                        evidence={
+                            "path_start": steps[0].t,
+                            "path_end": steps[-1].t,
+                            "planned_start": assignment.planned_start_time,
+                            "planned_end": assignment.planned_end_time,
+                        },
+                    )
+                )
+            for previous, current in zip(steps, steps[1:]):
+                distance = abs(current.position.x - previous.position.x) + abs(
+                    current.position.y - previous.position.y
+                )
+                if current.t != previous.t + 1 or distance > 1:
+                    violations.append(
+                        HardViolation(
+                            code="path_discontinuity",
+                            task_id=assignment.task_id,
+                            robot_ids=(assignment.robot_id,),
+                            message="Path contains a non-adjacent time-space transition.",
+                            evidence={
+                                "from": _step_dict(previous),
+                                "to": _step_dict(current),
+                                "manhattan_distance": distance,
+                            },
+                        )
+                    )
+                    break
+            if robot is not None and task is not None:
+                if float(task.required_payload) > float(robot.max_payload):
+                    violations.append(
+                        HardViolation(
+                            code="payload_capacity_exceeded",
+                            task_id=task.task_id,
+                            robot_ids=(robot.robot_id,),
+                            message="Task payload exceeds the assigned robot capacity.",
+                            evidence={
+                                "required_payload": task.required_payload,
+                                "max_payload": robot.max_payload,
+                            },
+                        )
+                    )
+                if str(robot.status).lower().rsplit(".", 1)[-1] in {
+                    "fault",
+                    "offline",
+                }:
+                    violations.append(
+                        HardViolation(
+                            code="faulted_robot_assignment",
+                            task_id=task.task_id,
+                            robot_ids=(robot.robot_id,),
+                            message="A faulted or offline robot has an assignment.",
+                        )
+                    )
 
-        collision_count = int(plan.metrics.get("traffic_vertex_conflict_count", 0)) + int(
-            plan.metrics.get("traffic_edge_conflict_count", 0)
-        )
-        if collision_count:
+    @staticmethod
+    def _validate_robot_calendars(
+        assignments: Iterable[ScheduleAssignment],
+        violations: list[HardViolation],
+    ) -> None:
+        by_robot: dict[str, list[ScheduleAssignment]] = defaultdict(list)
+        for assignment in assignments:
+            by_robot[assignment.robot_id].append(assignment)
+        for robot_id, robot_assignments in sorted(by_robot.items()):
+            ordered = sorted(
+                robot_assignments,
+                key=lambda item: (
+                    item.planned_start_time
+                    if item.planned_start_time is not None
+                    else -1,
+                    item.task_id,
+                ),
+            )
+            for previous, current in zip(ordered, ordered[1:]):
+                if (
+                    previous.planned_end_time is not None
+                    and current.planned_start_time is not None
+                    and current.planned_start_time <= previous.planned_end_time
+                ):
+                    violations.append(
+                        HardViolation(
+                            code="robot_calendar_overlap",
+                            robot_ids=(robot_id,),
+                            message=f"Robot {robot_id} has overlapping assignments.",
+                            evidence={
+                                "first_task_id": previous.task_id,
+                                "second_task_id": current.task_id,
+                                "first_end": previous.planned_end_time,
+                                "second_start": current.planned_start_time,
+                            },
+                        )
+                    )
+
+    @staticmethod
+    def _validate_time_space_and_capacity(
+        plan: SchedulePlan,
+        warehouse_map: WarehouseMap | None,
+        chargers: Iterable[Charger],
+        violations: list[HardViolation],
+    ) -> None:
+        capacities = _resource_capacities(warehouse_map, chargers)
+        vertices: dict[tuple[int, int, int], set[str]] = defaultdict(set)
+        edges: dict[
+            tuple[tuple[int, int], tuple[int, int], int],
+            set[str],
+        ] = defaultdict(set)
+        for assignment in plan.assignments:
+            if assignment.path is None:
+                continue
+            previous = None
+            for step in assignment.path.path:
+                position = (step.position.x, step.position.y)
+                vertices[(position[0], position[1], step.t)].add(
+                    assignment.robot_id
+                )
+                if previous is not None:
+                    edges[(previous, position, step.t)].add(assignment.robot_id)
+                previous = position
+        for schedule in plan.robot_schedules:
+            for action in schedule.charging_actions:
+                if action.charging_position is None:
+                    continue
+                if action.planned_end_time < action.planned_start_time:
+                    violations.append(
+                        HardViolation(
+                            code="invalid_charging_interval",
+                            robot_ids=(schedule.robot_id,),
+                            message="Charging action has an inverted interval.",
+                            evidence={
+                                "planned_start_time": action.planned_start_time,
+                                "planned_end_time": action.planned_end_time,
+                            },
+                        )
+                    )
+                    continue
+                for time_step in range(
+                    action.planned_start_time,
+                    action.planned_end_time + 1,
+                ):
+                    vertices[
+                        (
+                            action.charging_position.x,
+                            action.charging_position.y,
+                            time_step,
+                        )
+                    ].add(schedule.robot_id)
+
+        for (x, y, time_step), robot_ids in sorted(vertices.items()):
+            capacity = capacities.get((x, y), 1)
+            if len(robot_ids) > capacity:
+                violations.append(
+                    HardViolation(
+                        code=(
+                            "resource_capacity_conflict"
+                            if (x, y) in capacities
+                            else "vertex_collision"
+                        ),
+                        robot_ids=tuple(sorted(robot_ids)),
+                        message=(
+                            f"{len(robot_ids)} robots occupy ({x}, {y}) at "
+                            f"t={time_step}, exceeding capacity {capacity}."
+                        ),
+                        evidence={
+                            "position": {"x": x, "y": y},
+                            "time_step": time_step,
+                            "capacity": capacity,
+                            "occupancy": len(robot_ids),
+                        },
+                    )
+                )
+        seen_swaps: set[
+            tuple[tuple[int, int], tuple[int, int], int, tuple[str, ...]]
+        ] = set()
+        for (source, target, time_step), robot_ids in sorted(edges.items()):
+            if source == target:
+                continue
+            reverse_ids = edges.get((target, source, time_step), set())
+            for left in robot_ids:
+                for right in reverse_ids:
+                    if left == right:
+                        continue
+                    endpoints = tuple(sorted((source, target)))
+                    robots = tuple(sorted((left, right)))
+                    key = (endpoints[0], endpoints[1], time_step, robots)
+                    if key in seen_swaps:
+                        continue
+                    seen_swaps.add(key)
+                    violations.append(
+                        HardViolation(
+                            code="edge_swap_collision",
+                            robot_ids=robots,
+                            message=f"Robots {robots} swap an edge at t={time_step}.",
+                            evidence={
+                                "from": {"x": source[0], "y": source[1]},
+                                "to": {"x": target[0], "y": target[1]},
+                                "time_step": time_step,
+                            },
+                        )
+                    )
+
+    @staticmethod
+    def _validate_energy(
+        plan: SchedulePlan,
+        context: _ValidationContext,
+        violations: list[HardViolation],
+    ) -> None:
+        if not context.tasks or not context.robots:
+            return
+        model_fields = {
+            "base_rate",
+            "payload_rate",
+            "turn_rate",
+            "congestion_rate",
+            "low_battery_threshold",
+            "safe_battery_threshold",
+            "reserve_battery",
+        }
+        parameters = {
+            key: float(value)
+            for key, value in context.energy_parameters.items()
+            if key in model_fields and isinstance(value, (int, float))
+        }
+        analysis = EnergyRiskAnalyzer(
+            BatteryModel(**parameters)
+        ).analyze_plan(plan, list(context.robots), list(context.tasks))
+        if analysis.get("warnings"):
             violations.append(
                 HardViolation(
-                    code="collision",
-                    message=f"Plan contains {collision_count} vertex/edge collisions.",
-                    evidence={"collision_count": collision_count},
+                    code="energy_context_reference_missing",
+                    message="Energy recomputation could not resolve every assignment.",
+                    evidence={"warnings": list(analysis["warnings"])},
                 )
             )
-        energy_failures = int(plan.metrics.get("energy_infeasible_assignment_count", 0))
-        if energy_failures:
+        infeasible = [
+            item
+            for item in analysis.get("robot_energy_details", [])
+            if item.get("feasible") is not True
+        ]
+        if infeasible:
             violations.append(
                 HardViolation(
                     code="energy_infeasible",
-                    message=f"Plan contains {energy_failures} assignments below battery reserve.",
-                    evidence={"infeasible_assignment_count": energy_failures},
+                    message=(
+                        f"Energy recomputation found {len(infeasible)} "
+                        "assignments below the reserve."
+                    ),
+                    robot_ids=tuple(
+                        sorted({str(item.get("robot_id")) for item in infeasible})
+                    ),
+                    evidence={
+                        "infeasible_assignment_count": len(infeasible),
+                        "details": infeasible,
+                        "energy_model_parameters": parameters,
+                    },
                 )
             )
-        severe_rule_count = int(plan.metrics.get("rule_critical_violation_count", 0))
-        if severe_rule_count:
+
+    @staticmethod
+    def _validate_critical_rules(
+        plan: SchedulePlan,
+        violations: list[HardViolation],
+    ) -> None:
+        critical_records = [
+            text
+            for text in plan.violations
+            if isinstance(text, str)
+            and (
+                "/critical]" in text.lower()
+                or text.lower().startswith("critical_rule:")
+            )
+        ]
+        if critical_records:
             violations.append(
                 HardViolation(
                     code="severe_rule_violation",
-                    message=f"Plan contains {severe_rule_count} critical rule violations.",
-                    evidence={"critical_rule_violation_count": severe_rule_count},
+                    message=(
+                        f"Plan retains {len(critical_records)} explicit critical "
+                        "rule violations."
+                    ),
+                    evidence={"records": critical_records},
                 )
             )
-        resource_conflicts = int(plan.metrics.get("charger_capacity_conflict_count", 0))
-        if resource_conflicts:
+        if str(plan.metrics.get("recommended_next_step", "")).lower() == (
+            "replan_required"
+        ):
             violations.append(
                 HardViolation(
-                    code="resource_conflict",
-                    message=f"Plan contains {resource_conflicts} charger capacity conflicts.",
-                    evidence={"charger_capacity_conflict_count": resource_conflicts},
+                    code="critical_replan_required",
+                    message="Traffic/rule evidence requires replanning before execution.",
+                    evidence={"recommended_next_step": "replan_required"},
                 )
             )
-        return HardConstraintResult(
-            plan_id=plan.plan_id,
-            feasible=not violations,
-            hard_violations=tuple(violations),
-            checked_constraints=self.checked_constraints,
-        )
 
-    def apply_result(self, plan: SchedulePlan, result: HardConstraintResult) -> SchedulePlan:
-        """Attach feasibility evidence while preserving the SchedulePlan schema."""
+    def apply_result(
+        self,
+        plan: SchedulePlan,
+        result: HardConstraintResult,
+    ) -> SchedulePlan:
+        """Attach recomputed feasibility evidence to a copied plan."""
 
         updated = deepcopy(plan)
         updated.metrics.update(
             {
                 "hard_constraint_feasible": result.feasible,
                 "hard_violation_count": len(result.hard_violations),
-                "hard_violations": [asdict(item) for item in result.hard_violations],
+                "hard_violations": [
+                    asdict(item) for item in result.hard_violations
+                ],
                 "hard_constraints_checked": list(result.checked_constraints),
+                "hard_constraint_evidence_source": (
+                    "recomputed_from_plan_and_full_context"
+                ),
             }
         )
         return updated
+
+
+def _resolve_context(context: dict[str, Any] | None) -> _ValidationContext:
+    raw = dict(context or {})
+    state = raw.get("warehouse_state", raw.get("state"))
+    if isinstance(state, Mapping):
+        try:
+            state = WarehouseState(**state)
+        except (TypeError, ValueError):
+            state = None
+    if isinstance(state, WarehouseState):
+        tasks_value = raw.get("tasks")
+        tasks = _coerce_many(tasks_value, Task) if tasks_value is not None else ()
+        robots = tuple(state.robots)
+        warehouse_map = state.warehouse_map
+        chargers = tuple(state.chargers)
+        missing = []
+        if tasks_value is None:
+            missing.append("tasks")
+    else:
+        tasks = _coerce_many(raw.get("tasks"), Task)
+        robots = _coerce_many(raw.get("robots"), Robot)
+        warehouse_map = _coerce_one(raw.get("warehouse_map"), WarehouseMap)
+        chargers = _coerce_many(raw.get("chargers"), Charger)
+        missing = [
+            name
+            for name, present in (
+                ("tasks", "tasks" in raw),
+                ("robots", "robots" in raw),
+                ("warehouse_map", "warehouse_map" in raw),
+                ("chargers", "chargers" in raw),
+            )
+            if not present
+        ]
+    if not tasks and "tasks" not in missing:
+        missing.append("tasks_nonempty")
+    if not robots and "robots" not in missing:
+        missing.append("robots_nonempty")
+    if warehouse_map is None and "warehouse_map" not in missing:
+        missing.append("warehouse_map_valid")
+    parameters = raw.get("energy_parameters", {})
+    return _ValidationContext(
+        tasks=tuple(tasks),
+        robots=tuple(robots),
+        warehouse_map=warehouse_map,
+        chargers=tuple(chargers),
+        missing_fields=tuple(sorted(set(missing))),
+        energy_parameters=(
+            {
+                str(key): float(value)
+                for key, value in parameters.items()
+                if isinstance(value, (int, float))
+            }
+            if isinstance(parameters, Mapping)
+            else {}
+        ),
+    )
+
+
+def _coerce_many(value: Any, model: type[Any]) -> tuple[Any, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    result = []
+    for item in value:
+        if isinstance(item, model):
+            result.append(item)
+        elif isinstance(item, Mapping):
+            try:
+                result.append(model(**item))
+            except (TypeError, ValueError):
+                continue
+    return tuple(result)
+
+
+def _coerce_one(value: Any, model: type[Any]) -> Any | None:
+    if isinstance(value, model):
+        return value
+    if isinstance(value, Mapping):
+        try:
+            return model(**value)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _resource_capacities(
+    warehouse_map: WarehouseMap | None,
+    chargers: Iterable[Charger],
+) -> dict[tuple[int, int], int]:
+    capacities, _ = resource_capacity_map(warehouse_map, chargers)
+    return capacities
+
+
+def _step_dict(step: Any) -> dict[str, Any]:
+    return {
+        "t": int(step.t),
+        "position": {
+            "x": int(step.position.x),
+            "y": int(step.position.y),
+        },
+    }

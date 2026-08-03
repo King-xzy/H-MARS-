@@ -13,7 +13,12 @@ from hmars.core.config import load_yaml_file
 from hmars.core.output_paths import resolve_output_path
 from hmars.llm import AgentLLMService
 from hmars.mcp_tools.tool_chain import ToolChainRunner
+from hmars.orchestration.experiment_treatment import (
+    ExperimentTreatment,
+    normalize_experiment_treatment,
+)
 from hmars.orchestration.llm_optimization_advisor import LLMOptimizationAdvisor
+from hmars.orchestration.optimization_action import parse_optimization_actions
 from hmars.orchestration.optimization_directive import OptimizationDirective, ParameterValidator
 from hmars.orchestration.optimization_scope import OptimizationScope
 from hmars.orchestration.plan_quality_gate import PlanQualityGate, PlanQualityGateConfig
@@ -75,9 +80,20 @@ class OptimizationLoop:
         game_summary: dict[str, Any] | None = None,
         agent_opinions: list[dict[str, Any]] | None = None,
         data_dir: str = "data/sample",
+        experiment_treatment: ExperimentTreatment | dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """Run bounded multi-round optimization while preserving the algorithm validation boundary."""
 
+        treatment = normalize_experiment_treatment(experiment_treatment)
+        effective_opinions = _filter_opinions_for_treatment(
+            agent_opinions or [],
+            treatment,
+        )
+        max_rounds = (
+            treatment.max_optimization_rounds
+            if treatment is not None
+            else self.config.max_optimization_rounds
+        )
         candidates = [deepcopy(plan) for plan in (scored_plans or []) if isinstance(plan, dict)]
         if best_plan and not any(plan.get("plan_id") == best_plan.get("plan_id") for plan in candidates):
             candidates.insert(0, deepcopy(best_plan))
@@ -107,25 +123,32 @@ class OptimizationLoop:
         has_executable_agent_guidance = any(
             isinstance(opinion, dict)
             and isinstance(opinion.get("metadata"), dict)
-            and bool(opinion["metadata"].get("optimization_directives"))
-            for opinion in (agent_opinions or [])
+            and bool(
+                opinion["metadata"].get("optimization_directives")
+                or opinion["metadata"].get("optimization_actions")
+            )
+            for opinion in effective_opinions
         )
         if (
             (initial_gate.get("should_optimize") or has_executable_agent_guidance)
             and candidates
-            and self.config.max_optimization_rounds > 0
+            and max_rounds > 0
         ):
             stopped_reason = "max_optimization_rounds_reached"
-            for round_number in range(1, self.config.max_optimization_rounds + 1):
+            for round_number in range(1, max_rounds + 1):
                 previous_candidates = final_candidates
-                latest_advice = LLMOptimizationAdvisor(self.llm_service).advise(
-                    user_goal,
-                    final_best,
-                    current_gate,
-                    final_candidates,
-                    agent_opinions or [],
-                )
-                latest_advice = _merge_agent_guidance(latest_advice, agent_opinions or [])
+                if treatment is None or treatment.optimization_advisor_enabled:
+                    latest_advice = LLMOptimizationAdvisor(self.llm_service).advise(
+                        user_goal,
+                        final_best,
+                        current_gate,
+                        final_candidates,
+                        effective_opinions,
+                    )
+                else:
+                    latest_advice = _empty_advice(final_best)
+                    latest_advice["advisor_source"] = "disabled_by_experiment_treatment"
+                latest_advice = _merge_agent_guidance(latest_advice, effective_opinions)
                 advice_history.append({"round": round_number, **deepcopy(latest_advice)})
                 profile = _optimization_profile(
                     latest_advice,
@@ -133,12 +156,16 @@ class OptimizationLoop:
                     round_number,
                     self.config.max_deep_evaluation_top_k,
                     run_id,
+                    treatment,
                 )
                 generated_result: dict[str, Any] = {}
                 regenerated = False
                 optimization_scope = OptimizationScope.from_profile(profile)
                 cache_snapshot = self.tool_chain_runner.cache_snapshot() if self.tool_chain_runner is not None else {}
-                if self.tool_chain_runner is not None:
+                if (
+                    self.tool_chain_runner is not None
+                    and (treatment is None or treatment.regeneration_enabled)
+                ):
                     generated_result = self.tool_chain_runner.run_incremental_scheduling_chain(
                         optimization_profile=profile,
                         scope=optimization_scope,
@@ -152,7 +179,14 @@ class OptimizationLoop:
                             )
                             regenerated = True
 
-                ranked_candidates, round_adjustments = _apply_advice_to_candidates(final_candidates, latest_advice)
+                if treatment is not None and treatment.freeze_evaluation_weights:
+                    ranked_candidates = deepcopy(final_candidates)
+                    round_adjustments = []
+                else:
+                    ranked_candidates, round_adjustments = _apply_advice_to_candidates(
+                        final_candidates,
+                        latest_advice,
+                    )
                 score_adjustments.extend({"round": round_number, **item} for item in round_adjustments)
                 proposed_best = _select_best_candidate(ranked_candidates, final_best)
                 proposed_gate = self.quality_gate.evaluate(
@@ -182,6 +216,9 @@ class OptimizationLoop:
                         "translated_parameters": profile.get("translated_parameters", []),
                         "accepted_parameter_directives": profile.get("accepted_parameter_directives", []),
                         "rejected_parameter_directives": profile.get("rejected_parameter_directives", []),
+                        "accepted_structural_actions": profile.get("structural_actions", []),
+                        "rejected_structural_actions": profile.get("rejected_structural_actions", []),
+                        "structural_action_report": generated_result.get("structural_action_report", {}),
                         "optimization_scope": optimization_scope.value,
                         "recomputed_stages": list(optimization_scope.stages),
                         "candidate_count": len(ranked_candidates),
@@ -225,16 +262,23 @@ class OptimizationLoop:
             for item, round_item in zip(advice_history, rounds[1:])
         )
         agent_guidance_applied = any(
-            round_item.get("adopted") and bool(round_item.get("accepted_parameter_directives"))
+            round_item.get("adopted")
+            and bool(
+                round_item.get("accepted_parameter_directives")
+                or round_item.get("accepted_structural_actions")
+            )
             for round_item in rounds[1:]
         )
         latest_advice["advice_history"] = advice_history
-        latest_advice["agent_guidance"] = _agent_guidance_summary(agent_opinions or [])
+        latest_advice["agent_guidance"] = _agent_guidance_summary(effective_opinions)
 
         trace = {
             "run_id": run_id,
             "created_at": utc_now_str(),
-            "max_optimization_rounds": self.config.max_optimization_rounds,
+            "max_optimization_rounds": max_rounds,
+            "experiment_treatment": (
+                treatment.model_dump(mode="json") if treatment is not None else None
+            ),
             "rounds": rounds,
             "initial_plan_id": current_best.get("plan_id"),
             "initial_quality_level": initial_gate.get("quality_level"),
@@ -247,7 +291,11 @@ class OptimizationLoop:
             "score_improvement": improvement,
             "stopped_reason": stopped_reason,
             "completed_optimization_rounds": max(0, len(rounds) - 1),
-            "algorithm_boundary": "LLM and Agent directives only change bounded algorithm parameters and ranking; every regenerated plan is revalidated by MRTA, MAPF, Traffic, Charging, RuleRAG, and GameScoring.",
+            "algorithm_boundary": (
+                "LLM and Agent proposals are parsed into whitelist parameters or "
+                "validated structural actions; deterministic algorithms regenerate "
+                "and revalidate every adopted plan."
+            ),
         }
 
         artifact_paths = {
@@ -293,7 +341,18 @@ def _merge_agent_guidance(advice: dict[str, Any], opinions: list[dict[str, Any]]
     seen_actions = {str(item.get("action")) for item in directives}
     seen_objectives = {str(item.get("objective")) for item in adjustments}
     parameter_directives = [item for item in merged.get("optimization_directives", []) if isinstance(item, dict)]
+    structural_actions = [item for item in merged.get("optimization_actions", []) if isinstance(item, dict)]
     directive_keys = {(str(item.get("agent")), str(item.get("target")), str(item.get("parameter"))) for item in parameter_directives}
+    structural_keys = {
+        (
+            str(item.get("agent")),
+            str(item.get("action_type")),
+            str(item.get("target_plan_id")),
+            str(item.get("task_id")),
+            str(item.get("robot_id") or item.get("to_robot_id")),
+        )
+        for item in structural_actions
+    }
     agents_with_parameter_directives = {str(item.get("agent")) for item in parameter_directives}
     for opinion in opinions:
         if not isinstance(opinion, dict):
@@ -306,6 +365,19 @@ def _merge_agent_guidance(advice: dict[str, Any], opinions: list[dict[str, Any]]
             if key not in directive_keys:
                 parameter_directives.append(deepcopy(directive)); directive_keys.add(key)
                 agents_with_parameter_directives.add(str(directive.get("agent")))
+        for action in metadata.get("optimization_actions", []):
+            if not isinstance(action, dict):
+                continue
+            key = (
+                str(action.get("agent")),
+                str(action.get("action_type")),
+                str(action.get("target_plan_id")),
+                str(action.get("task_id")),
+                str(action.get("robot_id") or action.get("to_robot_id")),
+            )
+            if key not in structural_keys:
+                structural_actions.append(deepcopy(action))
+                structural_keys.add(key)
     for item in _agent_guidance_summary(opinions):
         if str(item.get("agent_name")) in agents_with_parameter_directives:
             continue
@@ -335,6 +407,7 @@ def _merge_agent_guidance(advice: dict[str, Any], opinions: list[dict[str, Any]]
     merged["directives"] = directives
     merged["score_adjustments"] = adjustments
     merged["optimization_directives"] = parameter_directives
+    merged["optimization_actions"] = structural_actions
     return merged
 
 
@@ -398,8 +471,19 @@ def _optimization_profile(
     round_number: int,
     max_top_k: int,
     run_id: str,
+    treatment: ExperimentTreatment | None = None,
 ) -> dict[str, Any]:
     weights = asdict(GameScoringConfig())
+    freeze_evaluation_weights = bool(
+        treatment is not None and treatment.freeze_evaluation_weights
+    )
+    parameter_validator_enabled = bool(
+        treatment is None or treatment.parameter_validator_enabled
+    )
+    directive_execution_enabled = bool(
+        parameter_validator_enabled
+        and (treatment is None or treatment.directive_execution_enabled)
+    )
     objective_to_weight = {
         "order_fulfillment": "order_fulfillment_weight",
         "deadline_satisfaction": "deadline_satisfaction_weight",
@@ -409,7 +493,9 @@ def _optimization_profile(
         "load_balance": "load_balance_weight",
     }
     translated = []
-    for adjustment in advice.get("score_adjustments", []):
+    for adjustment in (
+        [] if freeze_evaluation_weights else advice.get("score_adjustments", [])
+    ):
         if not isinstance(adjustment, dict):
             continue
         objective = str(adjustment.get("objective", ""))
@@ -419,9 +505,10 @@ def _optimization_profile(
         delta = _clip(_num(adjustment.get("delta")), 0.0, 0.20)
         translated.append({"parameter": f"game_scoring.{weight_key}", "delta": delta, "source": objective})
     positive_keys = [key for key in weights if not key.endswith("penalty_weight")]
-    positive_total = sum(weights[key] for key in positive_keys) or 1.0
-    for key in positive_keys:
-        weights[key] = round(weights[key] / positive_total, 6)
+    if not freeze_evaluation_weights:
+        positive_total = sum(weights[key] for key in positive_keys) or 1.0
+        for key in positive_keys:
+            weights[key] = round(weights[key] / positive_total, 6)
 
     observed = gate.get("observed_metrics", {}) if isinstance(gate.get("observed_metrics"), dict) else {}
     completion = _num(observed.get("completion_rate"))
@@ -448,14 +535,40 @@ def _optimization_profile(
         **{f"game_scoring.{key}": float(value) for key, value in weights.items() if not key.endswith("penalty_weight")},
     }
     typed_directives: list[OptimizationDirective] = []
-    for item in advice.get("optimization_directives", []):
+    frozen_weight_rejections: list[dict[str, Any]] = []
+    validator_disabled_rejections = (
+        [
+            {
+                **item,
+                "rejected_reason": "validator_disabled_fail_closed",
+            }
+            for item in advice.get("optimization_directives", [])
+            if isinstance(item, dict)
+        ]
+        if not parameter_validator_enabled
+        else []
+    )
+    for item in (
+        advice.get("optimization_directives", [])
+        if directive_execution_enabled
+        else []
+    ):
         if not isinstance(item, dict):
+            continue
+        if freeze_evaluation_weights and str(item.get("target")) == "game_scoring":
+            frozen_weight_rejections.append(
+                {**item, "rejected_reason": "evaluation_weight_frozen"}
+            )
             continue
         try:
             typed_directives.append(OptimizationDirective(**item))
         except (TypeError, ValueError):
             continue
-    for adjustment in advice.get("score_adjustments", []):
+    for adjustment in (
+        []
+        if freeze_evaluation_weights or not directive_execution_enabled
+        else advice.get("score_adjustments", [])
+    ):
         if not isinstance(adjustment, dict):
             continue
         weight_key = objective_to_weight.get(str(adjustment.get("objective", "")))
@@ -492,7 +605,9 @@ def _optimization_profile(
         ],
     }
     protected_parameters = {f"{item.target}.{item.parameter}" for item in typed_directives}
-    for legacy in advice.get("directives", []):
+    for legacy in (
+        advice.get("directives", []) if directive_execution_enabled else []
+    ):
         if not isinstance(legacy, dict):
             continue
         for target, parameter, operation, value in action_map.get(str(legacy.get("action", "")), []):
@@ -512,19 +627,51 @@ def _optimization_profile(
                 )
             )
     patch_result = ParameterValidator().apply(typed_directives, parameter_values)
+    patch_result["rejected"].extend(frozen_weight_rejections)
+    patch_result["rejected"].extend(validator_disabled_rejections)
     patched = patch_result["parameters"]
     patched_weights = {
         key: float(patched.get(f"game_scoring.{key}", value))
         for key, value in weights.items()
         if not key.endswith("penalty_weight")
     }
-    patched_weight_total = sum(patched_weights.values()) or 1.0
-    for key in patched_weights:
-        weights[key] = round(patched_weights[key] / patched_weight_total, 6)
+    if not freeze_evaluation_weights:
+        patched_weight_total = sum(patched_weights.values()) or 1.0
+        for key in patched_weights:
+            weights[key] = round(patched_weights[key] / patched_weight_total, 6)
+    raw_structural_actions = [
+        item
+        for item in advice.get("optimization_actions", [])
+        if isinstance(item, dict)
+    ]
+    structural_enabled = bool(
+        directive_execution_enabled
+        and treatment is not None
+        and treatment.structural_actions_enabled
+    )
+    parsed_actions, rejected_actions = parse_optimization_actions(
+        raw_structural_actions if structural_enabled else []
+    )
+    if raw_structural_actions and not structural_enabled:
+        rejected_actions.extend(
+            {
+                **item,
+                "rejected_reason": (
+                    "validator_disabled_fail_closed"
+                    if not parameter_validator_enabled
+                    else "structural_actions_disabled_by_treatment"
+                ),
+            }
+            for item in raw_structural_actions
+        )
     return {
         "run_id": run_id,
         "optimization_round": round_number,
-        "strategies": ["nearest_greedy", "auction_based", "game_balanced", "ortools_cp_sat"],
+        "strategies": (
+            list(treatment.enabled_candidate_strategies)
+            if treatment is not None
+            else ["nearest_greedy", "auction_based", "game_balanced", "ortools_cp_sat"]
+        ),
         "max_tasks_per_robot": int(patched["mrta.max_tasks_per_robot"]),
         "low_battery_threshold": float(patched["mrta.low_battery_threshold"]),
         "global_load_penalty": float(patched["mrta.global_load_penalty"]),
@@ -542,6 +689,20 @@ def _optimization_profile(
             "reserve_battery": float(patched["charging.reserve_battery"]),
         },
         "scoring_weights": weights,
+        "evaluation_weights_frozen": freeze_evaluation_weights,
+        "evaluate_all_candidates": bool(
+            treatment is not None and treatment.evaluate_all_candidates
+        ),
+        "strict_solver": bool(treatment is not None and treatment.strict_solver),
+        "enable_ortools": bool(treatment is not None),
+        "structural_actions": [
+            item.model_dump(mode="json")
+            for item in parsed_actions
+        ],
+        "rejected_structural_actions": rejected_actions,
+        "experiment_treatment": (
+            treatment.model_dump(mode="json") if treatment is not None else None
+        ),
         "translated_parameters": [*translated, *patch_result["accepted"]],
         "accepted_parameter_directives": patch_result["accepted"],
         "rejected_parameter_directives": patch_result["rejected"],
@@ -777,3 +938,44 @@ def _num(value: Any) -> float:
 
 def _clip(value: float, lower: float, upper: float) -> float:
     return max(lower, min(upper, value))
+
+
+def _filter_opinions_for_treatment(
+    opinions: list[dict[str, Any]],
+    treatment: ExperimentTreatment | None,
+) -> list[dict[str, Any]]:
+    """Apply role ablation to decision inputs while preserving raw artifacts."""
+
+    if treatment is None:
+        return list(opinions)
+    enabled = set(treatment.enabled_agent_roles)
+    objective_roles = {
+        "order_priority": "order_priority",
+        "robot_resource": "robot_resource",
+        "traffic_safety": "traffic_safety",
+        "charging_resource": "charging_resource",
+        "rule_compliance": "rule_rag",
+        "dispatch": "dispatcher",
+    }
+    agent_roles = {
+        "DispatcherAgent": "dispatcher",
+        "OrderPriorityAgent": "order_priority",
+        "RobotResourceAgent": "robot_resource",
+        "TrafficSafetyAgent": "traffic_safety",
+        "ChargingResourceAgent": "charging_resource",
+        "RuleRAGAgent": "rule_rag",
+        "JudgeAgent": "judge",
+        "ReportAgent": "report",
+    }
+    filtered = []
+    for opinion in opinions:
+        if not isinstance(opinion, dict):
+            continue
+        role = str(opinion.get("role") or "")
+        if not role:
+            role = agent_roles.get(str(opinion.get("agent_name") or ""), "")
+        if not role:
+            role = objective_roles.get(str(opinion.get("objective") or ""), "")
+        if role in enabled:
+            filtered.append(opinion)
+    return filtered

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from hmars.core.enums import RobotStatus, TaskStatus
+from hmars.core.enums import ChargerStatus, RobotStatus, TaskStatus
 from hmars.core.models import Conflict, SchedulePlan, WarehouseState
+from hmars.core.resource_capacity import capacity_for
 from hmars.simulation.schemas import RuntimeRobotState, RuntimeTaskState, SimulationFrame
 
 
@@ -13,37 +14,103 @@ class RuntimeStateBuilder:
     """Build runtime robot and task states."""
 
     def build_robot_states(self, state: WarehouseState, plan: SchedulePlan) -> list[RuntimeRobotState]:
-        """Build robot runtime states, preserving unassigned robots too."""
+        """Build robot states without marking future assignments active at t=0."""
 
-        task_by_robot = {assignment.robot_id: assignment.task_id for assignment in plan.assignments}
         return [
             RuntimeRobotState(
                 robot_id=robot.robot_id,
                 position=deepcopy(robot.position),
                 battery=robot.battery,
-                status=RobotStatus.BUSY if robot.robot_id in task_by_robot else robot.status,
-                current_task_id=task_by_robot.get(robot.robot_id),
+                status=(
+                    RobotStatus.IDLE
+                    if RobotStatus(robot.status) == RobotStatus.BUSY
+                    else robot.status
+                ),
+                current_task_id=None,
+                metadata={
+                    **deepcopy(robot.metadata),
+                    "initial_position": robot.position.model_dump(mode="json"),
+                },
             )
             for robot in state.robots
         ]
 
     def build_task_states(self, plan: SchedulePlan, state: WarehouseState | None = None) -> list[RuntimeTaskState]:
-        """Build task runtime states from plan assignments."""
+        """Build states for every planned task, including unassigned records."""
 
         orders = {order.order_id: order for order in state.orders} if state else {}
-        return [
-            RuntimeTaskState(
-                task_id=assignment.task_id,
-                order_id=assignment.order_id,
-                assigned_robot_id=assignment.robot_id,
-                status=TaskStatus.ASSIGNED,
-                phase="pending",
-                pickup_location=deepcopy(orders[assignment.order_id].pickup_location) if assignment.order_id in orders else None,
-                delivery_location=deepcopy(orders[assignment.order_id].delivery_location) if assignment.order_id in orders else None,
-                metadata={"deadline": orders[assignment.order_id].deadline} if assignment.order_id in orders else {},
-            )
+        assignments = {assignment.task_id: assignment for assignment in plan.assignments}
+        records = {record.task_id: record for record in plan.task_records}
+        ordered_ids = [record.task_id for record in plan.task_records]
+        ordered_ids.extend(
+            assignment.task_id
             for assignment in plan.assignments
-        ]
+            if assignment.task_id not in records
+        )
+        task_states: list[RuntimeTaskState] = []
+        for task_id in ordered_ids:
+            record = records.get(task_id)
+            assignment = assignments.get(task_id)
+            order_id = (
+                record.order_id
+                if record is not None
+                else assignment.order_id if assignment is not None else None
+            )
+            order = orders.get(str(order_id)) if order_id is not None else None
+            release_time = (
+                int(record.release_time)
+                if record is not None
+                else int(order.created_time) if order is not None else 0
+            )
+            assigned_robot = (
+                assignment.robot_id
+                if assignment is not None
+                else record.assigned_robot if record is not None else None
+            )
+            pickup = (
+                deepcopy(record.pickup)
+                if record is not None
+                else deepcopy(order.pickup_location) if order is not None else None
+            )
+            delivery = (
+                deepcopy(record.delivery)
+                if record is not None
+                else deepcopy(order.delivery_location) if order is not None else None
+            )
+            deadline = (
+                int(record.deadline)
+                if record is not None
+                else int(order.deadline) if order is not None else None
+            )
+            task_states.append(
+                RuntimeTaskState(
+                    task_id=task_id,
+                    order_id=order_id,
+                    assigned_robot_id=assigned_robot,
+                    status=TaskStatus.ASSIGNED if assigned_robot else TaskStatus.CREATED,
+                    phase="pending" if assigned_robot else "unassigned",
+                    pickup_location=pickup,
+                    delivery_location=delivery,
+                    release_time=release_time,
+                    metadata={
+                        "deadline": deadline,
+                        "release_time": release_time,
+                        "created_time": release_time,
+                        "wave_id": record.wave_id if record is not None else assignment.wave_id if assignment else None,
+                        "planned_start_time": (
+                            assignment.planned_start_time
+                            if assignment is not None
+                            else record.planned_start_time if record is not None else None
+                        ),
+                        "planned_end_time": (
+                            assignment.planned_end_time
+                            if assignment is not None
+                            else record.planned_end_time if record is not None else None
+                        ),
+                    },
+                )
+            )
+        return task_states
 
 
 class RuntimeStateStore:
@@ -54,6 +121,7 @@ class RuntimeStateStore:
         robot_states: list[RuntimeRobotState],
         task_states: list[RuntimeTaskState],
         active_plan: SchedulePlan | None = None,
+        warehouse_state: WarehouseState | None = None,
     ):
         """Create store."""
 
@@ -62,7 +130,84 @@ class RuntimeStateStore:
         self.current_time = 0
         self.active_plan = deepcopy(active_plan)
         self.reservations: dict[str, object] = {}
-        self.charger_state: dict[str, object] = {}
+        self.charger_state: dict[str, dict[str, object]] = {}
+        self.charging_episodes: list[dict[str, object]] = []
+        if warehouse_state is not None:
+            self.configure_chargers(warehouse_state)
+
+    def configure_chargers(self, state: WarehouseState) -> None:
+        """Register physical charging resources and their capacities."""
+
+        self.charger_state = {}
+        for charger in state.chargers:
+            location = (int(charger.position.x), int(charger.position.y))
+            self.charger_state[charger.charger_id] = {
+                "charger_id": charger.charger_id,
+                "position": location,
+                "capacity": capacity_for(
+                    state.warehouse_map.metadata,
+                    "charger",
+                    location,
+                    1,
+                ),
+                "occupants": set(
+                    [charger.occupied_by] if charger.occupied_by else []
+                ),
+                "external_occupied": ChargerStatus(charger.status) == ChargerStatus.OCCUPIED,
+                "blocked_until": None,
+            }
+
+    def charging_resources_at(self, position: tuple[int, int], time_step: int) -> list[dict[str, object]]:
+        """Return registered chargers at a position that are not externally blocked."""
+
+        result = []
+        for resource in self.charger_state.values():
+            if tuple(resource.get("position", ())) != tuple(position):
+                continue
+            blocked_until = resource.get("blocked_until")
+            externally_blocked = bool(resource.get("external_occupied"))
+            if blocked_until is not None and int(time_step) >= int(blocked_until):
+                resource["external_occupied"] = False
+                resource["blocked_until"] = None
+                externally_blocked = False
+            if not externally_blocked:
+                result.append(resource)
+        return result
+
+    def occupy_charger(self, charger_id: str, robot_id: str) -> bool:
+        """Occupy one charger slot if capacity remains."""
+
+        resource = self.charger_state.get(charger_id)
+        if resource is None or bool(resource.get("external_occupied")):
+            return False
+        occupants = resource.setdefault("occupants", set())
+        if not isinstance(occupants, set):
+            occupants = set(occupants)
+            resource["occupants"] = occupants
+        if robot_id in occupants:
+            return True
+        if len(occupants) >= int(resource.get("capacity", 1)):
+            return False
+        occupants.add(robot_id)
+        return True
+
+    def release_charger(self, robot_id: str) -> None:
+        """Release any charger slot held by a robot."""
+
+        for resource in self.charger_state.values():
+            occupants = resource.get("occupants")
+            if isinstance(occupants, set):
+                occupants.discard(robot_id)
+
+    def block_charger(self, charger_id: str, until_time: int | None = None) -> bool:
+        """Apply an external charger-occupied event."""
+
+        resource = self.charger_state.get(charger_id)
+        if resource is None:
+            return False
+        resource["external_occupied"] = True
+        resource["blocked_until"] = until_time
+        return True
 
     def apply_plan(
         self,
@@ -82,7 +227,6 @@ class RuntimeStateStore:
             if robot.status != RobotStatus.FAULT and robot.robot_id in scoped_robots:
                 robot.current_task_id = None
                 robot.current_path_index = 0
-                robot.completed_path_steps = 0
                 robot.blocked = False
                 robot.status = RobotStatus.IDLE
         first_assignment_by_robot = {}
@@ -148,6 +292,17 @@ class RuntimeStateStore:
 
         occupancy: dict[tuple[int, int], list[str]] = {}
         for robot in self.robots.values():
+            release_time = (
+                robot.metadata.get("terminal_resource_release_time")
+                if isinstance(robot.metadata, dict)
+                else None
+            )
+            if (
+                release_time is not None
+                and not robot.current_task_id
+                and time_step > int(release_time)
+            ):
+                continue
             key = (robot.position.x, robot.position.y)
             occupancy.setdefault(key, []).append(robot.robot_id)
         conflicts = [

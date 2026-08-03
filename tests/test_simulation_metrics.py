@@ -117,6 +117,8 @@ def test_simulation_metrics_use_one_execution_quality_contract() -> None:
         "late_task_count": 1,
         "total_lateness": 1,
         "average_lateness": 1.0,
+        "average_lateness_all_tasks": 1.0,
+        "average_lateness_late_tasks": 1.0,
         "max_lateness": 1,
         "deadline_satisfaction_normalized": 0.0,
     }
@@ -126,6 +128,8 @@ def test_simulation_metrics_use_one_execution_quality_contract() -> None:
         "robots_below_critical_threshold": 1,
         "energy_failure_count": 1,
         "charging_action_count": 1,
+        "planned_charging_action_count": 0,
+        "executed_charging_action_count": 0,
         "unserved_charging_request_count": 0,
         "warning_threshold": 30.0,
         "critical_threshold": 10.0,

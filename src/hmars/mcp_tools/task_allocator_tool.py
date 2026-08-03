@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from hmars.algorithms.task_allocator import TaskAllocationConfig, TaskAllocator, save_allocation_result
+from hmars.core.config import load_yaml_file
 from hmars.core.models import Robot, TaskWave, WarehouseMap
 from hmars.mcp_tools.base_tool import BaseTool
 
@@ -23,7 +24,10 @@ class TaskAllocatorTool(BaseTool):
         robots = [Robot(**item) for item in payload.get("robots", [])]
         warehouse_map = WarehouseMap(**payload["warehouse_map"])
         strategies = payload.get("strategies")
-        config_values: dict[str, Any] = {}
+        algorithm_config = load_yaml_file("configs/algorithm_config.yaml")
+        config_values: dict[str, Any] = {
+            "enable_ortools": bool(algorithm_config.get("enable_ortools", True))
+        }
         if strategies:
             config_values["strategies"] = strategies
         if payload.get("max_tasks_per_robot") is not None:
@@ -34,6 +38,15 @@ class TaskAllocatorTool(BaseTool):
             config_values["global_load_penalty"] = max(0.0, float(payload["global_load_penalty"]))
         if payload.get("local_load_penalty") is not None:
             config_values["local_load_penalty"] = max(0.0, float(payload["local_load_penalty"]))
+        if payload.get("strict_solver") is not None:
+            config_values["strict_solver"] = bool(payload["strict_solver"])
+        if payload.get("enable_ortools") is not None:
+            config_values["enable_ortools"] = bool(payload["enable_ortools"])
+        if payload.get("ortools_max_solve_seconds") is not None:
+            config_values["ortools_max_solve_seconds"] = max(
+                0.1,
+                float(payload["ortools_max_solve_seconds"]),
+            )
         config = TaskAllocationConfig(**config_values)
         allocator = TaskAllocator(config)
         plans = allocator.allocate_waves(waves, robots, warehouse_map)

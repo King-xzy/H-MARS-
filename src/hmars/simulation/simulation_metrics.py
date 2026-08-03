@@ -40,11 +40,15 @@ class SimulationMetricsCalculator:
         batteries = [float(robot.battery) for robot in robot_states]
         all_robot_states = [robot for frame in frames for robot in frame.robot_states]
         all_batteries = [float(robot.battery) for robot in all_robot_states]
-        total_distance = sum(robot.completed_path_steps for robot in robot_states)
+        total_distance = sum(int(robot.completed_path_steps) for robot in robot_states)
+        total_wait_steps = sum(int(robot.completed_wait_steps) for robot in robot_states)
+        movement_energy = sum(float(robot.movement_energy_consumed) for robot in robot_states)
+        idle_energy = sum(float(robot.idle_energy_consumed) for robot in robot_states)
+        charging_energy = sum(float(robot.charging_energy_received) for robot in robot_states)
         minimum_battery = min(all_batteries) if all_batteries else 0.0
         task_metrics = self._task_metrics(task_states, initial_plan)
         deadline_metrics = self._deadline_metrics(task_states, last.time_step if last else 0)
-        energy_metrics = self._energy_metrics(frames, replan_results)
+        energy_metrics = self._energy_metrics(frames, initial_plan, replan_results)
         applied_replan_count = sum(
             1 for result in replan_results if _is_applied_replan(result)
         )
@@ -67,6 +71,11 @@ class SimulationMetricsCalculator:
             "max_robot_battery": max(batteries) if batteries else 0.0,
             "total_distance_executed": total_distance,
             "total_execution_distance": total_distance,
+            "completed_movement_edges": total_distance,
+            "completed_wait_steps": total_wait_steps,
+            "movement_energy_consumed": round(movement_energy, 6),
+            "idle_energy_consumed": round(idle_energy, 6),
+            "charging_energy_received": round(charging_energy, 6),
             "idle_robot_count": sum(1 for robot in robot_states if robot.status == RobotStatus.IDLE),
             "active_robot_count": sum(1 for robot in robot_states if robot.status == RobotStatus.BUSY),
             "deadline_delay": deadline_metrics["total_lateness"],
@@ -112,6 +121,7 @@ class SimulationMetricsCalculator:
         }
         unassigned_ids = (planned_ids - assigned_plan_ids) | runtime_unassigned_ids
         inserted_ids = simulated_ids - planned_ids
+        evaluation_ids = planned_ids | simulated_ids
         return {
             "planned_tasks": len(planned_ids),
             "simulated_tasks": len(simulated_ids),
@@ -119,7 +129,10 @@ class SimulationMetricsCalculator:
             "failed_tasks": len(failed_ids),
             "unassigned_tasks": len(unassigned_ids),
             "inserted_runtime_tasks": len(inserted_ids),
-            "completion_rate": round(len(completed_ids) / max(len(simulated_ids), 1), 4),
+            "completion_rate": round(
+                len(completed_ids & evaluation_ids) / max(len(evaluation_ids), 1),
+                4,
+            ),
         }
 
     @staticmethod
@@ -149,13 +162,19 @@ class SimulationMetricsCalculator:
         late_values = [value for value in lateness_values if value > 0]
         total_lateness = sum(late_values)
         total = len(task_states)
+        average_all_tasks = round(total_lateness / max(total, 1), 4)
+        average_late_tasks = round(total_lateness / max(len(late_values), 1), 4)
         return {
             "total_task_count": total,
             "completed_task_count": completed,
             "on_time_task_count": on_time,
             "late_task_count": len(late_values),
             "total_lateness": total_lateness,
-            "average_lateness": round(total_lateness / max(len(late_values), 1), 4),
+            # Backwards-compatible field.  Explicit fields below remove the
+            # historical ambiguity between all-task and late-task means.
+            "average_lateness": average_late_tasks,
+            "average_lateness_all_tasks": average_all_tasks,
+            "average_lateness_late_tasks": average_late_tasks,
             "max_lateness": max(late_values, default=0),
             "deadline_satisfaction_normalized": round(on_time / max(total, 1), 4),
         }
@@ -163,6 +182,7 @@ class SimulationMetricsCalculator:
     def _energy_metrics(
         self,
         frames: list[SimulationFrame],
+        initial_plan: SchedulePlan,
         replan_results: list[ReplanResult],
     ) -> dict[str, Any]:
         all_states = [robot for frame in frames for robot in frame.robot_states]
@@ -180,20 +200,51 @@ class SimulationMetricsCalculator:
         failed_robots = {
             robot.robot_id
             for robot in all_states
-            if robot.fault_reason == "battery_depleted"
+            if str(robot.fault_reason or "").startswith("battery_depleted")
         }
-        charging_actions = _count_charging_episodes(frames)
-        unserved_charging = sum(
+        charging_actions = max(
+            _count_charging_episodes(frames),
+            sum(
+                int(robot.charging_episode_count)
+                for robot in (frames[-1].robot_states if frames else [])
+            ),
+        )
+        failed_charging_replans = sum(
             1
             for result in replan_results
             if not result.success and _is_charging_related_replan(result)
         )
+        planned_charging_actions = sum(
+            len(schedule.charging_actions)
+            for schedule in initial_plan.robot_schedules
+        )
+        outcomes = {
+            action_id: outcome
+            for robot in (frames[-1].robot_states if frames else [])
+            for action_id, outcome in (
+                robot.metadata.get("charging_action_outcomes", {}).items()
+                if isinstance(robot.metadata, dict)
+                and isinstance(robot.metadata.get("charging_action_outcomes"), dict)
+                else []
+            )
+        }
+        executed_action_count = sum(
+            isinstance(outcome, dict) and outcome.get("status") == "executed"
+            for outcome in outcomes.values()
+        )
+        unserved_planned_actions = max(
+            0,
+            planned_charging_actions - executed_action_count,
+        )
+        unserved_charging = failed_charging_replans + unserved_planned_actions
         return {
             "minimum_battery": minimum_battery,
             "robots_below_warning_threshold": len(warning_robots),
             "robots_below_critical_threshold": len(critical_robots),
             "energy_failure_count": len(failed_robots),
             "charging_action_count": charging_actions,
+            "planned_charging_action_count": planned_charging_actions,
+            "executed_charging_action_count": executed_action_count,
             "unserved_charging_request_count": unserved_charging,
             "warning_threshold": self.battery_warning_threshold,
             "critical_threshold": self.battery_critical_threshold,

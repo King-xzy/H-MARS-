@@ -57,7 +57,16 @@ class JudgeContextBuilder:
         }
         candidate_summary = self._candidate_summary(state, candidate_evaluations)
         agent_votes = self._agent_votes(state)
-        debate_arguments = self._debate_arguments(state.get("a2a_debate", {}))
+        debate = (
+            state.get("a2a_debate", {})
+            if isinstance(state.get("a2a_debate"), dict)
+            else {}
+        )
+        debate_arguments = (
+            self._debate_arguments(debate)
+            if debate.get("judge_consumption_enabled", True)
+            else []
+        )
         optimization_history = self._optimization_history(state.get("optimization_trace", {}))
         variables = {
             "best_plan": self._plan_summary(best_plan),
@@ -92,7 +101,10 @@ class JudgeContextBuilder:
             "plan_id": plan.get("plan_id"),
             "strategy_name": plan.get("strategy_name"),
             "total_score": plan.get("total_score"),
-            "feasible": metrics.get("hard_constraint_feasible", True),
+            "feasible": (
+                metrics.get("hard_constraint_feasible") is True
+                and _is_zero_number(metrics.get("hard_violation_count"))
+            ),
             "metrics": _pick(metrics, PLAN_METRICS),
             "violations": _compact_list(plan.get("violations", []), 8, 240),
         }
@@ -259,3 +271,10 @@ def _directive_summary(value: Any) -> list[dict[str, Any]]:
 
 def _json_chars(value: Any) -> int:
     return len(json.dumps(to_jsonable(value), ensure_ascii=False, default=str, separators=(",", ":")))
+
+
+def _is_zero_number(value: Any) -> bool:
+    try:
+        return value is not None and float(value) == 0
+    except (TypeError, ValueError):
+        return False

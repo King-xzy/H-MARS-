@@ -36,6 +36,9 @@ class EventHandler:
                     else:
                         metadata["fault_context"] = "idle_or_non_task_robot_fault"
                     runtime_store.update_robot(robot)
+                    metadata["state_changed"] = True
+                else:
+                    metadata["state_changed"] = False
             elif event.event_type == EventType.BATTERY_DROP:
                 robot = runtime_store.get_robot(str(event.target_id))
                 if robot:
@@ -45,22 +48,45 @@ class EventHandler:
                     if robot.battery < 15:
                         robot.blocked = True
                     runtime_store.update_robot(robot)
+                    metadata["state_changed"] = True
+                else:
+                    metadata["state_changed"] = False
             elif event.event_type == EventType.AISLE_BLOCKED:
                 blocked_positions = event.payload.get("blocked_cells", event.payload.get("blocked_position", []))
-                affected_paths = self._assignments_cross_blocked(plan, blocked_positions)
+                affected_paths = self._assignments_cross_blocked(
+                    plan,
+                    blocked_positions,
+                    current_time=event.trigger_time,
+                )
                 metadata["paths_affected"] = sorted({item[0] for item in affected_paths})
                 metadata["tasks_affected"] = sorted({item[1] for item in affected_paths})
                 affected_robots.extend(metadata["paths_affected"])
                 affected_tasks.extend(metadata["tasks_affected"])
+                metadata["state_changed"] = bool(affected_paths)
             elif event.event_type == EventType.URGENT_ORDER_INSERTED:
-                affected_tasks.append(str(event.target_id or "urgent_order"))
+                # Materialization belongs to SimulationService because it must
+                # validate item, shelf, event subtype, and facility semantics.
+                # The handler alone must not claim that an order was inserted.
+                metadata["state_changed"] = False
+                metadata["materialization_required"] = True
             elif event.event_type == EventType.CHARGER_OCCUPIED:
                 metadata["charger_id"] = event.target_id
+                duration = event.payload.get("duration")
+                until_time = (
+                    event.trigger_time + max(1, int(duration))
+                    if duration is not None
+                    else None
+                )
+                metadata["state_changed"] = runtime_store.block_charger(
+                    str(event.target_id),
+                    until_time,
+                )
+                metadata["occupied_until"] = until_time
             return EventInjectionResult(
                 event_id=event.event_id,
                 event_type=event.event_type,
                 trigger_time=event.trigger_time,
-                applied=True,
+                applied=bool(metadata.get("state_changed", True)),
                 affected_robot_ids=affected_robots,
                 affected_task_ids=affected_tasks,
                 description=event.description,
@@ -79,8 +105,16 @@ class EventHandler:
     def should_trigger_replan(self, event: SimulationEvent, result: EventInjectionResult) -> ReplanTrigger | None:
         """Return replan trigger for events that require replanning."""
 
-        if event.event_type in {EventType.ROBOT_FAULT, EventType.URGENT_ORDER_INSERTED}:
-            severity = "critical" if event.event_type == EventType.ROBOT_FAULT else "high"
+        if not result.applied:
+            return None
+        if event.event_type == EventType.ROBOT_FAULT:
+            severity = "critical"
+        elif (
+            event.event_type == EventType.URGENT_ORDER_INSERTED
+            and result.affected_task_ids
+            and result.metadata.get("runtime_task_id")
+        ):
+            severity = "high"
         elif event.event_type == EventType.AISLE_BLOCKED and result.metadata.get("paths_affected"):
             severity = "high"
         elif event.event_type == EventType.BATTERY_DROP and result.affected_robot_ids:
@@ -100,12 +134,31 @@ class EventHandler:
             metadata=result.metadata,
         )
 
-    def _paths_cross_blocked(self, plan: SchedulePlan, blocked_positions) -> list[str]:
+    def _paths_cross_blocked(
+        self,
+        plan: SchedulePlan,
+        blocked_positions,
+        current_time: int = 0,
+    ) -> list[str]:
         """Compatibility wrapper returning robots whose planned path is blocked."""
 
-        return sorted({item[0] for item in self._assignments_cross_blocked(plan, blocked_positions)})
+        return sorted(
+            {
+                item[0]
+                for item in self._assignments_cross_blocked(
+                    plan,
+                    blocked_positions,
+                    current_time=current_time,
+                )
+            }
+        )
 
-    def _assignments_cross_blocked(self, plan: SchedulePlan, blocked_positions) -> list[tuple[str, str]]:
+    def _assignments_cross_blocked(
+        self,
+        plan: SchedulePlan,
+        blocked_positions,
+        current_time: int = 0,
+    ) -> list[tuple[str, str]]:
         blocked = set()
         for item in blocked_positions if isinstance(blocked_positions, list) else [blocked_positions]:
             if isinstance(item, dict):
@@ -114,6 +167,9 @@ class EventHandler:
         for assignment in plan.assignments:
             if not assignment.path:
                 continue
-            if any((step.position.x, step.position.y) in blocked for step in assignment.path.path):
+            if any(
+                step.t >= current_time and (step.position.x, step.position.y) in blocked
+                for step in assignment.path.path
+            ):
                 affected.append((assignment.robot_id, assignment.task_id))
         return affected

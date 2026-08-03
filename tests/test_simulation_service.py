@@ -46,3 +46,24 @@ def test_simulation_records_skipped_replan_when_limit_reached() -> None:
     assert result.replan_results
     assert result.replan_results[0].skipped is True
     assert result.replan_results[0].skipped_reason == "max_replans_reached"
+
+
+def test_simulation_records_selected_replan_policy() -> None:
+    state = WarehouseRepository("data/sample").load_state()
+    wes = WESService(current_time=0).run(state)
+    plan = TaskAllocator().allocate_waves(
+        wes["waves"], state.robots, state.warehouse_map
+    )[0]
+    plan = PathPlanningService().plan_multiple(
+        [plan], state.robots, wes["tasks"], state.warehouse_map
+    )[0]
+
+    result = SimulationService(
+        SimulationConfig(
+            end_time=2,
+            enable_event_injection=False,
+            replan_policy="global",
+        )
+    ).run(state, plan)
+
+    assert result.metrics["replan_policy"] == "global"

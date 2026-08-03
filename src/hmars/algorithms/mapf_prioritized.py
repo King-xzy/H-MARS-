@@ -13,12 +13,23 @@ from hmars.core.models import Robot, ScheduleAssignment, SchedulePlan, Task, War
 class PrioritizedMAPFPlanner:
     """Plan paths sequentially by task priority and reserve each path."""
 
-    def __init__(self, warehouse_map: WarehouseMap, max_time: int = 200, allow_wait: bool = True):
+    def __init__(
+        self,
+        warehouse_map: WarehouseMap,
+        max_time: int = 200,
+        allow_wait: bool = True,
+        reservation_table: ReservationTable | None = None,
+        robot_available_time: dict[str, int] | None = None,
+        start_time_floor: int = 0,
+    ):
         """Create a prioritized MAPF planner."""
 
         self.warehouse_map = warehouse_map
         self.max_time = max_time
         self.allow_wait = allow_wait
+        self.initial_reservation_table = reservation_table.clone() if reservation_table is not None else None
+        self.initial_robot_available_time = dict(robot_available_time or {})
+        self.start_time_floor = max(0, int(start_time_floor))
 
     def plan_for_assignments(
         self,
@@ -31,8 +42,18 @@ class PrioritizedMAPFPlanner:
         planned_plan = deepcopy(plan)
         robots_by_id = {robot.robot_id: deepcopy(robot) for robot in robots}
         tasks_by_id = {task.task_id: task for task in tasks}
-        robot_available_time = {robot.robot_id: 0 for robot in robots}
-        reservation_table = ReservationTable()
+        robot_available_time = {
+            robot.robot_id: max(
+                self.start_time_floor,
+                int(self.initial_robot_available_time.get(robot.robot_id, self.start_time_floor)),
+            )
+            for robot in robots
+        }
+        reservation_table = (
+            self.initial_reservation_table.clone()
+            if self.initial_reservation_table is not None
+            else ReservationTable()
+        )
         planned_count = 0
         failed_count = 0
         total_distance = 0.0
@@ -69,7 +90,12 @@ class PrioritizedMAPFPlanner:
             assignment.planned_end_time = robot_path.path[-1].t if robot_path.path else start_time
             reservation_table.reserve_path(robot_path)
             robot.position = deepcopy(task.delivery_location)
-            robot_available_time[robot.robot_id] = assignment.planned_end_time
+            # The final path step belongs to the finishing assignment.  Starting
+            # the next task at the same timestamp creates two executable
+            # assignments for one robot and lets the execution loop overwrite
+            # state according to list order.  The one-tick hand-off keeps the
+            # robot calendar unambiguous while preserving spatial continuity.
+            robot_available_time[robot.robot_id] = assignment.planned_end_time + 1
             planned_count += 1
             total_distance += robot_path.distance
             max_path_time = max(max_path_time, robot_path.estimated_time)

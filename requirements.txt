@@ -1,7 +1,7 @@
 pydantic
 pydantic-settings
-pandas
-numpy
+pandas>=2.3,<3
+numpy>=2.2,<2.5
 pyyaml
 pytest
 python-dotenv
@@ -14,3 +14,5 @@ uvicorn
 httpx
 streamlit
 plotly
+ortools>=9.15,<9.16
+numexpr>=2.14,<3

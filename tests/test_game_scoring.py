@@ -1,6 +1,10 @@
 """Tests for game scoring."""
 
+from dataclasses import asdict
+
 from hmars.algorithms.game_scoring import GameScoreBreakdown, GameScoring
+from hmars.algorithms.game_scoring import GameScoringConfig
+from hmars.monitoring.research_campaign import hash_json
 from conftest import make_game_test_plan
 
 
@@ -20,3 +24,12 @@ def test_game_scoring_components_and_plan_application() -> None:
     assert risky_energy.energy_safety_score < safe_score.energy_safety_score
     assert "game_total_score" in updated.metrics
     assert updated.metrics["canonical_score"] == updated.metrics["game_total_score"]
+    assert updated.metrics["game_scoring_weights"] == asdict(GameScoringConfig())
+    assert updated.metrics["evaluation_weight_hash"] == hash_json(
+        asdict(GameScoringConfig())
+    )
+    assert (
+        updated.metrics["game_scoring_evidence_schema_version"]
+        == "game_scoring_evidence_v2"
+    )
+    assert updated.metrics["game_scoring_evidence_schema_hash"]

@@ -19,7 +19,13 @@ class RuntimeRobotState(HmarsBaseModel):
     status: RobotStatus
     current_task_id: str | None = None
     current_path_index: int = 0
+    # Cumulative executed movement edges across all tasks and replans.
     completed_path_steps: int = 0
+    completed_wait_steps: int = 0
+    movement_energy_consumed: float = 0.0
+    idle_energy_consumed: float = 0.0
+    charging_energy_received: float = 0.0
+    charging_episode_count: int = 0
     blocked: bool = False
     fault_reason: str | None = None
     task_phase: str = "idle"
@@ -38,6 +44,7 @@ class RuntimeTaskState(HmarsBaseModel):
     delivery_done: bool = False
     start_time: int | None = None
     finish_time: int | None = None
+    release_time: int = 0
     delay: int = 0
     phase: str = "pending"
     pickup_location: Position | None = None
@@ -95,6 +102,7 @@ class SimulationRunResult(HmarsBaseModel):
     injected_events: list[EventInjectionResult]
     replan_triggers: list[ReplanTrigger]
     replan_results: list[ReplanResult]
+    event_exposures: list[dict[str, Any]] = Field(default_factory=list)
     completed_tasks: list[str]
     failed_tasks: list[str]
     metrics: dict[str, Any]

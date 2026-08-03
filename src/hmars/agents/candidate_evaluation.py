@@ -25,7 +25,11 @@ def evaluate_candidate_plans(candidates: list[dict[str, Any]], objective: str) -
         metrics = plan.get("metrics", {}) if isinstance(plan.get("metrics"), dict) else {}
         objective_score = _first(metrics, OBJECTIVE_METRICS.get(objective, OBJECTIVE_METRICS["dispatch"]))
         base_score = _first(metrics, ("canonical_score", "game_total_score"), plan.get("total_score", 0))
-        feasible = bool(metrics.get("hard_constraint_feasible", True)) and _num(metrics.get("hard_violation_count")) <= 0
+        feasible = (
+            metrics.get("hard_constraint_feasible") is True
+            and "hard_violation_count" in metrics
+            and _is_zero_number(metrics.get("hard_violation_count"))
+        )
         combined = (objective_score * 0.72) + (base_score * 0.28)
         if not feasible:
             combined -= 1.0
@@ -186,3 +190,10 @@ def _first(metrics: dict[str, Any], keys: tuple[str, ...], fallback: Any = 0.0) 
 def _num(value: Any, default: float = 0.0) -> float:
     try: return default if value is None else float(value)
     except (TypeError, ValueError): return default
+
+
+def _is_zero_number(value: Any) -> bool:
+    try:
+        return value is not None and float(value) == 0
+    except (TypeError, ValueError):
+        return False

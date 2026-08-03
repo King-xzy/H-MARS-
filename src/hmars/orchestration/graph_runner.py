@@ -21,6 +21,10 @@ from hmars.mcp_tools.tool_chain import ToolChainRunner
 from hmars.mcp_tools.tool_registry import create_default_registry
 from hmars.orchestration.graph_state import create_initial_state
 from hmars.orchestration.graph_trace import save_graph_trace
+from hmars.orchestration.experiment_treatment import (
+    ExperimentAblatedAgent,
+    normalize_experiment_treatment,
+)
 from hmars.orchestration.langgraph_workflow import compile_hmars_graph
 from hmars.orchestration.optimization_coordinator import OptimizationCoordinator
 from hmars.rag.serialization import to_jsonable
@@ -41,6 +45,7 @@ class HMARSLangGraphRunner:
         llm_fallback: bool = True,
         lifecycle_callback: Callable[[str, dict[str, Any] | None], None] | None = None,
         run_id: str | None = None,
+        experiment_treatment: dict[str, Any] | str | None = None,
     ):
         """Create runner."""
 
@@ -54,6 +59,7 @@ class HMARSLangGraphRunner:
         self.llm_fallback = llm_fallback
         self.lifecycle_callback = lifecycle_callback
         self.run_id = run_id
+        self.experiment_treatment = experiment_treatment
 
     def run(self) -> dict[str, Any]:
         """Execute compiled LangGraph and save traces."""
@@ -73,6 +79,7 @@ class HMARSLangGraphRunner:
             token_budgets=runtime.agent_token_budgets,
         )
         tool_chain = ToolChainRunner(registry, lifecycle_callback=self.lifecycle_callback)
+        treatment = normalize_experiment_treatment(self.experiment_treatment)
         agents = {
             "dispatcher": DispatcherAgent(llm_service, registry, tool_chain, message_bus),
             "order_priority": OrderPriorityAgent(llm_service, message_bus),
@@ -90,9 +97,36 @@ class HMARSLangGraphRunner:
             "judge": JudgeAgent(llm_service, message_bus),
             "report": ReportAgent(llm_service, message_bus),
         }
+        if treatment is not None and treatment.strict_role_ablation:
+            enabled_roles = set(treatment.enabled_agent_roles)
+            role_bindings = {
+                "order_priority": ("OrderPriorityAgent", "order_priority"),
+                "robot_resource": ("RobotResourceAgent", "robot_resource"),
+                "traffic_safety": ("TrafficSafetyAgent", "traffic_safety"),
+                "charging_resource": ("ChargingResourceAgent", "charging_resource"),
+                "rule_rag": ("RuleRAGAgent", "rule_rag"),
+                "judge": ("JudgeAgent", "judge"),
+                "report": ("ReportAgent", "report"),
+            }
+            for key, (agent_name, role) in role_bindings.items():
+                if role not in enabled_roles:
+                    agents[key] = ExperimentAblatedAgent(agent_name, role)
         graph = compile_hmars_graph(agents)
         state = create_initial_state(self.data_dir, self.user_goal, run_id=self.run_id)
         state["simulation_feedback"] = self.simulation_feedback
+        if treatment is not None:
+            state["metadata"].update(
+                {
+                    "experiment_treatment": treatment.model_dump(mode="json"),
+                    "strict_role_ablation": treatment.strict_role_ablation,
+                    "configured_enabled_agent_roles": list(
+                        treatment.enabled_agent_roles
+                    ),
+                    "configured_ablated_agent_roles": list(
+                        treatment.ablated_agent_roles
+                    ),
+                }
+            )
         run_id = str(state["run_id"])
         state["metadata"].update(
             {
@@ -119,6 +153,24 @@ class HMARSLangGraphRunner:
         final_state = graph.invoke(state)
         final_state["a2a_messages"] = to_jsonable(message_bus.get_messages())
         final_state["llm_traces"] = to_jsonable(llm_service.trace_logger.get_records())
+        if treatment is not None:
+            observed_llm_agents = sorted(
+                {
+                    str(item.get("metadata", {}).get("agent_name"))
+                    for item in final_state["llm_traces"]
+                    if isinstance(item, dict)
+                    and isinstance(item.get("metadata"), dict)
+                    and item["metadata"].get("agent_name")
+                }
+            )
+            final_state["metadata"]["observed_llm_agent_names"] = observed_llm_agents
+            final_state["metadata"]["observed_opinion_roles"] = sorted(
+                {
+                    str(item.get("role"))
+                    for item in final_state.get("a2a_opinions", [])
+                    if isinstance(item, dict) and item.get("role")
+                }
+            )
         agent_sources = self._complete_agent_sources(final_state)
         if mock_fallback:
             agent_sources = {

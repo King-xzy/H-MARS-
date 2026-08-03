@@ -38,7 +38,11 @@
 
 ## 10. URGENT_ORDER_INSERTED
 
-记录紧急订单插入，并触发 high replan。
+紧急事件必须先由 SimulationService 校验库存、货架、事件 subtype 和目标设施，
+物化为 RuntimeTaskState 后才允许触发 high replan。默认 subtype 为
+`workstation_handoff`，任务语义与 WES 一致：货架取货后由 AMR 运送到工作站；
+固定自动化负责最终交付。若采用 `direct_delivery`，事件必须显式声明 subtype
+与合法 delivery point，不能将两种业务语义混用。
 
 ## 11. CHARGER_OCCUPIED
 
@@ -71,3 +75,10 @@ FastAPI 可直接调用 SimulationService，返回 SimulationRunResult JSON 给�
 ## 18. 接入后续 Streamlit 可视化
 
 Streamlit 可读取 SimulationFrame timeline，绘制机器人轨迹、事件时间线、重规划点和任务状态变化。
+
+## 19. 事件预注册与无效事件
+
+研究数据集在规划前固定事件时间、目标、选择算法和 seed。规划链只接收删除
+`events` 后的状态视图；完整事件仅在仿真时按 `trigger_time` 注入。通道阻塞若
+没有命中任何未来路径，仍保留 event exposure，并明确标记为 ineffective，
+不会为了提高重规划成功率而事后改选位置。

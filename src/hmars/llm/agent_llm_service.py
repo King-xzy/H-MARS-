@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from typing import Any
 
@@ -151,7 +153,11 @@ class AgentLLMService:
     ) -> LLMResponse:
         """Render and run a prompt, recording a trace."""
 
-        metadata = metadata or {}
+        metadata = {
+            **(metadata or {}),
+            "context_hash": _stable_hash(to_jsonable(variables)),
+            "trace_hash_algorithm": "sha256",
+        }
         try:
             messages = self.prompt_manager.render(prompt_name, variables)
             request = self._build_request(prompt_name, messages, response_format, metadata, retry_count=0)
@@ -239,6 +245,16 @@ class AgentLLMService:
         request_metadata = {
             "prompt_name": prompt_name,
             **metadata,
+            "prompt_hash": _stable_hash(
+                [
+                    {
+                        "role": message.role,
+                        "name": message.name,
+                        "content": message.content,
+                    }
+                    for message in messages
+                ]
+            ),
             "retry_count": retry_count,
             "retry_strategy": retry_strategy,
             "retry_reason": retry_reason,
@@ -331,6 +347,19 @@ def _compact(value: Any, max_chars: int = 4000) -> str:
     return text if len(text) <= max_chars else text[:max_chars] + "...<truncated>"
 
 
+def _stable_hash(value: Any) -> str:
+    """Return a deterministic SHA-256 digest without persisting prompt contents."""
+
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _force_non_empty_messages(messages: list[LLMMessage]) -> list[LLMMessage]:
     """Append a non-empty-output instruction to the existing prompt."""
 
@@ -399,6 +428,9 @@ def _stable_run_prompt(
     metadata.update({
         "execution_mode": self.execution_mode,
         "timeout_seconds": getattr(self.client, "timeout", None),
+        "context_hash": _stable_hash(to_jsonable(sanitized)),
+        "context_original_hash": _stable_hash(to_jsonable(variables)),
+        "trace_hash_algorithm": "sha256",
     })
     request: LLMRequest | None = None
     try:

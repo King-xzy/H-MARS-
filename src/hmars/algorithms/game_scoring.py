@@ -4,10 +4,15 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
 from statistics import pstdev
 from typing import Any
 
-from hmars.core.models import SchedulePlan, Task
+from hmars.core.models import SchedulePlan
+
+
+GAME_SCORING_EVIDENCE_SCHEMA_VERSION = "game_scoring_evidence_v2"
 
 
 @dataclass(frozen=True)
@@ -61,14 +66,29 @@ class GameScoring:
         """Score one SchedulePlan using normalized objectives and penalties."""
 
         context = context or {}
-        tasks_by_id = {task.task_id: task for task in context.get("tasks", [])}
-        order_score = self._order_fulfillment_score(plan)
-        deadline_score = self._deadline_satisfaction_score(plan, tasks_by_id)
+        task_evidence, authoritative_task_count = self._authoritative_task_evidence(
+            plan,
+            context.get("tasks", []),
+        )
+        order_raw = self._order_fulfillment_evidence(
+            plan,
+            task_evidence,
+            authoritative_task_count,
+        )
+        deadline_raw = self._deadline_satisfaction_evidence(
+            task_evidence,
+            authoritative_task_count,
+        )
+        charging_raw = self._charging_efficiency_evidence(plan)
+        balance_raw = self._load_balance_evidence(plan)
+
+        order_score = self._order_fulfillment_score(order_raw)
+        deadline_score = self._deadline_satisfaction_score(deadline_raw)
         path_score = self._path_efficiency_score(plan)
         traffic_score = self._traffic_safety_score(plan)
         energy_score = self._energy_safety_score(plan)
-        charging_score = self._charging_efficiency_score(plan)
-        balance_score = self._load_balance_score(plan)
+        charging_score = self._charging_efficiency_score(charging_raw)
+        balance_score = self._load_balance_score(balance_raw)
         rule_score = self._rule_compliance_score(plan)
         replan_penalty = self._replan_risk_penalty(plan)
         violation_penalty = self._violation_penalty(plan)
@@ -100,9 +120,19 @@ class GameScoring:
             for name in values
         }
         total = round(_clamp(sum(weighted.values())), 4)
+        raw_values = {
+            "order_fulfillment": order_raw,
+            "deadline_satisfaction": deadline_raw,
+            "path_efficiency": self._raw_objective_value("path_efficiency", plan),
+            "traffic_safety": self._raw_objective_value("traffic_safety", plan),
+            "energy_safety": self._raw_objective_value("energy_safety", plan),
+            "charging_efficiency": charging_raw,
+            "load_balance": balance_raw,
+            "rule_compliance": self._raw_objective_value("rule_compliance", plan),
+        }
         objective_details = {
             name: {
-                "raw_value": self._raw_objective_value(name, plan, tasks_by_id),
+                "raw_value": raw_values[name],
                 "normalized_value": round(values[name], 4),
                 "weight": round(normalized_weights[name], 4),
                 "weighted_score": round(weighted[name], 4),
@@ -149,30 +179,10 @@ class GameScoring:
         self,
         name: str,
         plan: SchedulePlan,
-        tasks_by_id: dict[str, Task],
     ) -> dict[str, Any]:
         """Return auditable, unnormalized evidence for one objective."""
 
         assignment_count = len(plan.assignments)
-        if name == "order_fulfillment":
-            return {
-                "assigned": _metric(plan, "assigned_task_count", assignment_count),
-                "unassigned": _metric(plan, "unassigned_task_count", 0),
-                "path_planned": _metric(plan, "path_planned_count", assignment_count),
-                "path_failed": _metric(plan, "path_failed_count", 0),
-            }
-        if name == "deadline_satisfaction":
-            delays = []
-            for assignment in plan.assignments:
-                task = tasks_by_id.get(assignment.task_id)
-                if task is None or assignment.planned_end_time is None:
-                    continue
-                delays.append(max(0, assignment.planned_end_time - task.deadline))
-            return {
-                "evaluated": len(delays),
-                "on_time": sum(delay == 0 for delay in delays),
-                "average_delay": round(sum(delays) / len(delays), 4) if delays else 0.0,
-            }
         if name == "path_efficiency":
             return {
                 "total_distance": _metric(plan, "total_path_distance", 0),
@@ -192,18 +202,6 @@ class GameScoring:
                 "critical_robots": _metric(plan, "energy_critical_robot_count", 0),
                 "risk": _metric(plan, "energy_risk_score", 0),
             }
-        if name == "charging_efficiency":
-            return {
-                "decisions": _metric(plan, "charging_decision_count", 0),
-                "queued": _metric(plan, "queue_for_charging_count", 0),
-                "opportunity": _metric(plan, "opportunity_charge_count", 0),
-                "available_chargers": _metric(plan, "charger_available_count", 0),
-            }
-        if name == "load_balance":
-            counts: dict[str, int] = {}
-            for assignment in plan.assignments:
-                counts[assignment.robot_id] = counts.get(assignment.robot_id, 0) + 1
-            return {"task_count_by_robot": counts}
         return {
             "violations": _metric(plan, "rule_violation_count", 0),
             "critical_violations": _metric(plan, "rule_critical_violation_count", 0),
@@ -214,6 +212,15 @@ class GameScoring:
 
         updated = deepcopy(plan)
         canonical_score = self._canonical_score(score.objective_details)
+        observed_weights = asdict(self.config)
+        evaluation_weight_hash = _hash_json(observed_weights)
+        evidence_schema = {
+            "schema_version": GAME_SCORING_EVIDENCE_SCHEMA_VERSION,
+            "objective_semantics_version": "authoritative_task_universe_v2",
+            "objective_names": sorted(score.objective_details),
+            "weight_fields": sorted(observed_weights),
+            "canonical_score_source": "game_objective_details.normalized_value",
+        }
         # Before this stage total_score is the allocator's unbounded utility.
         # After GameScoring it must represent the public, normalized plan score.
         updated.total_score = score.total_score
@@ -223,7 +230,16 @@ class GameScoring:
                 "canonical_score": canonical_score,
                 "game_score_breakdown": asdict(score),
                 "game_objective_details": score.objective_details,
-                "game_scoring_weights": asdict(self.config),
+                "game_scoring_weights": observed_weights,
+                # These two hashes are persisted with the scored plan so a
+                # research campaign can verify the *observed* evaluator.  The
+                # runner must never substitute its preregistered expected hash
+                # when this evidence is absent.
+                "evaluation_weight_hash": evaluation_weight_hash,
+                "game_scoring_evidence_schema_version": (
+                    GAME_SCORING_EVIDENCE_SCHEMA_VERSION
+                ),
+                "game_scoring_evidence_schema_hash": _hash_json(evidence_schema),
                 "final_score": score.total_score,
                 "order_fulfillment_score": score.order_fulfillment_score,
                 "deadline_satisfaction_score": score.deadline_satisfaction_score,
@@ -272,28 +288,26 @@ class GameScoring:
             4,
         )
 
-    def _order_fulfillment_score(self, plan: SchedulePlan) -> float:
-        assigned = _metric(plan, "assigned_task_count", len(plan.assignments))
-        unassigned = _metric(plan, "unassigned_task_count", 0)
-        planned = _metric(plan, "path_planned_count", assigned)
-        failed = _metric(plan, "path_failed_count", 0)
-        denominator = max(assigned + unassigned, 1.0)
-        assignment_ratio = assigned / denominator
-        path_ratio = planned / max(planned + failed, 1.0)
-        return round(_clamp(0.65 * assignment_ratio + 0.35 * path_ratio), 4)
+    @staticmethod
+    def _order_fulfillment_score(evidence: dict[str, Any]) -> float:
+        """Score assignment and path coverage against the complete task universe."""
 
-    def _deadline_satisfaction_score(self, plan: SchedulePlan, tasks_by_id: dict[str, Task]) -> float:
-        if not plan.assignments:
+        total = int(evidence["total"])
+        if total <= 0:
             return 0.0
-        values = []
-        for assignment in plan.assignments:
-            task = tasks_by_id.get(assignment.task_id)
-            if task is None or assignment.planned_end_time is None:
-                values.append(0.5)
-                continue
-            delay = max(0, assignment.planned_end_time - task.deadline)
-            values.append(1.0 if delay == 0 else _clamp(1.0 - delay / max(task.deadline, 1)))
-        return round(sum(values) / len(values), 4)
+        score = 0.65 * float(evidence["assignment_ratio"]) + 0.35 * float(
+            evidence["path_coverage_ratio"]
+        )
+        return round(_clamp(score), 4)
+
+    @staticmethod
+    def _deadline_satisfaction_score(evidence: dict[str, Any]) -> float:
+        """Score every task; missing assignment/timing/deadline evidence contributes zero."""
+
+        total = int(evidence["total"])
+        if total <= 0:
+            return 0.0
+        return round(_clamp(float(evidence["satisfaction_sum"]) / total), 4)
 
     def _path_efficiency_score(self, plan: SchedulePlan) -> float:
         total_distance = _metric(plan, "total_path_distance", _metric(plan, "total_estimated_distance", 0))
@@ -329,29 +343,363 @@ class GameScoring:
         penalty = 0.65 * event_ratio + 0.35 * risk_ratio
         return round(_clamp(1.0 - penalty), 4)
 
-    def _charging_efficiency_score(self, plan: SchedulePlan) -> float:
-        decisions = _metric(plan, "charging_decision_count", 0)
-        queue = _metric(plan, "queue_for_charging_count", 0)
-        opportunity = _metric(plan, "opportunity_charge_count", 0)
-        available = _metric(plan, "charger_available_count", 0)
-        if decisions <= 0:
+    @staticmethod
+    def _charging_efficiency_score(evidence: dict[str, Any]) -> float:
+        """Score response coverage and resource use, not energy-risk magnitude itself."""
+
+        demand = int(evidence["demand_count"])
+        if demand <= 0:
             return 1.0
-        queue_ratio = queue / decisions
-        overload_ratio = max(0.0, decisions - available) / decisions
-        opportunity_ratio = opportunity / decisions
-        score = 1.0 - queue_ratio * 0.55 - overload_ratio * 0.25 + opportunity_ratio * 0.10
+        response_coverage = float(evidence["response_coverage"])
+        queue_ratio = float(evidence["queue_ratio"])
+        overload_ratio = float(evidence["overload_ratio"])
+        response_quality = _clamp(1.0 - 0.55 * queue_ratio - 0.25 * overload_ratio)
+        score = response_coverage * response_quality
         return round(_clamp(score), 4)
 
-    def _load_balance_score(self, plan: SchedulePlan) -> float:
-        if not plan.assignments:
+    @staticmethod
+    def _load_balance_score(evidence: dict[str, Any]) -> float:
+        """Score task dispersion across every robot represented in the global plan."""
+
+        assignment_count = int(evidence["assignment_count"])
+        values = list(evidence["task_count_by_robot"].values())
+        if assignment_count <= 0 or not values:
             return 0.0
-        counts: dict[str, int] = {}
-        for assignment in plan.assignments:
-            counts[assignment.robot_id] = counts.get(assignment.robot_id, 0) + 1
-        values = list(counts.values())
         if len(values) == 1:
             return 0.7 if values[0] <= 1 else 0.5
         return round(_clamp(1.0 - pstdev(values) / max(max(values), 1)), 4)
+
+    def _authoritative_task_evidence(
+        self,
+        plan: SchedulePlan,
+        context_tasks: Any,
+    ) -> tuple[dict[str, dict[str, Any]], int]:
+        """Build the union of context tasks, global records, and actual assignments."""
+
+        evidence: dict[str, dict[str, Any]] = {}
+        for task in context_tasks or []:
+            task_id = str(_field(task, "task_id", "") or "")
+            if not task_id:
+                continue
+            metadata = _field(task, "metadata", {}) or {}
+            evidence[task_id] = {
+                "task_id": task_id,
+                "deadline": _optional_number(_field(task, "deadline")),
+                "release_time": _optional_number(
+                    _field(metadata, "release_time", _field(metadata, "created_time", 0))
+                ),
+                "planned_end_time": None,
+                "assigned": False,
+                "sources": ["context.tasks"],
+            }
+
+        for record in plan.task_records:
+            task_id = str(record.task_id)
+            item = evidence.setdefault(
+                task_id,
+                {
+                    "task_id": task_id,
+                    "deadline": None,
+                    "release_time": 0.0,
+                    "planned_end_time": None,
+                    "assigned": False,
+                    "sources": [],
+                },
+            )
+            item["deadline"] = _optional_number(record.deadline)
+            item["release_time"] = _optional_number(record.release_time) or 0.0
+            item["planned_end_time"] = _optional_number(record.planned_end_time)
+            item["sources"].append("plan.task_records")
+
+        assigned_task_ids: set[str] = set()
+        for assignment in plan.assignments:
+            task_id = str(assignment.task_id)
+            assigned_task_ids.add(task_id)
+            item = evidence.setdefault(
+                task_id,
+                {
+                    "task_id": task_id,
+                    "deadline": None,
+                    "release_time": 0.0,
+                    "planned_end_time": None,
+                    "assigned": False,
+                    "sources": [],
+                },
+            )
+            item["assigned"] = True
+            if assignment.planned_end_time is not None:
+                item["planned_end_time"] = float(assignment.planned_end_time)
+            item["sources"].append("plan.assignments")
+
+        # A record may carry stale assigned/status fields after a structural edit.
+        # Actual ScheduleAssignment membership is therefore the assignment authority.
+        for task_id, item in evidence.items():
+            item["assigned"] = task_id in assigned_task_ids
+            item["sources"] = sorted(set(item["sources"]))
+
+        reported_total = max(
+            _nonnegative_int(_metric(plan, "global_task_count", 0)),
+            _nonnegative_int(_metric(plan, "total_task_count", 0)),
+            _nonnegative_int(_metric(plan, "planned_tasks", 0)),
+            _nonnegative_int(_metric(plan, "assigned_task_count", len(assigned_task_ids)))
+            + _nonnegative_int(_metric(plan, "unassigned_task_count", 0)),
+        )
+        authoritative_count = max(len(evidence), reported_total)
+        return evidence, authoritative_count
+
+    def _order_fulfillment_evidence(
+        self,
+        plan: SchedulePlan,
+        task_evidence: dict[str, dict[str, Any]],
+        total: int,
+    ) -> dict[str, Any]:
+        """Return coverage evidence with one common full-task denominator."""
+
+        assigned_ids = {
+            str(assignment.task_id)
+            for assignment in plan.assignments
+        }
+        actual_path_ids = {
+            str(assignment.task_id)
+            for assignment in plan.assignments
+            if assignment.path is not None
+        }
+        reported_path_planned = _nonnegative_int(
+            _metric(plan, "path_planned_count", len(actual_path_ids))
+        )
+        # Legacy single-stage plans may only persist the path counter.  Once at
+        # least one assignment embeds a path, the embedded objects are authoritative.
+        path_planned = (
+            len(actual_path_ids)
+            if actual_path_ids
+            else min(reported_path_planned, len(assigned_ids))
+        )
+        assigned = min(len(assigned_ids), total)
+        path_planned = min(path_planned, assigned, total)
+        denominator = max(total, 1)
+        assignment_ratio = assigned / denominator
+        path_ratio = path_planned / denominator
+        return {
+            "total": total,
+            "known_task_records": len(task_evidence),
+            "missing_task_details": max(0, total - len(task_evidence)),
+            "assigned": assigned,
+            "unassigned": max(0, total - assigned),
+            "path_planned": path_planned,
+            "path_failed_or_missing": max(0, total - path_planned),
+            "assignment_ratio": round(_clamp(assignment_ratio), 6),
+            "path_coverage_ratio": round(_clamp(path_ratio), 6),
+            "reported_assigned": _nonnegative_int(
+                _metric(plan, "assigned_task_count", len(assigned_ids))
+            ),
+            "reported_unassigned": _nonnegative_int(
+                _metric(plan, "unassigned_task_count", max(0, total - assigned))
+            ),
+            "reported_path_planned": reported_path_planned,
+            "reported_path_failed": _nonnegative_int(
+                _metric(plan, "path_failed_count", max(0, total - path_planned))
+            ),
+            "score_formula": "0.65*assigned/total + 0.35*path_planned/total",
+        }
+
+    @staticmethod
+    def _deadline_satisfaction_evidence(
+        task_evidence: dict[str, dict[str, Any]],
+        total: int,
+    ) -> dict[str, Any]:
+        """Return complete deadline evidence; omitted tasks remain explicit misses."""
+
+        on_time = 0
+        late = 0
+        evaluated = 0
+        total_lateness = 0.0
+        max_lateness = 0.0
+        satisfaction_sum = 0.0
+        missing_task_ids: list[str] = []
+
+        for task_id, item in sorted(task_evidence.items()):
+            deadline = _optional_number(item.get("deadline"))
+            end_time = _optional_number(item.get("planned_end_time"))
+            assigned = bool(item.get("assigned"))
+            if not assigned or deadline is None or end_time is None:
+                missing_task_ids.append(task_id)
+                continue
+            evaluated += 1
+            lateness = max(0.0, end_time - deadline)
+            if lateness <= 0:
+                on_time += 1
+                satisfaction_sum += 1.0
+                continue
+            late += 1
+            total_lateness += lateness
+            max_lateness = max(max_lateness, lateness)
+            release_time = _optional_number(item.get("release_time")) or 0.0
+            available_slack = max(deadline - release_time, 1.0)
+            satisfaction_sum += _clamp(1.0 - lateness / available_slack)
+
+        unnamed_missing = max(0, total - len(task_evidence))
+        missing = max(0, total - evaluated)
+        return {
+            "total": total,
+            "evaluated": evaluated,
+            "on_time": on_time,
+            "late": late,
+            "missing": missing,
+            "unnamed_missing_task_details": unnamed_missing,
+            "missing_task_ids": missing_task_ids,
+            "total_lateness": round(total_lateness, 4),
+            "average_lateness": round(total_lateness / max(evaluated, 1), 4),
+            "average_lateness_late_tasks": round(total_lateness / max(late, 1), 4),
+            "max_lateness": round(max_lateness, 4),
+            "satisfaction_sum": round(satisfaction_sum, 6),
+            "score_denominator": total,
+            "score_formula": (
+                "sum(on_time=1, late=max(0,1-lateness/(deadline-release_time)), "
+                "missing=0)/total"
+            ),
+        }
+
+    @staticmethod
+    def _load_balance_evidence(plan: SchedulePlan) -> dict[str, Any]:
+        """Include zero-task robot schedules in the dispersion calculation."""
+
+        eligible_schedules = [
+            schedule
+            for schedule in plan.robot_schedules
+            if not str(schedule.status).startswith("ineligible_")
+        ]
+        robot_ids = {
+            str(schedule.robot_id)
+            for schedule in eligible_schedules
+        }
+        robot_ids.update(str(assignment.robot_id) for assignment in plan.assignments)
+        counts = {robot_id: 0 for robot_id in sorted(robot_ids)}
+        for assignment in plan.assignments:
+            robot_id = str(assignment.robot_id)
+            counts[robot_id] = counts.get(robot_id, 0) + 1
+        values = list(counts.values())
+        return {
+            "task_count_by_robot": counts,
+            "eligible_robot_count": len(counts),
+            "excluded_ineligible_robot_ids": sorted(
+                str(schedule.robot_id)
+                for schedule in plan.robot_schedules
+                if str(schedule.status).startswith("ineligible_")
+            ),
+            "used_robot_count": sum(value > 0 for value in values),
+            "idle_robot_count": sum(value == 0 for value in values),
+            "assignment_count": len(plan.assignments),
+            "population_stddev": round(pstdev(values), 6) if values else 0.0,
+            "maximum_task_count": max(values, default=0),
+            "score_formula": "1-pstdev(all_robot_task_counts)/max(all_robot_task_counts)",
+        }
+
+    @staticmethod
+    def _charging_efficiency_evidence(plan: SchedulePlan) -> dict[str, Any]:
+        """Separate charging response quality from the energy-risk objective."""
+
+        decisions = _nonnegative_int(_metric(plan, "charging_decision_count", 0))
+        queue = _nonnegative_int(_metric(plan, "queue_for_charging_count", 0))
+        opportunity = _nonnegative_int(_metric(plan, "opportunity_charge_count", 0))
+        charge_now = _nonnegative_int(_metric(plan, "charge_now_count", 0))
+        available = _nonnegative_int(_metric(plan, "charger_available_count", 0))
+        low = _nonnegative_int(_metric(plan, "energy_low_battery_robot_count", 0))
+        critical = _nonnegative_int(_metric(plan, "energy_critical_robot_count", 0))
+        infeasible = _nonnegative_int(
+            _metric(plan, "energy_infeasible_assignment_count", 0)
+        )
+        explicit_demand = max(
+            _nonnegative_int(_metric(plan, "charging_demand_count", 0)),
+            _nonnegative_int(_metric(plan, "charging_required_robot_count", 0)),
+        )
+        explicit_unserved = _nonnegative_int(
+            _metric(plan, "unserved_charging_request_count", 0)
+        )
+
+        rows = [
+            item
+            for item in plan.metrics.get("charging_decisions", [])
+            if isinstance(item, dict)
+        ]
+        risk_robot_ids = {
+            str(item.get("robot_id"))
+            for item in plan.metrics.get("energy_robot_details", [])
+            if isinstance(item, dict)
+            and item.get("robot_id")
+            and (
+                str(item.get("risk_level", "")).lower()
+                in {"low_battery", "critical", "infeasible"}
+                or item.get("feasible") is False
+            )
+        }
+        if rows:
+            charge_now = sum(str(item.get("action")) == "charge_now" for item in rows)
+            queue = sum(
+                str(item.get("action")) == "queue_for_charging" for item in rows
+            )
+            opportunity = sum(
+                str(item.get("action")) == "opportunity_charge" for item in rows
+            )
+            unavailable = sum(
+                str(item.get("action")) == "charger_unavailable" for item in rows
+            )
+            decisions = len(rows)
+        else:
+            unavailable = max(
+                0,
+                decisions - charge_now - queue - opportunity,
+            )
+
+        demand = max(
+            explicit_demand,
+            len(risk_robot_ids),
+            low,
+            critical,
+            infeasible,
+            explicit_unserved,
+        )
+        actionable_responses = min(demand, charge_now + queue)
+        unserved = max(
+            demand - actionable_responses,
+            explicit_unserved,
+        )
+        response_coverage = (
+            actionable_responses / demand
+            if demand > 0
+            else 1.0
+        )
+        queue_ratio = queue / max(actionable_responses, 1)
+        overload_ratio = max(0, charge_now - available) / max(charge_now, 1)
+        return {
+            "demand_count": demand,
+            "demand_sources": {
+                "explicit": explicit_demand,
+                "explicit_unserved_requests": explicit_unserved,
+                "risk_robot_ids": sorted(risk_robot_ids),
+                "low_battery_robots": low,
+                "critical_robots": critical,
+                "infeasible_assignments": infeasible,
+            },
+            "decisions": decisions,
+            "charge_now": charge_now,
+            "queued": queue,
+            "opportunity": opportunity,
+            "unavailable_decisions": unavailable,
+            "available_chargers": available,
+            "actionable_responses": actionable_responses,
+            "unserved_demand": unserved,
+            "response_coverage": round(_clamp(response_coverage), 6),
+            "queue_ratio": round(_clamp(queue_ratio), 6),
+            "overload_ratio": round(_clamp(overload_ratio), 6),
+            "score_formula": (
+                "if demand=0: 1; else response_coverage * "
+                "max(0,1-0.55*queue_ratio-0.25*overload_ratio)"
+            ),
+            "semantic_boundary": (
+                "charging_efficiency measures response coverage and charger use; "
+                "energy_safety separately measures feasibility and risk magnitude"
+            ),
+        }
 
     def _rule_compliance_score(self, plan: SchedulePlan) -> float:
         if "rule_compliance_score" in plan.metrics:
@@ -405,5 +753,49 @@ def _metric(plan: SchedulePlan, name: str, default: float) -> float:
         return float(default)
 
 
+def _field(value: Any, name: str, default: Any = None) -> Any:
+    """Read one field from either a Pydantic model or a mapping."""
+
+    if isinstance(value, dict):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
+def _optional_number(value: Any) -> float | None:
+    """Return a finite numeric evidence value, or None when it is absent."""
+
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    if result != result or result in {float("inf"), float("-inf")}:
+        return None
+    return result
+
+
+def _nonnegative_int(value: Any) -> int:
+    """Normalize a count for evidence reporting without allowing negatives."""
+
+    number = _optional_number(value)
+    if number is None:
+        return 0
+    return max(0, int(number))
+
+
 def _clamp(value: float, lower: float = 0.0, upper: float = 1.0) -> float:
     return max(lower, min(upper, value))
+
+
+def _hash_json(value: Any) -> str:
+    """Return the same canonical SHA-256 representation used by campaigns."""
+
+    payload = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return sha256(payload).hexdigest()

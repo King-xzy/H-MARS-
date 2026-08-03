@@ -66,6 +66,10 @@ class LLMTraceLogger:
                             "context_truncated",
                             "context_limit",
                             "final_result_source",
+                            "prompt_hash",
+                            "context_hash",
+                            "context_original_hash",
+                            "trace_hash_algorithm",
                         }
                     },
                     "llm_success": response.success,

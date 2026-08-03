@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from hmars.algorithms.path_planning_service import (
@@ -33,7 +34,26 @@ class PathPlannerTool(BaseTool):
             allow_wait=bool(payload.get("allow_wait", True)),
         )
         service = PathPlanningService(config)
-        path_plans = service.plan_multiple(plans, robots, tasks, warehouse_map)
+        path_plans = []
+        for plan in plans:
+            overrides = plan.metrics.get("mapf_priority_overrides", {})
+            plan_tasks = deepcopy(tasks)
+            if isinstance(overrides, dict) and overrides:
+                robot_by_task = {
+                    assignment.task_id: assignment.robot_id
+                    for assignment in plan.assignments
+                }
+                for task in plan_tasks:
+                    robot_id = robot_by_task.get(task.task_id)
+                    if robot_id in overrides:
+                        task.priority = max(
+                            0,
+                            min(1000, int(task.priority) + int(overrides[robot_id])),
+                        )
+                plan.metrics["mapf_priority_override_applied"] = True
+            path_plans.append(
+                service.plan_paths(plan, robots, plan_tasks, warehouse_map)
+            )
         summary = service.summarize_path_plans(path_plans)
         result = {
             "selected_input_plan_ids": [plan.plan_id for plan in plans],

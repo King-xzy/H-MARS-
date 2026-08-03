@@ -1,0 +1,3250 @@
+"""Create and resume preregistered H-MARS research campaigns.
+
+This module is intentionally conservative.  A treatment is only executed when
+the production code exposes the required control.  Unsupported ablations are
+reported as such; they are never approximated by post-hoc filtering or by
+renaming the output of another treatment.
+
+Typical use::
+
+    python scripts/research/run_campaign.py create \
+      --campaign-root output/thesis/experiment_evidence/ch3_validation_v1 \
+      --phase validation
+
+    python scripts/research/run_campaign.py resume \
+      --campaign-root output/thesis/experiment_evidence/ch3_validation_v1
+
+Every attempt receives an isolated ``HMARS_OUTPUT_ROOT`` and is recorded by
+``ResearchCampaign``.  A failed or interrupted attempt is preserved and a
+subsequent ``resume`` creates a new attempt directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Mapping, Protocol, Sequence
+
+# Allow ``python scripts/research/run_campaign.py ...`` from the repository
+# root without requiring an editable install or a hand-written PYTHONPATH.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+for _import_root in (_REPO_ROOT, _REPO_ROOT / "src"):
+    if str(_import_root) not in sys.path:
+        sys.path.insert(0, str(_import_root))
+
+from hmars.algorithms.game_scoring import GameScoringConfig
+from hmars.core.enums import AgentRole
+from hmars.core.models import SchedulePlan
+from hmars.data.loaders import load_warehouse_state
+from hmars.monitoring.research_campaign import (
+    CampaignIntegrityError,
+    ResearchCampaign,
+    hash_file,
+    hash_json,
+    sanitize_for_persistence,
+)
+from hmars.orchestration.experiment_treatment import ExperimentTreatment
+from hmars.rag.serialization import to_jsonable
+from hmars.simulation import SimulationConfig, SimulationService
+from hmars.simulation.serialization import save_simulation_report, save_simulation_result
+from scripts.research.dataset_factory import (
+    DEFAULT_SCALES,
+    PROFILE_IDS,
+    SYNTHETIC_DATA_ORIGIN,
+    TOPOLOGY_IDS,
+    GeneratedScenario,
+    ScenarioRequest,
+    ScenarioScale,
+    generate_dataset_matrix,
+    validate_research_dataset,
+)
+
+
+CAMPAIGN_SCHEMA_VERSION = "2.0"
+SUPPORTED_PHASES = (
+    "development",
+    "validation",
+    "final_test",
+    "ablation",
+    "llm_pilot",
+    "llm_matrix",
+)
+LLM_RUN_MODES = ("mock", "fast_real", "full_real")
+ABLATION_COMPONENTS = (
+    *(role.value for role in AgentRole),
+    "optimization_advisor",
+    "parameter_validator",
+)
+PREREGISTERED_ROLE_ABLATIONS = (
+    AgentRole.DISPATCHER.value,
+    AgentRole.ORDER_PRIORITY.value,
+    AgentRole.ROBOT_RESOURCE.value,
+    AgentRole.TRAFFIC_SAFETY.value,
+    AgentRole.CHARGING_RESOURCE.value,
+    AgentRole.RULE_RAG.value,
+)
+ALGORITHM_STRATEGIES = {
+    "A0": "nearest_greedy",
+    "A1": "auction_based",
+    "A2": "ortools_cp_sat",
+    "A3": "game_balanced",
+    "A4": "deadline_aware",
+    "A5": "energy_reserve",
+    "A6": "minmax_load",
+    "A7": "local_search_repair",
+}
+COLLABORATION_TREATMENTS = tuple(f"M{index}" for index in range(5))
+DEBATE_TREATMENTS = tuple(f"G{index}" for index in range(6))
+DEBATE_EXECUTION_TREATMENTS = tuple(f"G{index}" for index in range(5))
+REPLAN_TREATMENTS = tuple(f"D{index}" for index in range(6))
+KNOWN_TREATMENTS = (
+    *ALGORITHM_STRATEGIES,
+    *COLLABORATION_TREATMENTS,
+    *DEBATE_TREATMENTS,
+    *REPLAN_TREATMENTS,
+)
+DEFAULT_STATIC_EVENT_REGIME = "none"
+DEFAULT_DYNAMIC_EVENT_REGIME = "standard_dynamic"
+FORMAL_PHASES = {
+    "validation",
+    "final_test",
+    "ablation",
+    "llm_pilot",
+    "llm_matrix",
+}
+
+EVIDENCE_ALIASES = {
+    "G5": {
+        "source_analysis_treatment_id": "M4",
+        "source_family": "collaboration",
+        "target_family": "debate",
+        "reason": (
+            "M4 and G5 are the same complete multi-agent treatment. G5 reuses "
+            "the hash-valid M4 execution from the identical scenario block."
+        ),
+    }
+}
+
+PREREGISTERED_COMPARISONS: tuple[dict[str, Any], ...] = (
+    {
+        "comparison_id": "H3_collaboration_M0_vs_M4",
+        "statistical_family": "chapter3_collaboration_primary",
+        "analysis_family": "collaboration",
+        "left": "M0",
+        "right": "M4",
+        "outcomes": (
+            "canonical_score",
+            "completion_rate",
+            "execution_total_lateness",
+            "execution_unassigned_tasks",
+        ),
+    },
+    {
+        "comparison_id": "H3_execution_M2_vs_M4",
+        "statistical_family": "chapter3_collaboration_primary",
+        "analysis_family": "collaboration",
+        "left": "M2",
+        "right": "M4",
+        "outcomes": (
+            "canonical_score",
+            "completion_rate",
+            "execution_total_lateness",
+            "execution_unassigned_tasks",
+        ),
+    },
+    {
+        "comparison_id": "H4_debate_G0_vs_G5",
+        "statistical_family": "chapter4_debate_primary",
+        "analysis_family": "debate",
+        "left": "G0",
+        "right": "G5",
+        "outcomes": (
+            "canonical_score",
+            "completion_rate",
+            "execution_total_lateness",
+        ),
+    },
+    {
+        "comparison_id": "H4_replan_D1_vs_D5",
+        "statistical_family": "chapter4_replanning_primary",
+        "analysis_family": "replanning",
+        "left": "D1",
+        "right": "D5",
+        "outcomes": (
+            "execution_replan_applied_success_rate",
+            "execution_replan_time_seconds",
+            "execution_total_lateness",
+            "execution_unassigned_tasks",
+        ),
+    },
+    {
+        "comparison_id": "H4_replan_D2_vs_D5",
+        "statistical_family": "chapter4_replanning_secondary",
+        "analysis_family": "replanning",
+        "left": "D2",
+        "right": "D5",
+        "outcomes": (
+            "execution_replan_applied_success_rate",
+            "execution_replan_time_seconds",
+            "execution_total_lateness",
+            "execution_unassigned_tasks",
+        ),
+    },
+)
+
+NONINFERIORITY_RULES: tuple[dict[str, Any], ...] = tuple(
+    {
+        "comparison_id": comparison_id,
+        "statistical_family": statistical_family,
+        "analysis_family": analysis_family,
+        "left": left,
+        "right": right,
+        "metric": metric,
+        "direction": "right_minus_left",
+        "margin": 0.0,
+        "confidence": 0.95,
+        "decision_rule": (
+            "noninferior only when the one-sided 95% upper confidence bound "
+            "for paired event-count difference is <= 0; p>0.05 is not evidence"
+        ),
+    }
+    for (
+        comparison_id,
+        statistical_family,
+        analysis_family,
+        left,
+        right,
+    ) in (
+        (
+            "H3_safety_M0_vs_M4",
+            "chapter3_safety_noninferiority",
+            "collaboration",
+            "M0",
+            "M4",
+        ),
+        (
+            "H4_safety_G0_vs_G5",
+            "chapter4_debate_safety_noninferiority",
+            "debate",
+            "G0",
+            "G5",
+        ),
+        (
+            "H4_safety_D1_vs_D5",
+            "chapter4_replanning_safety_noninferiority",
+            "replanning",
+            "D1",
+            "D5",
+        ),
+    )
+    for metric in (
+        "runtime_collision_events",
+        "edge_swap_events",
+        "energy_failure_count",
+    )
+)
+
+
+class UnsupportedTreatmentError(RuntimeError):
+    """Raised instead of silently substituting a different treatment."""
+
+
+class TreatmentIntegrityError(RuntimeError):
+    """Raised when the observed execution does not match its preregistration."""
+
+
+@dataclass(frozen=True)
+class TreatmentCapability:
+    """Declared production support for one experiment treatment."""
+
+    treatment_id: str
+    family: str
+    supported: bool
+    production_control: str | None
+    reason: str | None = None
+    historical_only: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PhasePreset:
+    """Small defaults; callers may explicitly enlarge the registered matrix."""
+
+    topologies: tuple[str, ...]
+    profiles: tuple[str, ...]
+    scales: tuple[str, ...]
+    seeds: tuple[int, ...]
+    treatments: tuple[str, ...]
+    run_modes: tuple[str, ...]
+    repeats: int
+
+
+PHASE_PRESETS: dict[str, PhasePreset] = {
+    "development": PhasePreset(
+        topologies=("parallel_standard",),
+        profiles=("balanced",),
+        scales=("medium",),
+        seeds=(11, 23),
+        treatments=(
+            "A0",
+            "A2",
+            "A3",
+            "M0",
+            "M4",
+            *DEBATE_EXECUTION_TREATMENTS,
+            "G5",
+            "D0",
+            "D1",
+            "D4",
+            "D5",
+        ),
+        run_modes=("mock",),
+        repeats=1,
+    ),
+    "validation": PhasePreset(
+        topologies=TOPOLOGY_IDS,
+        profiles=PROFILE_IDS,
+        scales=tuple(DEFAULT_SCALES),
+        seeds=(37,),
+        treatments=(
+            *ALGORITHM_STRATEGIES,
+            *COLLABORATION_TREATMENTS,
+            *DEBATE_EXECUTION_TREATMENTS,
+            "G5",
+            "D0",
+            "D1",
+            "D2",
+            "D4",
+            "D5",
+        ),
+        run_modes=("mock",),
+        repeats=1,
+    ),
+    "final_test": PhasePreset(
+        topologies=TOPOLOGY_IDS,
+        profiles=PROFILE_IDS,
+        scales=tuple(DEFAULT_SCALES),
+        seeds=(41, 53, 67),
+        treatments=(
+            *ALGORITHM_STRATEGIES,
+            *COLLABORATION_TREATMENTS,
+            *DEBATE_EXECUTION_TREATMENTS,
+            "G5",
+            "D0",
+            "D1",
+            "D2",
+            "D4",
+            "D5",
+        ),
+        run_modes=("mock",),
+        repeats=1,
+    ),
+    "ablation": PhasePreset(
+        topologies=TOPOLOGY_IDS,
+        profiles=PROFILE_IDS,
+        scales=("medium",),
+        seeds=(37,),
+        treatments=(
+            "M4",
+            *(f"M4@{role}" for role in PREREGISTERED_ROLE_ABLATIONS),
+            "M4@optimization_advisor",
+            "M4@parameter_validator",
+        ),
+        run_modes=("mock",),
+        repeats=1,
+    ),
+    "llm_pilot": PhasePreset(
+        topologies=("parallel_standard", "asymmetric_bottleneck"),
+        profiles=("balanced", "mixed_risk"),
+        scales=("medium",),
+        seeds=(23,),
+        treatments=("M4", "G5"),
+        run_modes=("fast_real",),
+        repeats=1,
+    ),
+    "llm_matrix": PhasePreset(
+        topologies=TOPOLOGY_IDS,
+        profiles=PROFILE_IDS,
+        scales=("medium",),
+        seeds=(41,),
+        treatments=("M4", "G5"),
+        run_modes=("mock", "fast_real", "full_real"),
+        repeats=3,
+    ),
+}
+
+
+def treatment_capability(
+    treatment_id: str,
+    *,
+    ablated_roles: Sequence[str] = (),
+) -> TreatmentCapability:
+    """Return the real production capability for a treatment.
+
+    Debate treatments are executed by the production
+    ``A2ADebateCoordinator`` treatment interface. D3 denotes the historical
+    unsafe local replan implementation and must never be regenerated by the
+    corrected code.
+    """
+
+    base = treatment_id.upper()
+    if base in ALGORITHM_STRATEGIES:
+        return TreatmentCapability(
+            base,
+            "algorithm",
+            True,
+            f"ToolChainRunner.optimization_profile.strategies=[{ALGORITHM_STRATEGIES[base]}]",
+        )
+    if base in COLLABORATION_TREATMENTS:
+        if base == "M0":
+            return TreatmentCapability(
+                base,
+                "collaboration",
+                True,
+                "ToolChainRunner with all preregistered candidates and no Agent graph",
+            )
+        if base == "M1" and not _strict_role_ablation_available():
+            return TreatmentCapability(
+                base,
+                "collaboration",
+                False,
+                None,
+                "M1 requires end-to-end single-Dispatcher isolation across Debate, Judge, and Optimization.",
+            )
+        if ablated_roles and not _strict_role_ablation_available():
+            return TreatmentCapability(
+                base,
+                "collaboration",
+                False,
+                None,
+                "Strict role ablation is not exposed across Agent, Debate, Judge, and Optimization.",
+            )
+        return TreatmentCapability(
+            base,
+            "collaboration",
+            _experiment_treatment_available(),
+            "HMARSLangGraphRunner.experiment_treatment",
+            None if _experiment_treatment_available() else "ExperimentTreatment is not wired into GraphRunner.",
+        )
+    if base in DEBATE_TREATMENTS:
+        return TreatmentCapability(
+            base,
+            "debate",
+            _experiment_treatment_available(),
+            f"ExperimentTreatment(M4, debate_treatment_id='{base}')",
+            (
+                None
+                if _experiment_treatment_available()
+                else "Debate treatment cannot receive a frozen M4 treatment."
+            ),
+        )
+    if base in REPLAN_TREATMENTS:
+        controls = {
+            "D0": "SimulationConfig(enable_event_injection=False, enable_replanning=False)",
+            "D1": "SimulationConfig(enable_event_injection=True, enable_replanning=False)",
+            "D2": "SimulationConfig(replan_policy='global')",
+            "D4": "SimulationConfig(replan_policy='local_safe', enable_global_fallback=False)",
+            "D5": "SimulationConfig(replan_policy='adaptive_safe', enable_global_fallback=True)",
+        }
+        if base == "D3":
+            return TreatmentCapability(
+                base,
+                "replanning",
+                False,
+                None,
+                "D3 is historical_legacy evidence only; corrected code must not recreate it.",
+                historical_only=True,
+            )
+        supported = base in controls and _simulation_policy_available(base)
+        return TreatmentCapability(
+            base,
+            "replanning",
+            supported,
+            controls.get(base),
+            None if supported else "Requested SimulationConfig/ReplanConfig policy is unavailable.",
+        )
+    return TreatmentCapability(
+        treatment_id,
+        "unknown",
+        False,
+        None,
+        f"Unknown treatment identifier: {treatment_id}",
+    )
+
+
+def _experiment_treatment_available() -> bool:
+    try:
+        from hmars.orchestration.graph_runner import HMARSLangGraphRunner
+
+        return (
+            "experiment_treatment"
+            in inspect.signature(HMARSLangGraphRunner.__init__).parameters
+        )
+    except (ImportError, TypeError, ValueError):
+        return False
+
+
+def _strict_role_ablation_available() -> bool:
+    """Detect an explicit end-to-end role-ablation contract, not a partial filter."""
+
+    fields = getattr(ExperimentTreatment, "model_fields", {})
+    return "strict_role_ablation" in fields or "role_ablation_scope" in fields
+
+
+def _simulation_policy_available(treatment_id: str) -> bool:
+    fields = getattr(SimulationConfig, "__dataclass_fields__", {})
+    if treatment_id in {"D0", "D1"}:
+        return {"enable_event_injection", "enable_replanning"}.issubset(fields)
+    return {"replan_policy", "enable_global_fallback"}.issubset(fields)
+
+
+def parse_treatment_spec(value: str) -> tuple[str, tuple[str, ...]]:
+    """Parse ``M4@traffic_safety+charging_resource`` without accepting aliases."""
+
+    raw = value.strip()
+    if "@" not in raw:
+        return raw.upper(), ()
+    base, raw_roles = raw.split("@", 1)
+    roles = tuple(sorted({item.strip() for item in raw_roles.split("+") if item.strip()}))
+    valid_roles = set(ABLATION_COMPONENTS)
+    unknown = sorted(set(roles) - valid_roles)
+    if unknown:
+        raise ValueError(f"Unknown AgentRole value(s): {', '.join(unknown)}")
+    if base.upper() not in COLLABORATION_TREATMENTS:
+        raise ValueError("Role ablation is only valid for M0--M4 treatments.")
+    return base.upper(), roles
+
+
+def analysis_treatment_id(
+    treatment_id: str,
+    ablated_components: Sequence[str] = (),
+) -> str:
+    """Return a unique, stable analysis identity for one actual treatment."""
+
+    components = tuple(sorted({str(item) for item in ablated_components if item}))
+    return (
+        f"{treatment_id.upper()}@{'+'.join(components)}"
+        if components
+        else treatment_id.upper()
+    )
+
+
+def _deduplicate_execution_treatments(
+    parsed: Sequence[tuple[str, tuple[str, ...], str]],
+) -> tuple[
+    list[tuple[str, tuple[str, ...], str]],
+    list[dict[str, Any]],
+]:
+    """Replace the complete G5 duplicate with one shared M4 execution.
+
+    G5 is not a weaker or different treatment: production executes exactly the
+    same complete M4 collaboration/debate/Judge/optimization chain.  Executing
+    both would create pseudoreplication.  The analyzer materializes a
+    provenance-preserving G5 alias from the hash-valid M4 record.
+    """
+
+    aliases: list[dict[str, Any]] = []
+    requested_g5 = any(base == "G5" and not roles for base, roles, _ in parsed)
+    execution = [
+        item for item in parsed if not (item[0] == "G5" and not item[1])
+    ]
+    if requested_g5:
+        aliases.append(
+            {
+                "analysis_treatment_id": "G5",
+                **EVIDENCE_ALIASES["G5"],
+            }
+        )
+        if not any(
+            base == "M4" and not roles for base, roles, _ in execution
+        ):
+            execution.append(("M4", (), "M4"))
+
+    unique: list[tuple[str, tuple[str, ...], str]] = []
+    seen: set[str] = set()
+    for base, roles, _original in execution:
+        normalized = analysis_treatment_id(base, roles)
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        unique.append((base, roles, normalized))
+    return unique, aliases
+
+
+def _analysis_plan_payload() -> dict[str, Any]:
+    payload = {
+        "schema_version": "research_analysis_plan_v1",
+        "preregistered_comparisons": [
+            dict(item) for item in PREREGISTERED_COMPARISONS
+        ],
+        "noninferiority_rules": [
+            dict(item) for item in NONINFERIORITY_RULES
+        ],
+        "failure_policy": (
+            "All registered terminal cases enter flow and failure rates. "
+            "Continuous paired tests use complete valid pairs and report "
+            "missing/failed registered blocks without imputation."
+        ),
+        "multiplicity_policy": (
+            "Holm correction is applied within each preregistered "
+            "statistical_family."
+        ),
+        "noninferiority_policy": (
+            "Safety noninferiority uses a one-sided confidence bound and is "
+            "never inferred from a nonsignificant superiority test."
+        ),
+    }
+    payload["analysis_plan_hash"] = hash_json(payload)
+    return payload
+
+
+def create_campaign(
+    *,
+    campaign_root: str | Path,
+    dataset_root: str | Path,
+    campaign_id: str,
+    phase: str,
+    topologies: Sequence[str],
+    profiles: Sequence[str],
+    scales: Sequence[str],
+    seeds: Sequence[int],
+    treatments: Sequence[str],
+    run_modes: Sequence[str],
+    repeats: int,
+    dynamic_event_regime: str = DEFAULT_DYNAMIC_EVENT_REGIME,
+    allow_unsupported: bool = False,
+    git_commit: str | None = None,
+    repo_root: str | Path = ".",
+) -> ResearchCampaign:
+    """Materialize the immutable dataset and treatment matrix, then register it."""
+
+    if phase not in SUPPORTED_PHASES:
+        raise ValueError(f"Unknown phase {phase!r}; choose one of {SUPPORTED_PHASES}")
+    _validate_members("topology", topologies, TOPOLOGY_IDS)
+    _validate_members("profile", profiles, PROFILE_IDS)
+    _validate_members("scale", scales, tuple(DEFAULT_SCALES))
+    _validate_members("run mode", run_modes, LLM_RUN_MODES)
+    if not seeds or any(int(seed) < 0 for seed in seeds):
+        raise ValueError("At least one non-negative seed is required.")
+    if repeats < 1:
+        raise ValueError("repeats must be >= 1")
+
+    parsed_requested = [(*parse_treatment_spec(item), item) for item in treatments]
+    parsed_treatments, evidence_aliases = _deduplicate_execution_treatments(
+        parsed_requested
+    )
+    capabilities = [
+        treatment_capability(base, ablated_roles=roles)
+        for base, roles, _ in parsed_treatments
+    ]
+    unsupported = [item for item in capabilities if not item.supported]
+    if unsupported and not allow_unsupported:
+        details = "; ".join(
+            f"{item.treatment_id}: {item.reason}" for item in unsupported
+        )
+        raise UnsupportedTreatmentError(
+            f"Campaign contains unsupported treatments ({details}). "
+            "Pass --allow-unsupported only to preregister explicit failed cases."
+        )
+
+    root = Path(campaign_root).resolve()
+    datasets = Path(dataset_root).resolve()
+    if root.exists() and any(root.iterdir()):
+        raise FileExistsError(f"Campaign directory is not empty: {root}")
+    if datasets.exists() and any(datasets.iterdir()):
+        raise FileExistsError(f"Dataset directory is not empty: {datasets}")
+
+    needs_static = any(cap.family != "replanning" for cap in capabilities)
+    needs_dynamic = any(cap.family == "replanning" for cap in capabilities)
+    requests: list[ScenarioRequest] = []
+    for topology in topologies:
+        for profile in profiles:
+            for scale_name in scales:
+                for seed in seeds:
+                    if needs_static:
+                        requests.append(
+                            ScenarioRequest(
+                                topology_id=topology,
+                                profile_id=profile,
+                                scale=DEFAULT_SCALES[scale_name],
+                                seed=int(seed),
+                                event_regime=DEFAULT_STATIC_EVENT_REGIME,
+                            )
+                        )
+                    if needs_dynamic:
+                        requests.append(
+                            ScenarioRequest(
+                                topology_id=topology,
+                                profile_id=profile,
+                                scale=DEFAULT_SCALES[scale_name],
+                                seed=int(seed),
+                                event_regime=dynamic_event_regime,
+                            )
+                        )
+    generated = generate_dataset_matrix(datasets, requests)
+    cases = _registered_cases(
+        generated,
+        parsed_treatments,
+        run_modes,
+        repeats,
+        phase=phase,
+    )
+    evaluation_weights = asdict(GameScoringConfig())
+    evaluation_weight_hash = hash_json(evaluation_weights)
+    config = {
+        "campaign_schema_version": CAMPAIGN_SCHEMA_VERSION,
+        "phase": phase,
+        "data_origin": SYNTHETIC_DATA_ORIGIN,
+        "topologies": list(topologies),
+        "profiles": list(profiles),
+        "scales": list(scales),
+        "seeds": [int(seed) for seed in seeds],
+        "treatments": list(treatments),
+        "execution_treatments": [
+            analysis_treatment_id(base, roles)
+            for base, roles, _ in parsed_treatments
+        ],
+        "evidence_aliases": evidence_aliases,
+        "run_modes": list(run_modes),
+        "repeats": repeats,
+        "dynamic_event_regime": dynamic_event_regime,
+        "evaluation_weights": evaluation_weights,
+        "evaluation_weight_hash": evaluation_weight_hash,
+        "formal_phase": phase in FORMAL_PHASES,
+        "missing_group_policy": "unsupported treatments are failed, never imputed",
+        "llm_evidence_policy": "mock and fallback traces are never classified as real_api",
+        "analysis_plan": _analysis_plan_payload(),
+    }
+    return ResearchCampaign.create(
+        root,
+        campaign_id=campaign_id,
+        cases=cases,
+        config=config,
+        data_paths=[item.dataset_dir for item in generated],
+        git_commit=git_commit,
+        repo_root=repo_root,
+        metadata={
+            "dataset_root": str(datasets),
+            "treatment_capabilities": [item.to_dict() for item in capabilities],
+            "case_matrix_preregistered": True,
+            "evidence_aliases": evidence_aliases,
+            "duplicate_execution_policy": (
+                "G5 is a read-only analysis alias of the identical M4 case; "
+                "it is never executed as an independent replicate."
+            ),
+            "physical_measurement": False,
+        },
+    )
+
+
+def _registered_cases(
+    generated: Sequence[GeneratedScenario],
+    treatments: Sequence[tuple[str, tuple[str, ...], str]],
+    run_modes: Sequence[str],
+    repeats: int,
+    *,
+    phase: str = "development",
+) -> list[dict[str, Any]]:
+    cases: list[dict[str, Any]] = []
+    case_number = 0
+    for scenario in generated:
+        definition = _read_json(scenario.scenario_definition_path)
+        event_regime = str(definition["request"]["event_regime"])
+        event_path = scenario.dataset_dir / "events.json"
+        event_input_hash = hash_file(event_path) if event_path.is_file() else None
+        event_payload = _read_json(event_path) if event_path.is_file() else {}
+        event_registration = (
+            dict(event_payload.get("event_registration", {}))
+            if isinstance(event_payload.get("event_registration"), Mapping)
+            else {}
+        )
+        scheduled_events = (
+            list(event_registration.get("scheduled_events", []))
+            if isinstance(event_registration.get("scheduled_events"), list)
+            else []
+        )
+        standard_event_schedule_hash = event_registration.get(
+            "scheduled_events_hash"
+        )
+        for treatment_id, ablated_roles, original_spec in treatments:
+            capability = treatment_capability(
+                treatment_id,
+                ablated_roles=ablated_roles,
+            )
+            if capability.family == "replanning" and event_regime == "none":
+                continue
+            if capability.family != "replanning" and event_regime != "none":
+                continue
+            modes = (
+                tuple(run_modes)
+                if capability.family in {"collaboration", "debate"}
+                else ("deterministic",)
+            )
+            for mode in modes:
+                for repeat in range(repeats):
+                    case_number += 1
+                    unique_treatment_id = analysis_treatment_id(
+                        treatment_id,
+                        ablated_roles,
+                    )
+                    analysis_family = (
+                        "collaboration_ablation"
+                        if phase == "ablation"
+                        else capability.family
+                    )
+                    block_payload = {
+                        "dataset_hash": scenario.dataset_hash,
+                        "run_mode": mode,
+                        "repeat": repeat + 1,
+                    }
+                    analysis_block_id = hash_json(block_payload)
+                    safe_treatment = re.sub(
+                        r"[^A-Za-z0-9]+",
+                        "_",
+                        unique_treatment_id,
+                    ).strip("_")
+                    case_id = (
+                        f"case_{case_number:06d}_{safe_treatment}"
+                        f"_r{repeat + 1:02d}"
+                    )
+                    cases.append(
+                        {
+                            "case_id": case_id,
+                            "parameters": {
+                                "scenario_id": scenario.scenario_id,
+                                "dataset_path": str(scenario.dataset_dir.resolve()),
+                                "dataset_hash": scenario.dataset_hash,
+                                "layout_id": scenario.layout_id,
+                                "layout_hash": scenario.layout_hash,
+                                "topology_id": definition["request"]["topology_id"],
+                                "profile_id": definition["request"]["profile_id"],
+                                "scale": definition["request"]["scale"],
+                                "robot_count": definition["request"]["robot_count"],
+                                "order_count": definition["request"]["order_count"],
+                                "seed": definition["request"]["seed"],
+                                "event_regime": event_regime,
+                                "treatment_spec": original_spec,
+                                "treatment_id": treatment_id,
+                                "analysis_treatment_id": unique_treatment_id,
+                                "treatment_family": capability.family,
+                                "analysis_family": analysis_family,
+                                "analysis_block_id": analysis_block_id,
+                                "ablated_agent_roles": list(ablated_roles),
+                                "ablated_components": list(ablated_roles),
+                                "run_mode": mode,
+                                "repeat": repeat + 1,
+                                "event_input_hash": event_input_hash,
+                                "scheduled_events": scheduled_events,
+                                "scheduled_event_count": len(scheduled_events),
+                                "standard_event_schedule_hash": (
+                                    standard_event_schedule_hash
+                                ),
+                                "initial_plan_block_id": (
+                                    hash_json(
+                                        {
+                                            "dataset_hash": scenario.dataset_hash,
+                                            "run_mode": mode,
+                                            "repeat": repeat + 1,
+                                            "baseline": "frozen_M4_mock",
+                                        }
+                                    )
+                                    if capability.family == "replanning"
+                                    else None
+                                ),
+                                "support_status": (
+                                    "supported" if capability.supported else "unsupported"
+                                ),
+                                "production_control": capability.production_control,
+                                "unsupported_reason": capability.reason,
+                                "historical_only": capability.historical_only,
+                            },
+                            "metadata": {
+                                "data_origin": SYNTHETIC_DATA_ORIGIN,
+                                "case_matrix_preregistered": True,
+                            },
+                        }
+                    )
+    if not cases:
+        raise ValueError("The requested matrix produced zero cases.")
+    return cases
+
+
+def _validate_members(
+    name: str,
+    values: Sequence[Any],
+    allowed: Sequence[Any],
+) -> None:
+    unknown = [value for value in values if value not in allowed]
+    if not values or unknown:
+        raise ValueError(
+            f"Invalid {name} selection {unknown or list(values)}; allowed={list(allowed)}"
+        )
+
+
+class CaseExecutor(Protocol):
+    """Interface used by tests and by the production adapter."""
+
+    def run_scheduling(
+        self,
+        case: Mapping[str, Any],
+        output_root: Path,
+        run_id: str,
+    ) -> dict[str, Any]:
+        ...
+
+    def run_simulation(
+        self,
+        case: Mapping[str, Any],
+        output_root: Path,
+        scheduling: Mapping[str, Any],
+        run_id: str,
+    ) -> dict[str, Any]:
+        ...
+
+
+class ProductionCaseExecutor:
+    """Adapter over the real ToolChain, LangGraph, and Simulation services."""
+
+    def __init__(self) -> None:
+        # D0/D1/D2/D4/D5 are paired simulation-policy interventions.  Their
+        # scheduling input must therefore be one immutable M4 result, not five
+        # independently sampled algorithm runs.  The cache is process-local;
+        # a deterministic block run id and the evidence hash below make a
+        # resumed execution independently verifiable.
+        self._replanning_baseline_cache: dict[str, dict[str, Any]] = {}
+
+    def run_scheduling(
+        self,
+        case: Mapping[str, Any],
+        output_root: Path,
+        run_id: str,
+    ) -> dict[str, Any]:
+        parameters = _parameters(case)
+        treatment_id = str(parameters["treatment_id"])
+        family = str(parameters["treatment_family"])
+        data_dir = str(parameters["dataset_path"])
+        with isolated_output_root(output_root):
+            if family == "replanning":
+                return self._run_frozen_m4_replanning_baseline(
+                    parameters=parameters,
+                    output_root=output_root,
+                    data_dir=data_dir,
+                )
+
+            if family == "algorithm" or treatment_id == "M0":
+                from hmars.mcp_tools.tool_chain import ToolChainRunner
+                from hmars.mcp_tools.tool_registry import create_default_registry
+
+                requested_strategy = (
+                    ALGORITHM_STRATEGIES[treatment_id]
+                    if family == "algorithm"
+                    else None
+                )
+                requested_strategies = (
+                    [requested_strategy]
+                    if requested_strategy
+                    else list(ALGORITHM_STRATEGIES.values())
+                )
+                profile = {
+                    "run_id": run_id,
+                    "optimization_round": 0,
+                    "strategies": requested_strategies,
+                    "evaluate_all_candidates": True,
+                    "strict_solver": True,
+                    "freeze_evaluation_weights": True,
+                    "scoring_weights": asdict(GameScoringConfig()),
+                    "save_artifacts": True,
+                }
+                result = ToolChainRunner(
+                    create_default_registry(data_dir)
+                ).run_full_scheduling_chain(
+                    data_dir=data_dir,
+                    deep_evaluation_top_k=1,
+                    optimization_profile=profile,
+                )
+                return {
+                    "kind": "algorithm",
+                    "success": bool(result.get("success")),
+                    "result": to_jsonable(result),
+                    "best_plan": result.get("best_plan"),
+                    "requested_strategy": requested_strategy,
+                    "workflow_state": None,
+                }
+
+            if family in {"collaboration", "debate"}:
+                from hmars.orchestration.graph_runner import HMARSLangGraphRunner
+
+                run_mode = str(parameters["run_mode"])
+                effective_mode = run_mode
+                treatment = build_production_experiment_treatment(
+                    treatment_id=treatment_id,
+                    family=family,
+                    ablated_components=tuple(
+                        parameters.get("ablated_components")
+                        or parameters.get("ablated_agent_roles", ())
+                    ),
+                )
+                runner = HMARSLangGraphRunner(
+                    data_dir=data_dir,
+                    use_real_llm_if_available=effective_mode != "mock",
+                    llm_execution_mode=effective_mode,
+                    llm_fallback=effective_mode == "mock",
+                    run_id=run_id,
+                    experiment_treatment=treatment.model_dump(mode="json"),
+                )
+                state = runner.run()
+                return {
+                    "kind": "workflow",
+                    "success": not bool(state.get("errors")),
+                    "result": state,
+                    "best_plan": state.get("best_plan"),
+                    "requested_strategy": None,
+                    "workflow_state": state,
+                    "effective_llm_mode": effective_mode,
+                    "configured_experiment_treatment": treatment.model_dump(
+                        mode="json"
+                    ),
+                }
+        raise UnsupportedTreatmentError(
+            f"No production scheduling adapter for {family}/{treatment_id}"
+        )
+
+    def _run_frozen_m4_replanning_baseline(
+        self,
+        *,
+        parameters: Mapping[str, Any],
+        output_root: Path,
+        data_dir: str,
+    ) -> dict[str, Any]:
+        """Return one hash-bound deterministic M4 plan for a D scenario block."""
+
+        from hmars.orchestration.graph_runner import HMARSLangGraphRunner
+
+        block_id = str(parameters.get("initial_plan_block_id") or "")
+        if not block_id:
+            raise TreatmentIntegrityError(
+                "Replanning treatment is missing initial_plan_block_id."
+            )
+        baseline_run_id = f"{block_id[:12]}__frozen_M4_mock"
+        cached = self._replanning_baseline_cache.get(block_id)
+        if cached is None:
+            treatment = build_production_experiment_treatment(
+                treatment_id="M4",
+                family="collaboration",
+            )
+            runner = HMARSLangGraphRunner(
+                data_dir=data_dir,
+                use_real_llm_if_available=False,
+                llm_execution_mode="mock",
+                llm_fallback=True,
+                run_id=baseline_run_id,
+                experiment_treatment=treatment.model_dump(mode="json"),
+            )
+            state = runner.run()
+            scheduling: dict[str, Any] = {
+                "kind": "workflow",
+                "success": not bool(state.get("errors")),
+                "result": state,
+                "best_plan": state.get("best_plan"),
+                "requested_strategy": None,
+                "workflow_state": state,
+                "effective_llm_mode": "mock",
+                "configured_experiment_treatment": treatment.model_dump(
+                    mode="json"
+                ),
+                "baseline_source": "frozen_M4_mock",
+                "baseline_run_id": baseline_run_id,
+                "baseline_cache_hit": False,
+            }
+            evidence = _build_replanning_baseline_evidence(
+                parameters,
+                scheduling,
+            )
+            scheduling["baseline_scheduling_evidence"] = evidence
+            scheduling["baseline_scheduling_evidence_hash"] = hash_json(evidence)
+            self._replanning_baseline_cache[block_id] = deepcopy(scheduling)
+        else:
+            scheduling = deepcopy(cached)
+            scheduling["baseline_cache_hit"] = True
+
+        _validate_replanning_baseline_scheduling(parameters, scheduling)
+        output_root.mkdir(parents=True, exist_ok=True)
+        _atomic_json(
+            output_root / "frozen_m4_baseline_evidence.json",
+            {
+                "baseline_source": scheduling["baseline_source"],
+                "baseline_cache_hit": scheduling["baseline_cache_hit"],
+                "baseline_scheduling_evidence": scheduling[
+                    "baseline_scheduling_evidence"
+                ],
+                "baseline_scheduling_evidence_hash": scheduling[
+                    "baseline_scheduling_evidence_hash"
+                ],
+            },
+        )
+        return scheduling
+
+    def run_simulation(
+        self,
+        case: Mapping[str, Any],
+        output_root: Path,
+        scheduling: Mapping[str, Any],
+        run_id: str,
+    ) -> dict[str, Any]:
+        parameters = _parameters(case)
+        plan_payload = scheduling.get("best_plan")
+        if not isinstance(plan_payload, Mapping):
+            raise TreatmentIntegrityError("Scheduling did not return a best_plan.")
+        plan = SchedulePlan(**plan_payload)
+        family = str(parameters["treatment_family"])
+        treatment_id = str(parameters["treatment_id"])
+        if family == "replanning":
+            simulation_config = {
+                "D0": SimulationConfig(
+                    enable_event_injection=False,
+                    enable_replanning=False,
+                ),
+                "D1": SimulationConfig(
+                    enable_event_injection=True,
+                    enable_replanning=False,
+                ),
+                "D2": SimulationConfig(
+                    enable_event_injection=True,
+                    enable_replanning=True,
+                    replan_policy="global",
+                    enable_global_fallback=False,
+                ),
+                "D4": SimulationConfig(
+                    enable_event_injection=True,
+                    enable_replanning=True,
+                    replan_policy="local_safe",
+                    max_scope_expansions=0,
+                    enable_global_fallback=False,
+                ),
+                "D5": SimulationConfig(
+                    enable_event_injection=True,
+                    enable_replanning=True,
+                    replan_policy="adaptive_safe",
+                    max_scope_expansions=1,
+                    enable_global_fallback=True,
+                ),
+            }.get(treatment_id)
+            if simulation_config is None:
+                raise UnsupportedTreatmentError(
+                    f"{treatment_id} has no executable SimulationConfig."
+                )
+        else:
+            simulation_config = SimulationConfig(
+                enable_event_injection=False,
+                enable_replanning=False,
+            )
+        with isolated_output_root(output_root):
+            state = load_warehouse_state(str(parameters["dataset_path"]))
+            result = SimulationService(simulation_config).run(state, plan)
+            result.run_id = run_id
+            result_path = Path(save_simulation_result(result)).resolve()
+            report_path = Path(save_simulation_report(result.report)).resolve()
+        return {
+            "success": True,
+            "result": to_jsonable(result),
+            "result_path": str(result_path),
+            "report_path": str(report_path),
+            "config": asdict(simulation_config),
+        }
+
+
+def build_production_experiment_treatment(
+    *,
+    treatment_id: str,
+    family: str,
+    ablated_components: Sequence[str] = (),
+) -> ExperimentTreatment:
+    """Build the exact executable treatment, including fail-closed M1 isolation."""
+
+    treatment = ExperimentTreatment.preset(
+        "M4" if family == "debate" else treatment_id,  # type: ignore[arg-type]
+        ablate_roles=tuple(ablated_components),
+        debate_treatment_id=(
+            treatment_id if family == "debate" else None
+        ),  # type: ignore[arg-type]
+    )
+    if treatment_id == "M1":
+        # M1 is the pure single-Dispatcher treatment.  Leaving the advisor on
+        # would turn it into a two-decision-maker system and invalidate the
+        # intended ablation.
+        treatment = treatment.model_copy(
+            update={"optimization_advisor_enabled": False}
+        )
+    return treatment
+
+
+def _build_replanning_baseline_evidence(
+    parameters: Mapping[str, Any],
+    scheduling: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build the stable M4 scheduling chain shared by paired D treatments."""
+
+    workflow = scheduling.get("workflow_state")
+    workflow = dict(workflow) if isinstance(workflow, Mapping) else {}
+    plan = scheduling.get("best_plan")
+    plan = dict(plan) if isinstance(plan, Mapping) else {}
+    candidates = workflow.get("candidate_plans")
+    candidate_identities = (
+        [_plan_identity(item) for item in candidates if isinstance(item, Mapping)]
+        if isinstance(candidates, list)
+        else []
+    )
+    candidate_identities = [
+        item for item in candidate_identities if item["plan_fingerprint"]
+    ]
+    candidate_identities.sort(key=lambda item: str(item["plan_id"]))
+    configured = scheduling.get("configured_experiment_treatment")
+    configured = dict(configured) if isinstance(configured, Mapping) else {}
+    initial_best = workflow.get("initial_best_plan")
+    return {
+        "schema_version": "replanning_baseline_evidence_v1",
+        "baseline_source": "frozen_M4_mock",
+        "initial_plan_block_id": parameters.get("initial_plan_block_id"),
+        "dataset_hash": parameters.get("dataset_hash"),
+        "layout_hash": parameters.get("layout_hash"),
+        "standard_event_schedule_hash": parameters.get(
+            "standard_event_schedule_hash"
+        ),
+        "event_input_hash": parameters.get("event_input_hash"),
+        "scheduling_execution_mode": "mock",
+        "scheduling_treatment_id": configured.get("treatment_id"),
+        "scheduling_debate_treatment_id": configured.get(
+            "debate_treatment_id"
+        ),
+        "baseline_run_id": scheduling.get("baseline_run_id"),
+        "candidate_plan_identities": candidate_identities,
+        "initial_best_plan": (
+            _plan_identity(initial_best)
+            if isinstance(initial_best, Mapping)
+            else {"plan_id": None, "plan_fingerprint": None}
+        ),
+        "judge_selected_candidate_id": workflow.get(
+            "judge_selected_candidate_id"
+        ),
+        "adopted_optimized_plan_id": workflow.get(
+            "adopted_optimized_plan_id"
+        ),
+        "simulation_input_plan": _plan_identity(plan),
+    }
+
+
+def _plan_identity(plan: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "plan_id": plan.get("plan_id"),
+        "plan_fingerprint": build_plan_fingerprint(plan),
+    }
+
+
+def _validate_replanning_baseline_scheduling(
+    parameters: Mapping[str, Any],
+    scheduling: Mapping[str, Any],
+) -> None:
+    """Fail closed when a D treatment did not inherit the frozen M4 plan."""
+
+    failures: list[str] = []
+    if scheduling.get("baseline_source") != "frozen_M4_mock":
+        failures.append("baseline_source_not_frozen_M4_mock")
+    if scheduling.get("effective_llm_mode") != "mock":
+        failures.append("replanning_baseline_not_mock")
+    configured = scheduling.get("configured_experiment_treatment")
+    configured = dict(configured) if isinstance(configured, Mapping) else {}
+    if configured.get("treatment_id") != "M4":
+        failures.append("replanning_baseline_not_M4")
+    evidence = scheduling.get("baseline_scheduling_evidence")
+    evidence = dict(evidence) if isinstance(evidence, Mapping) else {}
+    observed_hash = scheduling.get("baseline_scheduling_evidence_hash")
+    if not evidence:
+        failures.append("missing_replanning_baseline_evidence")
+    elif not observed_hash or hash_json(evidence) != observed_hash:
+        failures.append("replanning_baseline_evidence_hash_mismatch")
+    expected = {
+        "initial_plan_block_id": parameters.get("initial_plan_block_id"),
+        "dataset_hash": parameters.get("dataset_hash"),
+        "layout_hash": parameters.get("layout_hash"),
+        "standard_event_schedule_hash": parameters.get(
+            "standard_event_schedule_hash"
+        ),
+        "event_input_hash": parameters.get("event_input_hash"),
+    }
+    for name, value in expected.items():
+        if evidence.get(name) != value:
+            failures.append(f"replanning_baseline_{name}_mismatch")
+    plan = scheduling.get("best_plan")
+    plan = dict(plan) if isinstance(plan, Mapping) else {}
+    identity = (
+        _plan_identity(plan)
+        if plan
+        else {"plan_id": None, "plan_fingerprint": None}
+    )
+    if identity["plan_id"] is None or identity["plan_fingerprint"] is None:
+        failures.append("missing_replanning_baseline_plan")
+    if evidence.get("simulation_input_plan") != identity:
+        failures.append("replanning_baseline_plan_identity_mismatch")
+    if failures:
+        raise TreatmentIntegrityError("; ".join(sorted(set(failures))))
+
+
+def _load_completed_replanning_baselines(
+    campaign: ResearchCampaign,
+) -> dict[str, dict[str, Any]]:
+    """Recover paired D baseline signatures when a campaign is resumed."""
+
+    registry: dict[str, dict[str, Any]] = {}
+    for item in campaign.rebuild_summary().get("completed_cases", []):
+        summary = item.get("result_summary", {})
+        if not isinstance(summary, Mapping):
+            continue
+        if summary.get("treatment_family") != "replanning":
+            continue
+        _apply_replanning_pairing_integrity(dict(summary), registry)
+    return registry
+
+
+def _apply_replanning_pairing_integrity(
+    summary: dict[str, Any],
+    registry: dict[str, dict[str, Any]],
+) -> None:
+    """Require every D policy in one scenario block to consume one M4 plan."""
+
+    if summary.get("treatment_family") != "replanning":
+        return
+    failures = list(summary.get("integrity_failures", []))
+    block_id = str(summary.get("initial_plan_block_id") or "")
+    if not block_id:
+        failures.append("missing_replanning_initial_plan_block_id")
+    signature = {
+        "baseline_source": summary.get("replanning_baseline_source"),
+        "dataset_hash": summary.get("dataset_hash"),
+        "event_input_hash": summary.get("event_input_hash"),
+        "standard_event_schedule_hash": summary.get(
+            "standard_event_schedule_hash"
+        ),
+        "plan_id": summary.get("planning_plan_id"),
+        "plan_fingerprint": summary.get("planning_plan_fingerprint"),
+        "scheduling_evidence_hash": summary.get(
+            "replanning_baseline_scheduling_evidence_hash"
+        ),
+    }
+    required = {
+        "baseline_source": "frozen_M4_mock",
+        "dataset_hash": summary.get("dataset_hash"),
+        "event_input_hash": summary.get("event_input_hash"),
+        "standard_event_schedule_hash": summary.get(
+            "standard_event_schedule_hash"
+        ),
+    }
+    for name, expected in required.items():
+        if signature.get(name) != expected or expected in {None, ""}:
+            failures.append(f"invalid_replanning_pair_signature:{name}")
+    for name in ("plan_id", "plan_fingerprint", "scheduling_evidence_hash"):
+        if not signature.get(name):
+            failures.append(f"invalid_replanning_pair_signature:{name}")
+    if block_id:
+        existing = registry.get(block_id)
+        if existing is None and not failures:
+            registry[block_id] = signature
+        elif existing is not None:
+            for name, expected in existing.items():
+                if signature.get(name) != expected:
+                    failures.append(
+                        f"paired_replanning_baseline_mismatch:{name}"
+                    )
+    summary["replanning_pair_signature"] = signature
+    summary["replanning_pair_verified"] = not failures
+    summary["integrity_failures"] = sorted(set(failures))
+    summary["valid_completed_case"] = not failures
+    summary["treatment_integrity_valid"] = not failures
+
+
+def execute_campaign(
+    campaign_root: str | Path,
+    *,
+    resume: bool = True,
+    case_ids: Sequence[str] | None = None,
+    executor: CaseExecutor | None = None,
+    verify_environment: bool = True,
+    repo_root: str | Path = ".",
+    stop_on_error: bool = False,
+) -> dict[str, Any]:
+    """Execute registered cases and preserve all failures for later resume."""
+
+    campaign = ResearchCampaign(campaign_root)
+    manifest = campaign.manifest
+    config = manifest.get("config", {})
+    data_paths = _campaign_data_paths(campaign)
+    if verify_environment:
+        if config.get("formal_phase") and _tracked_worktree_dirty(Path(repo_root)):
+            raise CampaignIntegrityError(
+                "Formal campaigns require a clean tracked worktree so the Git commit "
+                "identifies the executed source exactly."
+            )
+        campaign.verify_environment(
+            config=config,
+            data_paths=data_paths,
+            repo_root=repo_root,
+        )
+    selected = set(case_ids or campaign.case_ids())
+    unknown = sorted(selected - set(campaign.case_ids()))
+    if unknown:
+        raise KeyError(f"Unregistered case_id(s): {', '.join(unknown)}")
+    adapter = executor or ProductionCaseExecutor()
+    counts = {"completed": 0, "skipped": 0, "failed": 0}
+    failures: list[dict[str, str]] = []
+    replanning_baselines = _load_completed_replanning_baselines(campaign)
+
+    for case in campaign.iter_case_specs():
+        case_id = str(case["case_id"])
+        if case_id not in selected:
+            continue
+        claim = campaign.claim_case(case_id, resume=resume)
+        if claim.should_skip:
+            counts["skipped"] += 1
+            continue
+        assert claim.attempt_id is not None and claim.attempt_dir is not None
+        output_dir = campaign.attempt_output_dir(case_id, claim.attempt_id)
+        runtime_output = output_dir / "runtime"
+        scheduling_output = runtime_output / "scheduling"
+        simulation_output = runtime_output / "simulation"
+        scheduling_output.mkdir(parents=True, exist_ok=True)
+        simulation_output.mkdir(parents=True, exist_ok=True)
+        run_id = (
+            f"{manifest['campaign_id']}__{case_id}__{claim.attempt_id}"
+        )
+        started = time.perf_counter()
+        produced_paths: list[Path] = []
+        try:
+            support_stage = campaign.begin_stage(
+                case_id,
+                claim.attempt_id,
+                "support_check",
+                input_payload=_parameters(case),
+            )
+            capability = treatment_capability(
+                str(_parameters(case)["treatment_id"]),
+                ablated_roles=tuple(
+                    _parameters(case).get("ablated_agent_roles", ())
+                ),
+            )
+            if not capability.supported:
+                support_stage.fail(
+                    UnsupportedTreatmentError(capability.reason or "unsupported"),
+                    metadata=capability.to_dict(),
+                )
+                raise UnsupportedTreatmentError(
+                    capability.reason or f"{capability.treatment_id} is unsupported"
+                )
+            support_stage.complete(metadata=capability.to_dict())
+
+            schedule_stage = campaign.begin_stage(
+                case_id,
+                claim.attempt_id,
+                (
+                    "langgraph_workflow"
+                    if (
+                        capability.family in {"collaboration", "debate"}
+                        and capability.treatment_id != "M0"
+                    )
+                    else "algorithm_scheduling"
+                ),
+                input_payload={
+                    "case": _parameters(case),
+                    "evaluation_weight_hash": config.get("evaluation_weight_hash"),
+                },
+            )
+            schedule_started = time.perf_counter()
+            try:
+                scheduling = adapter.run_scheduling(
+                    case,
+                    scheduling_output,
+                    run_id,
+                )
+            except Exception as exc:
+                schedule_stage.fail(
+                    exc,
+                    metadata={
+                        "duration_seconds_measured": (
+                            time.perf_counter() - schedule_started
+                        )
+                    },
+                )
+                raise
+            schedule_seconds = time.perf_counter() - schedule_started
+            schedule_path = output_dir / "scheduling_result.json"
+            _atomic_json(schedule_path, scheduling)
+            produced_paths.append(schedule_path)
+            if not scheduling.get("success"):
+                schedule_stage.fail(
+                    TreatmentIntegrityError("Production scheduling returned success=false"),
+                    metadata={"duration_seconds_measured": schedule_seconds},
+                )
+                raise TreatmentIntegrityError(
+                    "Production scheduling returned success=false"
+                )
+            schedule_stage.complete(
+                output_paths=[schedule_path, scheduling_output],
+                metadata={"duration_seconds_measured": schedule_seconds},
+            )
+
+            simulation_stage = campaign.begin_stage(
+                case_id,
+                claim.attempt_id,
+                "simulation",
+                input_payload={
+                    "plan_id": _nested(
+                        scheduling,
+                        "best_plan",
+                        "plan_id",
+                    ),
+                    "treatment_id": capability.treatment_id,
+                },
+            )
+            simulation_started = time.perf_counter()
+            try:
+                simulation = adapter.run_simulation(
+                    case,
+                    simulation_output,
+                    scheduling,
+                    run_id,
+                )
+            except Exception as exc:
+                simulation_stage.fail(
+                    exc,
+                    metadata={
+                        "duration_seconds_measured": (
+                            time.perf_counter() - simulation_started
+                        )
+                    },
+                )
+                raise
+            simulation_seconds = time.perf_counter() - simulation_started
+            simulation_summary_path = output_dir / "simulation_result.json"
+            _atomic_json(simulation_summary_path, simulation)
+            produced_paths.append(simulation_summary_path)
+            if not simulation.get("success"):
+                simulation_stage.fail(
+                    TreatmentIntegrityError("Simulation returned success=false"),
+                    metadata={"duration_seconds_measured": simulation_seconds},
+                )
+                raise TreatmentIntegrityError("Simulation returned success=false")
+            simulation_stage.complete(
+                output_paths=[simulation_summary_path],
+                metadata={"duration_seconds_measured": simulation_seconds},
+            )
+
+            summary = build_result_summary(
+                case,
+                scheduling,
+                simulation,
+                run_id=run_id,
+                evaluation_weight_hash=str(
+                    config.get("evaluation_weight_hash", "")
+                ),
+                duration_seconds=time.perf_counter() - started,
+                scheduling_seconds=schedule_seconds,
+                simulation_seconds=simulation_seconds,
+            )
+            _apply_replanning_pairing_integrity(
+                summary,
+                replanning_baselines,
+            )
+            summary_path = output_dir / "case_evidence.json"
+            _atomic_json(summary_path, summary)
+            produced_paths.extend([summary_path, runtime_output])
+            if not summary["treatment_integrity_valid"]:
+                raise TreatmentIntegrityError(
+                    "; ".join(summary["integrity_failures"])
+                )
+            campaign.complete_attempt(
+                case_id,
+                claim.attempt_id,
+                result_summary=summary,
+                output_paths=produced_paths,
+            )
+            counts["completed"] += 1
+        except Exception as exc:
+            campaign.fail_attempt(
+                case_id,
+                claim.attempt_id,
+                exc,
+                result_summary={
+                    "run_id": run_id,
+                    "treatment_id": _parameters(case).get("treatment_id"),
+                    "failure_type": type(exc).__name__,
+                    "duration_seconds": round(time.perf_counter() - started, 6),
+                },
+            )
+            counts["failed"] += 1
+            failures.append(
+                {
+                    "case_id": case_id,
+                    "error_type": type(exc).__name__,
+                    "error": str(sanitize_for_persistence(str(exc))),
+                }
+            )
+            if stop_on_error:
+                break
+    summary = campaign.rebuild_summary()
+    return {
+        "campaign_id": manifest["campaign_id"],
+        "execution_counts": counts,
+        "failures": failures,
+        "campaign_status_counts": summary["status_counts"],
+    }
+
+
+def build_result_summary(
+    case: Mapping[str, Any],
+    scheduling: Mapping[str, Any],
+    simulation: Mapping[str, Any],
+    *,
+    run_id: str,
+    evaluation_weight_hash: str,
+    duration_seconds: float,
+    scheduling_seconds: float,
+    simulation_seconds: float,
+) -> dict[str, Any]:
+    """Build one analysis record whose required evidence is fail-closed."""
+
+    parameters = _parameters(case)
+    plan = scheduling.get("best_plan")
+    plan = dict(plan) if isinstance(plan, Mapping) else {}
+    plan_metrics = (
+        dict(plan.get("metrics", {}))
+        if isinstance(plan.get("metrics"), Mapping)
+        else {}
+    )
+    simulation_payload = simulation.get("result")
+    simulation_payload = (
+        dict(simulation_payload)
+        if isinstance(simulation_payload, Mapping)
+        else {}
+    )
+    simulation_metrics = (
+        dict(simulation_payload.get("metrics", {}))
+        if isinstance(simulation_payload.get("metrics"), Mapping)
+        else {}
+    )
+    task_metrics = (
+        dict(simulation_payload.get("task_metrics", {}))
+        if isinstance(simulation_payload.get("task_metrics"), Mapping)
+        else {}
+    )
+    energy_metrics = (
+        dict(simulation_payload.get("energy_metrics", {}))
+        if isinstance(simulation_payload.get("energy_metrics"), Mapping)
+        else {}
+    )
+    deadline_metrics = (
+        dict(simulation_payload.get("deadline_metrics", {}))
+        if isinstance(simulation_payload.get("deadline_metrics"), Mapping)
+        else {}
+    )
+    conflict_metrics = (
+        dict(simulation_payload.get("runtime_conflict_report", {}))
+        if isinstance(
+            simulation_payload.get("runtime_conflict_report"), Mapping
+        )
+        else {}
+    )
+    quality_metrics = (
+        dict(simulation_payload.get("quality_report", {}))
+        if isinstance(simulation_payload.get("quality_report"), Mapping)
+        else {}
+    )
+    simulation_config = (
+        dict(simulation.get("config", {}))
+        if isinstance(simulation.get("config"), Mapping)
+        else {}
+    )
+    workflow = scheduling.get("workflow_state")
+    workflow = dict(workflow) if isinstance(workflow, Mapping) else {}
+    workflow_metadata = (
+        dict(workflow.get("metadata", {}))
+        if isinstance(workflow.get("metadata"), Mapping)
+        else {}
+    )
+    configured_treatment = scheduling.get("configured_experiment_treatment")
+    if not isinstance(configured_treatment, Mapping):
+        configured_treatment = workflow_metadata.get("experiment_treatment")
+    configured_treatment = (
+        dict(configured_treatment)
+        if isinstance(configured_treatment, Mapping)
+        else {}
+    )
+    debate = (
+        dict(workflow.get("a2a_debate", {}))
+        if isinstance(workflow.get("a2a_debate"), Mapping)
+        else {}
+    )
+    llm = _llm_evidence(
+        workflow,
+        str(parameters.get("run_mode")),
+        configured_treatment=configured_treatment,
+    )
+    actual_by_wave = plan_metrics.get("actual_strategy_by_wave", {})
+    actual_values = sorted(
+        {
+            str(value)
+            for value in (
+                actual_by_wave.values()
+                if isinstance(actual_by_wave, Mapping)
+                else ()
+            )
+        }
+    )
+    actual_strategy = str(
+        plan_metrics.get("actual_strategy")
+        or plan.get("strategy_name")
+        or ""
+    )
+    if not actual_values and actual_strategy:
+        actual_values = [actual_strategy]
+    requested_strategy = scheduling.get("requested_strategy")
+    fallback = bool(
+        requested_strategy
+        and (
+            actual_strategy != requested_strategy
+            or any(value != requested_strategy for value in actual_values)
+        )
+    )
+    integrity_failures: list[str] = []
+    if parameters.get("support_status") != "supported":
+        integrity_failures.append("preregistered_treatment_unsupported")
+    if requested_strategy and fallback:
+        integrity_failures.append(
+            f"strategy_fallback:{requested_strategy}->{actual_strategy or actual_values}"
+        )
+    run_mode = str(parameters.get("run_mode"))
+    if run_mode in {"fast_real", "full_real"} and not llm["real_run_valid"]:
+        integrity_failures.append("real_llm_contract_not_satisfied")
+    if (
+        str(parameters.get("treatment_family")) in {"collaboration", "debate"}
+        and run_mode == "mock"
+        and llm["real_api_call_count"] > 0
+    ):
+        integrity_failures.append("mock_treatment_observed_real_api_call")
+    if str(parameters.get("treatment_family")) == "debate":
+        observed_debate_treatment = str(debate.get("treatment_id") or "")
+        if observed_debate_treatment != str(parameters.get("treatment_id")):
+            integrity_failures.append(
+                "debate_treatment_mismatch:"
+                f"{parameters.get('treatment_id')}->{observed_debate_treatment or 'missing'}"
+            )
+    if str(parameters.get("treatment_id")) == "M1":
+        enabled_roles = set(
+            configured_treatment.get("enabled_agent_roles", ())
+            if isinstance(configured_treatment, Mapping)
+            else ()
+        )
+        if enabled_roles != {AgentRole.DISPATCHER.value}:
+            integrity_failures.append(
+                "M1_not_pure_dispatcher:"
+                + ",".join(sorted(str(role) for role in enabled_roles))
+            )
+        if configured_treatment.get("optimization_advisor_enabled") is not False:
+            integrity_failures.append("M1_optimization_advisor_not_disabled")
+        if llm.get("optimization_advisor_source") not in {
+            None,
+            "",
+            "disabled_by_experiment_treatment",
+        }:
+            integrity_failures.append("M1_observed_optimization_advisor_execution")
+
+    ablated_components = tuple(
+        str(item)
+        for item in (
+            parameters.get("ablated_components")
+            or parameters.get("ablated_agent_roles", ())
+        )
+    )
+    observed_role_ablation = (
+        dict(workflow_metadata.get("observed_role_ablation", {}))
+        if isinstance(workflow_metadata.get("observed_role_ablation"), Mapping)
+        else {}
+    )
+    for component in ablated_components:
+        if component == "optimization_advisor":
+            if configured_treatment.get("optimization_advisor_enabled") is not False:
+                integrity_failures.append(
+                    "optimization_advisor_ablation_not_configured"
+                )
+        elif component == "parameter_validator":
+            if configured_treatment.get("parameter_validator_enabled") is not False:
+                integrity_failures.append(
+                    "parameter_validator_ablation_not_configured"
+                )
+        elif observed_role_ablation.get(component) != (
+            "skipped_before_agent_execution"
+        ):
+            integrity_failures.append(
+                f"role_ablation_not_observed:{component}"
+            )
+    observed_weight_hash = _observed_evaluation_weight_hash(
+        workflow,
+        plan_metrics,
+    )
+    observed_weights = (
+        dict(plan_metrics.get("game_scoring_weights", {}))
+        if isinstance(plan_metrics.get("game_scoring_weights"), Mapping)
+        else {}
+    )
+    if not observed_weight_hash:
+        integrity_failures.append("missing_observed_evaluation_weight_hash")
+    elif observed_weight_hash != evaluation_weight_hash:
+        integrity_failures.append("evaluation_weight_hash_changed")
+    if not observed_weights:
+        integrity_failures.append("missing_observed_evaluation_weights")
+    elif hash_json(observed_weights) != observed_weight_hash:
+        integrity_failures.append("observed_evaluation_weight_evidence_mismatch")
+    if not plan_metrics.get("game_scoring_evidence_schema_version"):
+        integrity_failures.append("missing_game_scoring_evidence_schema_version")
+    if not plan_metrics.get("game_scoring_evidence_schema_hash"):
+        integrity_failures.append("missing_game_scoring_evidence_schema_hash")
+    if not plan:
+        integrity_failures.append("missing_best_plan")
+    if not simulation_payload:
+        integrity_failures.append("missing_simulation_result")
+    dynamic_event_evidence: dict[str, Any] = {}
+    if str(parameters.get("treatment_family")) == "replanning":
+        try:
+            _validate_replanning_baseline_scheduling(parameters, scheduling)
+        except TreatmentIntegrityError as exc:
+            integrity_failures.extend(
+                f"replanning_baseline_contract:{item.strip()}"
+                for item in str(exc).split(";")
+                if item.strip()
+            )
+        dynamic_event_evidence = _dynamic_event_evidence(
+            parameters,
+            simulation_payload,
+            simulation_config,
+            integrity_failures,
+        )
+
+    planning_plan_id = _required_text(
+        plan.get("plan_id"),
+        "planning_plan_id",
+        integrity_failures,
+    )
+    planning_fingerprint = build_plan_fingerprint(plan)
+    if not planning_fingerprint:
+        integrity_failures.append("missing_planning_plan_fingerprint")
+    canonical_score = _required_number(
+        plan_metrics,
+        "canonical_score",
+        "planning.canonical_score",
+        integrity_failures,
+    )
+    hard_feasible_raw = plan_metrics.get("hard_constraint_feasible")
+    if not isinstance(hard_feasible_raw, bool):
+        integrity_failures.append("missing_planning_hard_constraint_feasible")
+    hard_feasible = hard_feasible_raw is True
+
+    planning_objectives = (
+        dict(plan_metrics.get("game_objective_details", {}))
+        if isinstance(plan_metrics.get("game_objective_details"), Mapping)
+        else {}
+    )
+    planning_deadline = (
+        dict(
+            _nested(
+                planning_objectives,
+                "deadline_satisfaction",
+                "raw_value",
+            )
+            or {}
+        )
+        if isinstance(
+            _nested(
+                planning_objectives,
+                "deadline_satisfaction",
+                "raw_value",
+            ),
+            Mapping,
+        )
+        else {}
+    )
+    planning_task_fields = {
+        "planning_assigned_task_count": _required_number(
+            plan_metrics,
+            "assigned_task_count",
+            "planning.assigned_task_count",
+            integrity_failures,
+        ),
+        "planning_unassigned_task_count": _required_number(
+            plan_metrics,
+            "unassigned_task_count",
+            "planning.unassigned_task_count",
+            integrity_failures,
+        ),
+        "planning_path_planned_count": _required_number(
+            plan_metrics,
+            "path_planned_count",
+            "planning.path_planned_count",
+            integrity_failures,
+        ),
+        "planning_path_failed_count": _required_number(
+            plan_metrics,
+            "path_failed_count",
+            "planning.path_failed_count",
+            integrity_failures,
+        ),
+    }
+    planning_deadline_fields = {
+        "planning_deadline_evaluated_task_count": _required_number(
+            planning_deadline,
+            "evaluated",
+            "planning.deadline.evaluated",
+            integrity_failures,
+        ),
+        "planning_on_time_task_count": _required_number(
+            planning_deadline,
+            "on_time",
+            "planning.deadline.on_time",
+            integrity_failures,
+        ),
+        "planning_average_lateness": _required_number(
+            planning_deadline,
+            "average_delay",
+            "planning.deadline.average_delay",
+            integrity_failures,
+        ),
+        "planning_deadline_satisfaction_normalized": _required_number(
+            planning_objectives.get("deadline_satisfaction", {}),
+            "normalized_value",
+            "planning.deadline.normalized_value",
+            integrity_failures,
+        ),
+    }
+    planning_energy_fields = {
+        "planning_minimum_battery": _planning_minimum_battery(plan),
+        "planning_robots_below_warning_threshold": _required_number(
+            plan_metrics,
+            "energy_low_battery_robot_count",
+            "planning.energy.low_battery_robot_count",
+            integrity_failures,
+        ),
+        "planning_robots_below_critical_threshold": _required_number(
+            plan_metrics,
+            "energy_critical_robot_count",
+            "planning.energy.critical_robot_count",
+            integrity_failures,
+        ),
+        "planning_energy_infeasible_assignment_count": _required_number(
+            plan_metrics,
+            "energy_infeasible_assignment_count",
+            "planning.energy.infeasible_assignment_count",
+            integrity_failures,
+        ),
+        "planning_charging_decision_count": _required_number(
+            plan_metrics,
+            "charging_decision_count",
+            "planning.energy.charging_decision_count",
+            integrity_failures,
+        ),
+        "planning_queued_charging_request_count": _required_number(
+            plan_metrics,
+            "queue_for_charging_count",
+            "planning.energy.queue_for_charging_count",
+            integrity_failures,
+        ),
+    }
+    if planning_energy_fields["planning_minimum_battery"] is None:
+        integrity_failures.append("missing_metric:planning.energy.minimum_battery")
+    planning_conflict_fields = {
+        "planning_traffic_conflict_count": _required_number(
+            plan_metrics,
+            "traffic_conflict_count",
+            "planning.conflict.total",
+            integrity_failures,
+        ),
+        "planning_vertex_conflict_count": _required_number(
+            plan_metrics,
+            "traffic_vertex_conflict_count",
+            "planning.conflict.vertex",
+            integrity_failures,
+        ),
+        "planning_edge_swap_conflict_count": _required_number(
+            plan_metrics,
+            "traffic_edge_conflict_count",
+            "planning.conflict.edge_swap",
+            integrity_failures,
+        ),
+        "planning_traffic_severity_score": _required_number(
+            plan_metrics,
+            "traffic_severity_score",
+            "planning.conflict.severity",
+            integrity_failures,
+        ),
+    }
+
+    required_task_names = (
+        "planned_tasks",
+        "simulated_tasks",
+        "completed_tasks",
+        "failed_tasks",
+        "unassigned_tasks",
+        "inserted_runtime_tasks",
+        "completion_rate",
+    )
+    required_deadline_names = (
+        "total_task_count",
+        "completed_task_count",
+        "on_time_task_count",
+        "late_task_count",
+        "total_lateness",
+        "average_lateness",
+        "max_lateness",
+        "deadline_satisfaction_normalized",
+    )
+    required_energy_names = (
+        "minimum_battery",
+        "robots_below_warning_threshold",
+        "robots_below_critical_threshold",
+        "energy_failure_count",
+        "charging_action_count",
+        "unserved_charging_request_count",
+    )
+    required_conflict_names = (
+        "runtime_collision_events",
+        "edge_swap_events",
+        "shared_resource_waits",
+        "congestion_exposure_samples",
+        "proximity_warnings",
+        "duplicate_frame_samples_removed",
+    )
+    required_quality_names = (
+        "actual_completion",
+        "deadline_delay",
+        "collision_count",
+        "waiting_time",
+        "energy_failure",
+        "replan_success",
+    )
+    execution_task_fields = {
+        f"execution_{name}": _required_number(
+            task_metrics,
+            name,
+            f"execution.task_metrics.{name}",
+            integrity_failures,
+        )
+        for name in required_task_names
+    }
+    execution_deadline_fields = {
+        f"execution_{name}": _required_number(
+            deadline_metrics,
+            name,
+            f"execution.deadline_metrics.{name}",
+            integrity_failures,
+        )
+        for name in required_deadline_names
+    }
+    execution_energy_fields = {
+        f"execution_{name}": _required_number(
+            energy_metrics,
+            name,
+            f"execution.energy_metrics.{name}",
+            integrity_failures,
+        )
+        for name in required_energy_names
+    }
+    execution_conflict_fields = {
+        f"execution_{name}": _required_number(
+            conflict_metrics,
+            name,
+            f"execution.runtime_conflict_report.{name}",
+            integrity_failures,
+        )
+        for name in required_conflict_names
+    }
+    execution_quality_fields = {
+        f"execution_quality_{name}": _required_number(
+            quality_metrics,
+            name,
+            f"execution.quality_report.{name}",
+            integrity_failures,
+        )
+        for name in required_quality_names
+    }
+    replan_evidence = _extract_replan_evidence(
+        simulation_payload,
+        planning_plan_id=planning_plan_id,
+        planning_plan_fingerprint=planning_fingerprint,
+        integrity_failures=integrity_failures,
+    )
+    if dynamic_event_evidence:
+        raw_triggers = simulation_payload.get("replan_triggers")
+        if not isinstance(raw_triggers, list):
+            integrity_failures.append(
+                "missing_runtime_metric:execution.replan_triggers"
+            )
+            raw_triggers = []
+        if len(raw_triggers) != int(
+            dynamic_event_evidence.get(
+                "dynamic_event_replan_triggered_count",
+                0,
+            )
+        ):
+            integrity_failures.append("dynamic_event_replan_trigger_count_mismatch")
+        if replan_evidence["execution_applied_replan_count"] != int(
+            dynamic_event_evidence.get(
+                "dynamic_event_replan_applied_count",
+                0,
+            )
+        ):
+            integrity_failures.append("dynamic_event_replan_applied_count_mismatch")
+    required_replan_metrics = {
+        "execution_total_replan_count": _required_number(
+            simulation_metrics,
+            "total_replan_count",
+            "execution.metrics.total_replan_count",
+            integrity_failures,
+        ),
+        "execution_successful_replan_count": _required_number(
+            simulation_metrics,
+            "successful_replan_count",
+            "execution.metrics.successful_replan_count",
+            integrity_failures,
+        ),
+        "execution_failed_replan_count": _required_number(
+            simulation_metrics,
+            "failed_replan_count",
+            "execution.metrics.failed_replan_count",
+            integrity_failures,
+        ),
+        "execution_replan_time_seconds": _required_number(
+            simulation_metrics,
+            "replan_time_seconds",
+            "execution.metrics.replan_time_seconds",
+            integrity_failures,
+        ),
+    }
+    replan_policy = _required_text(
+        simulation_metrics.get("replan_policy"),
+        "execution.metrics.replan_policy",
+        integrity_failures,
+    )
+    if (
+        required_replan_metrics["execution_total_replan_count"] is not None
+        and int(required_replan_metrics["execution_total_replan_count"])
+        != replan_evidence["execution_replan_result_count"]
+    ):
+        integrity_failures.append("replan_result_count_metric_mismatch")
+    if (
+        required_replan_metrics["execution_successful_replan_count"] is not None
+        and int(required_replan_metrics["execution_successful_replan_count"])
+        != replan_evidence["execution_applied_replan_count"]
+    ):
+        integrity_failures.append("successful_replan_metric_mismatch")
+    expected_failed_replans = (
+        replan_evidence["execution_replan_result_count"]
+        - replan_evidence["execution_applied_replan_count"]
+    )
+    if (
+        required_replan_metrics["execution_failed_replan_count"] is not None
+        and int(required_replan_metrics["execution_failed_replan_count"])
+        != expected_failed_replans
+    ):
+        integrity_failures.append("failed_replan_metric_mismatch")
+    expected_replan_success = (
+        replan_evidence["execution_applied_replan_count"]
+        / replan_evidence["execution_replan_result_count"]
+        if replan_evidence["execution_replan_result_count"]
+        else 1.0
+    )
+    observed_replan_success = execution_quality_fields[
+        "execution_quality_replan_success"
+    ]
+    if (
+        observed_replan_success is not None
+        and abs(observed_replan_success - expected_replan_success) > 1e-6
+    ):
+        integrity_failures.append("replan_success_quality_metric_mismatch")
+
+    completed = execution_task_fields["execution_completed_tasks"]
+    failed = execution_task_fields["execution_failed_tasks"]
+    completion_rate = execution_task_fields["execution_completion_rate"]
+    replan_attempt_count = int(
+        replan_evidence.get("execution_replan_attempt_count", 0) or 0
+    )
+    replan_applied_count = int(
+        replan_evidence.get("execution_applied_replan_count", 0) or 0
+    )
+    replan_applied_success_rate = (
+        replan_applied_count / replan_attempt_count
+        if replan_attempt_count > 0
+        else None
+    )
+    summary = {
+        "schema_version": CAMPAIGN_SCHEMA_VERSION,
+        "valid_completed_case": not integrity_failures,
+        "treatment_integrity_valid": not integrity_failures,
+        "integrity_failures": integrity_failures,
+        "run_id": run_id,
+        "case_id": case.get("case_id"),
+        "scenario_id": parameters.get("scenario_id"),
+        "dataset_hash": parameters.get("dataset_hash"),
+        "layout_id": parameters.get("layout_id"),
+        "layout_hash": parameters.get("layout_hash"),
+        "topology_id": parameters.get("topology_id"),
+        "profile_id": parameters.get("profile_id"),
+        "scale": parameters.get("scale"),
+        "robot_count": parameters.get("robot_count"),
+        "order_count": parameters.get("order_count"),
+        "seed": parameters.get("seed"),
+        "event_regime": parameters.get("event_regime"),
+        "repeat": parameters.get("repeat"),
+        "treatment_id": parameters.get("treatment_id"),
+        "analysis_treatment_id": parameters.get(
+            "analysis_treatment_id",
+            parameters.get("treatment_id"),
+        ),
+        "treatment_family": parameters.get("treatment_family"),
+        "analysis_family": parameters.get(
+            "analysis_family",
+            parameters.get("treatment_family"),
+        ),
+        "analysis_block_id": parameters.get("analysis_block_id"),
+        "observed_debate_treatment_id": debate.get("treatment_id"),
+        "debate_round_count": debate.get("round_count"),
+        "debate_status": debate.get("status"),
+        "debate_vote_count_by_candidate": debate.get(
+            "vote_count_by_candidate", {}
+        ),
+        "debate_conflict_count": debate.get("conflict_count", 0),
+        "debate_response_count": debate.get("response_count", 0),
+        "debate_compromise_directive_count": len(
+            debate.get("compromise_directives", [])
+            if isinstance(debate.get("compromise_directives"), list)
+            else []
+        ),
+        "debate_compromise_action_count": len(
+            debate.get("compromise_actions", [])
+            if isinstance(debate.get("compromise_actions"), list)
+            else []
+        ),
+        "ablated_agent_roles": parameters.get("ablated_agent_roles", []),
+        "ablated_components": list(ablated_components),
+        "configured_experiment_treatment": configured_treatment,
+        "configured_enabled_agent_roles": configured_treatment.get(
+            "enabled_agent_roles", []
+        ),
+        "configured_optimization_advisor_enabled": configured_treatment.get(
+            "optimization_advisor_enabled"
+        ),
+        "configured_parameter_validator_enabled": configured_treatment.get(
+            "parameter_validator_enabled"
+        ),
+        "observed_role_ablation": observed_role_ablation,
+        "event_input_hash": parameters.get("event_input_hash"),
+        "standard_event_schedule_hash": parameters.get(
+            "standard_event_schedule_hash"
+        ),
+        "registered_scheduled_event_count": parameters.get(
+            "scheduled_event_count"
+        ),
+        "replanning_baseline_source": scheduling.get("baseline_source"),
+        "replanning_baseline_run_id": scheduling.get("baseline_run_id"),
+        "replanning_baseline_cache_hit": scheduling.get(
+            "baseline_cache_hit"
+        ),
+        "replanning_baseline_scheduling_evidence": scheduling.get(
+            "baseline_scheduling_evidence"
+        ),
+        "replanning_baseline_scheduling_evidence_hash": scheduling.get(
+            "baseline_scheduling_evidence_hash"
+        ),
+        "initial_plan_block_id": parameters.get("initial_plan_block_id"),
+        "production_control": parameters.get("production_control"),
+        "run_mode": run_mode,
+        "effective_llm_mode": scheduling.get("effective_llm_mode"),
+        "evaluation_weight_hash": evaluation_weight_hash,
+        "observed_evaluation_weight_hash": observed_weight_hash,
+        "observed_evaluation_weights": observed_weights,
+        "game_scoring_evidence_schema_version": plan_metrics.get(
+            "game_scoring_evidence_schema_version"
+        ),
+        "game_scoring_evidence_schema_hash": plan_metrics.get(
+            "game_scoring_evidence_schema_hash"
+        ),
+        "requested_strategy": requested_strategy,
+        "actual_strategy": actual_strategy,
+        "actual_strategy_by_wave": actual_by_wave,
+        "strategy_fallback": fallback,
+        "planning_plan_id": planning_plan_id,
+        "planning_plan_fingerprint": planning_fingerprint,
+        "plan_id": planning_plan_id,
+        "plan_fingerprint": planning_fingerprint,
+        "planning_hard_constraint_feasible": hard_feasible,
+        "hard_constraint_feasible": hard_feasible,
+        "planning_hard_violation_count": _required_number(
+            plan_metrics,
+            "hard_violation_count",
+            "planning.hard_violation_count",
+            integrity_failures,
+        ),
+        "hard_violation_count": _number_or_none(
+            plan_metrics.get("hard_violation_count")
+        ),
+        "planning_canonical_score": canonical_score,
+        "canonical_score": canonical_score,
+        "planning_game_total_score": _required_number(
+            plan_metrics,
+            "game_total_score",
+            "planning.game_total_score",
+            integrity_failures,
+        ),
+        "game_total_score": _number_or_none(
+            plan_metrics.get("game_total_score")
+        ),
+        **planning_task_fields,
+        **planning_deadline_fields,
+        **planning_energy_fields,
+        **planning_conflict_fields,
+        "planning_rule_violation_count": _required_number(
+            plan_metrics,
+            "rule_violation_count",
+            "planning.quality.rule_violation_count",
+            integrity_failures,
+        ),
+        "planning_rule_critical_violation_count": _required_number(
+            plan_metrics,
+            "rule_critical_violation_count",
+            "planning.quality.rule_critical_violation_count",
+            integrity_failures,
+        ),
+        **execution_task_fields,
+        **execution_deadline_fields,
+        **execution_energy_fields,
+        **execution_conflict_fields,
+        **execution_quality_fields,
+        **dynamic_event_evidence,
+        **required_replan_metrics,
+        "execution_replan_policy": replan_policy,
+        **replan_evidence,
+        "execution_replan_applied_success_rate": (
+            replan_applied_success_rate
+        ),
+        "completion_rate": completion_rate,
+        "completed_tasks": _integer_or_none(completed),
+        "failed_tasks": _integer_or_none(failed),
+        "minimum_battery": execution_energy_fields[
+            "execution_minimum_battery"
+        ],
+        "energy_failure_count": _integer_or_none(
+            execution_energy_fields["execution_energy_failure_count"]
+        ),
+        "runtime_collision_events": _integer_or_none(
+            execution_conflict_fields["execution_runtime_collision_events"]
+        ),
+        "edge_swap_events": _integer_or_none(
+            execution_conflict_fields["execution_edge_swap_events"]
+        ),
+        "shared_resource_waits": _integer_or_none(
+            execution_conflict_fields["execution_shared_resource_waits"]
+        ),
+        "congestion_exposure_samples": _integer_or_none(
+            execution_conflict_fields[
+                "execution_congestion_exposure_samples"
+            ]
+        ),
+        "replan_count": _integer_or_none(
+            required_replan_metrics["execution_total_replan_count"]
+        ),
+        "replan_success_count": replan_evidence[
+            "execution_applied_replan_count"
+        ],
+        "duration_seconds": round(float(duration_seconds), 6),
+        "scheduling_seconds": round(float(scheduling_seconds), 6),
+        "simulation_seconds": round(float(simulation_seconds), 6),
+        **llm,
+        "data_origin": SYNTHETIC_DATA_ORIGIN,
+        "physical_measurement": False,
+    }
+    summary["valid_completed_case"] = not integrity_failures
+    summary["treatment_integrity_valid"] = not integrity_failures
+    summary["integrity_failures"] = sorted(set(integrity_failures))
+    return sanitize_for_persistence(summary)
+
+
+def _dynamic_event_evidence(
+    parameters: Mapping[str, Any],
+    simulation_payload: Mapping[str, Any],
+    simulation_config: Mapping[str, Any],
+    integrity_failures: list[str],
+) -> dict[str, Any]:
+    """Classify event exposure without relabelling a non-effect as a failure."""
+
+    registered = parameters.get("scheduled_events")
+    if not isinstance(registered, list):
+        integrity_failures.append("missing_registered_dynamic_event_schedule")
+        registered = []
+    schedule_hash = parameters.get("standard_event_schedule_hash")
+    if not schedule_hash:
+        integrity_failures.append("missing_standard_event_schedule_hash")
+    elif hash_json(registered) != schedule_hash:
+        integrity_failures.append("standard_event_schedule_hash_mismatch")
+    registered_count = parameters.get("scheduled_event_count")
+    if not isinstance(registered_count, int):
+        integrity_failures.append("missing_registered_scheduled_event_count")
+    elif registered_count != len(registered):
+        integrity_failures.append("registered_scheduled_event_count_mismatch")
+    event_path = Path(str(parameters.get("dataset_path") or "")) / "events.json"
+    expected_file_hash = parameters.get("event_input_hash")
+    if not expected_file_hash:
+        integrity_failures.append("missing_dynamic_event_input_hash")
+    elif event_path.is_file() and hash_file(event_path) != expected_file_hash:
+        integrity_failures.append("dynamic_event_input_hash_mismatch")
+
+    raw_exposures = simulation_payload.get("event_exposures")
+    if not isinstance(raw_exposures, list):
+        integrity_failures.append("missing_dynamic_event_exposure_evidence")
+        raw_exposures = []
+    exposures: dict[str, dict[str, Any]] = {}
+    for index, raw in enumerate(raw_exposures):
+        if not isinstance(raw, Mapping):
+            integrity_failures.append(f"invalid_dynamic_event_exposure:{index}")
+            continue
+        event_id = str(raw.get("event_id") or "")
+        if not event_id:
+            integrity_failures.append(f"missing_dynamic_event_id:{index}")
+            continue
+        if event_id in exposures:
+            integrity_failures.append(f"duplicate_dynamic_event_exposure:{event_id}")
+        exposures[event_id] = dict(raw)
+
+    registered_by_id = {
+        str(item.get("event_id")): dict(item)
+        for item in registered
+        if isinstance(item, Mapping) and item.get("event_id")
+    }
+    for event_id in sorted(set(exposures) - set(registered_by_id)):
+        integrity_failures.append(f"unregistered_dynamic_event:{event_id}")
+    injection_enabled = simulation_config.get("enable_event_injection") is True
+    replanning_enabled = simulation_config.get("enable_replanning") is True
+    event_rows: list[dict[str, Any]] = []
+    classification_counts: dict[str, int] = {}
+    for event_id, scheduled in registered_by_id.items():
+        observed = exposures.get(event_id, {})
+        scheduled_time = int(scheduled.get("trigger_time", -1))
+        if observed and int(observed.get("scheduled_time", -1)) != scheduled_time:
+            integrity_failures.append(
+                f"dynamic_event_scheduled_time_mismatch:{event_id}"
+            )
+        injected = observed.get("injected") is True
+        event_applied = observed.get("applied") is True
+        effective = observed.get("effective") is True
+        affected_robot_ids = list(observed.get("affected_robot_ids") or [])
+        affected_task_ids = list(observed.get("affected_task_ids") or [])
+        affected = bool(affected_robot_ids or affected_task_ids)
+        replan_triggered = observed.get("replan_triggered") is True
+        replan_attempted = observed.get("replan_attempted") is True
+        replan_applied = observed.get("replan_applied") is True
+        if not injection_enabled:
+            classification = "disabled_by_treatment"
+        elif not injected:
+            classification = "scheduled_not_injected"
+        elif not event_applied:
+            classification = "injected_not_applied"
+        elif not effective:
+            classification = "applied_not_effective"
+        elif not affected:
+            classification = "effective_without_affected_scope"
+        elif not replan_triggered:
+            classification = "effective_without_replan_trigger"
+        elif not replanning_enabled:
+            classification = "replan_triggered_but_disabled"
+        elif not replan_attempted:
+            classification = "replan_triggered_not_attempted"
+        elif not replan_applied:
+            classification = "replan_attempted_not_applied"
+        else:
+            classification = "replan_applied"
+        classification_counts[classification] = (
+            classification_counts.get(classification, 0) + 1
+        )
+        event_rows.append(
+            {
+                "event_id": event_id,
+                "event_type": scheduled.get("event_type"),
+                "scheduled_time": scheduled_time,
+                "scheduled": True,
+                "injected": injected,
+                "event_applied": event_applied,
+                "effective": effective,
+                "affected": affected,
+                "affected_robot_ids": affected_robot_ids,
+                "affected_task_ids": affected_task_ids,
+                "replan_triggered": replan_triggered,
+                "replan_attempted": replan_attempted,
+                "replan_applied": replan_applied,
+                "classification": classification,
+            }
+        )
+
+    metrics = (
+        dict(simulation_payload.get("metrics", {}))
+        if isinstance(simulation_payload.get("metrics"), Mapping)
+        else {}
+    )
+    active_scheduled_count = len(exposures)
+    derived_counts = {
+        "scheduled_event_count": active_scheduled_count,
+        "injected_event_count": sum(row["injected"] for row in event_rows),
+        "effective_event_count": sum(row["effective"] for row in event_rows),
+    }
+    for name, expected in derived_counts.items():
+        observed = metrics.get(name)
+        if not isinstance(observed, (int, float)) or int(observed) != int(expected):
+            integrity_failures.append(f"dynamic_event_metric_mismatch:{name}")
+    return {
+        "dynamic_event_injection_enabled": injection_enabled,
+        "dynamic_event_replanning_enabled": replanning_enabled,
+        "dynamic_event_registered_count": len(registered_by_id),
+        "dynamic_event_scheduled_count": active_scheduled_count,
+        "dynamic_event_injected_count": sum(
+            row["injected"] for row in event_rows
+        ),
+        "dynamic_event_applied_count": sum(
+            row["event_applied"] for row in event_rows
+        ),
+        "dynamic_event_effective_count": sum(
+            row["effective"] for row in event_rows
+        ),
+        "dynamic_event_affected_count": sum(
+            row["affected"] for row in event_rows
+        ),
+        "dynamic_event_replan_triggered_count": sum(
+            row["replan_triggered"] for row in event_rows
+        ),
+        "dynamic_event_replan_attempted_count": sum(
+            row["replan_attempted"] for row in event_rows
+        ),
+        "dynamic_event_replan_applied_count": sum(
+            row["replan_applied"] for row in event_rows
+        ),
+        "dynamic_event_classification_counts": classification_counts,
+        "dynamic_event_evidence_class": (
+            "all_registered_events_effective"
+            if event_rows and all(row["effective"] for row in event_rows)
+            else "contains_ineffective_or_unexposed_events"
+        ),
+        "dynamic_event_evidence": event_rows,
+    }
+
+
+def _extract_replan_evidence(
+    simulation_payload: Mapping[str, Any],
+    *,
+    planning_plan_id: str | None,
+    planning_plan_fingerprint: str | None,
+    integrity_failures: list[str],
+) -> dict[str, Any]:
+    """Validate and serialize the active-plan chain applied by simulation."""
+
+    simulation_initial_plan_id = _required_text(
+        simulation_payload.get("initial_plan_id"),
+        "execution.initial_plan_id",
+        integrity_failures,
+    )
+    simulation_final_plan_id = _required_text(
+        simulation_payload.get("final_plan_id"),
+        "execution.final_plan_id",
+        integrity_failures,
+    )
+    if (
+        planning_plan_id
+        and simulation_initial_plan_id
+        and planning_plan_id != simulation_initial_plan_id
+    ):
+        integrity_failures.append("simulation_initial_plan_mismatch")
+    raw_replans = simulation_payload.get("replan_results")
+    if not isinstance(raw_replans, list):
+        integrity_failures.append("missing_runtime_metric:execution.replan_results")
+        raw_replans = []
+    current_plan_id = simulation_initial_plan_id
+    current_fingerprint = planning_plan_fingerprint
+    chain: list[dict[str, Any]] = []
+    local_applied = 0
+    global_applied = 0
+    fallback_applied = 0
+    scope_counts: dict[str, int] = {}
+    attempt_count = 0
+    skipped_count = 0
+    for index, raw_item in enumerate(raw_replans):
+        if not isinstance(raw_item, Mapping):
+            integrity_failures.append(f"invalid_replan_result:{index}")
+            continue
+        metadata = (
+            dict(raw_item.get("metadata", {}))
+            if isinstance(raw_item.get("metadata"), Mapping)
+            else {}
+        )
+        success = raw_item.get("success") is True
+        applied_flag = metadata.get("execution_plan_applied") is True
+        applied = success and applied_flag
+        if raw_item.get("skipped") is True:
+            skipped_count += 1
+        attempts = metadata.get("attempt_trace", [])
+        if isinstance(attempts, list):
+            attempt_count += len(attempts)
+        if applied_flag and not success:
+            integrity_failures.append(
+                f"replan_applied_without_success:{index}"
+            )
+        if success and not applied_flag:
+            integrity_failures.append(
+                f"replan_success_without_execution_apply:{index}"
+            )
+        if not applied:
+            continue
+        old_plan_id = _required_text(
+            raw_item.get("old_plan_id"),
+            f"execution.replan_results[{index}].old_plan_id",
+            integrity_failures,
+        )
+        new_plan_id = _required_text(
+            raw_item.get("new_plan_id"),
+            f"execution.replan_results[{index}].new_plan_id",
+            integrity_failures,
+        )
+        if old_plan_id != current_plan_id:
+            integrity_failures.append(
+                f"replan_chain_discontinuity:{index}:{current_plan_id}->{old_plan_id}"
+            )
+        if new_plan_id and new_plan_id == old_plan_id:
+            integrity_failures.append(f"applied_replan_same_plan_id:{index}")
+        new_plan = raw_item.get("new_plan")
+        new_plan_mapping = dict(new_plan) if isinstance(new_plan, Mapping) else {}
+        if not new_plan_mapping:
+            integrity_failures.append(f"missing_applied_replan_plan:{index}")
+            new_fingerprint = None
+        else:
+            embedded_id = str(new_plan_mapping.get("plan_id") or "")
+            if embedded_id != new_plan_id:
+                integrity_failures.append(
+                    f"applied_replan_embedded_plan_id_mismatch:{index}"
+                )
+            new_fingerprint = build_plan_fingerprint(new_plan_mapping)
+            if not new_fingerprint:
+                integrity_failures.append(
+                    f"missing_applied_replan_fingerprint:{index}"
+                )
+        scope = str(metadata.get("scope_name") or "unknown")
+        scope_counts[scope] = scope_counts.get(scope, 0) + 1
+        is_local = metadata.get("local_replan") is True
+        is_global = metadata.get("global_replan_used") is True
+        is_fallback = metadata.get("global_fallback_used") is True
+        local_applied += int(is_local)
+        global_applied += int(is_global)
+        fallback_applied += int(is_fallback)
+        chain.append(
+            {
+                "replan_index": index,
+                "replan_id": raw_item.get("replan_id"),
+                "old_plan_id": old_plan_id,
+                "new_plan_id": new_plan_id,
+                "old_plan_fingerprint": current_fingerprint,
+                "new_plan_fingerprint": new_fingerprint,
+                "scope": scope,
+                "local_replan": is_local,
+                "global_replan_used": is_global,
+                "global_fallback_used": is_fallback,
+                "time_step": metadata.get("time_step"),
+                "success": True,
+                "execution_plan_applied": True,
+            }
+        )
+        current_plan_id = new_plan_id
+        current_fingerprint = new_fingerprint
+    if (
+        simulation_final_plan_id
+        and current_plan_id
+        and simulation_final_plan_id != current_plan_id
+    ):
+        integrity_failures.append(
+            "simulation_final_plan_not_replan_chain_tail"
+        )
+    frames = simulation_payload.get("frames")
+    if isinstance(frames, list) and frames:
+        last_frame = frames[-1]
+        last_frame_plan_id = (
+            str(last_frame.get("plan_id") or "")
+            if isinstance(last_frame, Mapping)
+            else ""
+        )
+        if (
+            simulation_final_plan_id
+            and last_frame_plan_id
+            and last_frame_plan_id != simulation_final_plan_id
+        ):
+            integrity_failures.append("last_frame_plan_id_mismatch")
+    return {
+        "simulation_initial_plan_id": simulation_initial_plan_id,
+        "simulation_final_plan_id": simulation_final_plan_id,
+        "simulation_final_plan_fingerprint": current_fingerprint,
+        "applied_replan_chain": chain,
+        "replan_chain_continuous": not any(
+            item.startswith(
+                (
+                    "replan_chain_",
+                    "simulation_initial_plan_",
+                    "simulation_final_plan_",
+                    "applied_replan_",
+                    "missing_applied_replan",
+                    "last_frame_plan",
+                )
+            )
+            for item in integrity_failures
+        ),
+        "execution_replan_result_count": len(raw_replans),
+        "execution_applied_replan_count": len(chain),
+        "execution_skipped_replan_count": skipped_count,
+        "execution_local_replan_applied_count": local_applied,
+        "execution_global_replan_applied_count": global_applied,
+        "execution_global_fallback_applied_count": fallback_applied,
+        "execution_replan_attempt_count": attempt_count,
+        "execution_replan_scope_counts": scope_counts,
+    }
+
+
+def build_plan_fingerprint(plan: Mapping[str, Any]) -> str | None:
+    """Hash only the executable structure, never volatile plan identifiers."""
+
+    assignments = []
+    for item in plan.get("assignments", []):
+        if not isinstance(item, Mapping):
+            continue
+        path = item.get("path")
+        assignments.append(
+            {
+                "task_id": item.get("task_id"),
+                "robot_id": item.get("robot_id"),
+                "planned_start_time": item.get("planned_start_time"),
+                "planned_end_time": item.get("planned_end_time"),
+                "path": _canonical_path(path),
+            }
+        )
+    task_records = []
+    for item in plan.get("task_records", []):
+        if not isinstance(item, Mapping):
+            continue
+        task_records.append(
+            {
+                "task_id": item.get("task_id"),
+                "wave_id": item.get("wave_id"),
+                "assigned_robot": item.get("assigned_robot"),
+                "status": item.get("status"),
+            }
+        )
+    if not assignments and not task_records:
+        return None
+    return hash_json(
+        {
+            "assignments": sorted(
+                assignments,
+                key=lambda item: (
+                    str(item["task_id"]),
+                    str(item["robot_id"]),
+                ),
+            ),
+            "task_records": sorted(
+                task_records,
+                key=lambda item: str(item["task_id"]),
+            ),
+        }
+    )
+
+
+def _canonical_path(path: Any) -> Any:
+    if isinstance(path, Mapping):
+        value = path.get("positions") or path.get("path") or path.get("nodes")
+        if value is not None:
+            return _canonical_path(value)
+        position = path.get("position")
+        if isinstance(position, Mapping):
+            return {
+                "x": position.get("x"),
+                "y": position.get("y"),
+                "time": path.get(
+                    "t",
+                    path.get("time", path.get("time_step")),
+                ),
+            }
+        return {
+            "x": path.get("x"),
+            "y": path.get("y"),
+            "time": path.get("t", path.get("time", path.get("time_step"))),
+        }
+    if isinstance(path, Sequence) and not isinstance(path, (str, bytes)):
+        result = []
+        for item in path:
+            if isinstance(item, Mapping):
+                result.append(_canonical_path(item))
+            else:
+                result.append(item)
+        return result
+    return path
+
+
+def _llm_evidence(
+    workflow: Mapping[str, Any],
+    run_mode: str,
+    *,
+    configured_treatment: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    traces = [
+        item
+        for item in workflow.get("llm_traces", [])
+        if isinstance(item, Mapping)
+    ]
+    sources = (
+        dict(workflow.get("agent_llm_sources", {}))
+        if isinstance(workflow.get("agent_llm_sources"), Mapping)
+        else {}
+    )
+    metadata = (
+        dict(workflow.get("metadata", {}))
+        if isinstance(workflow.get("metadata"), Mapping)
+        else {}
+    )
+    real = sum(
+        str(item.get("metadata", {}).get("llm_source")) == "real_api"
+        for item in traces
+        if isinstance(item.get("metadata"), Mapping)
+    )
+    fallback = sum(
+        str(item.get("metadata", {}).get("llm_source")) == "mock_fallback"
+        for item in traces
+        if isinstance(item.get("metadata"), Mapping)
+    )
+    mock = sum(
+        str(item.get("metadata", {}).get("llm_source"))
+        in {"mock_local", "fast_local"}
+        for item in traces
+        if isinstance(item.get("metadata"), Mapping)
+    )
+    failed = sum(not bool(item.get("success")) for item in traces)
+    real_tokens = 0
+    reported_tokens = 0
+    finish_reasons: list[str] = []
+    prompt_hashes: list[str] = []
+    context_hashes: list[str] = []
+    retry_count = 0
+    real_trace_contract_valid = True
+    for item in traces:
+        response = item.get("response_summary", {})
+        usage = response.get("usage", {}) if isinstance(response, Mapping) else {}
+        tokens = int(_first_number(usage.get("total_tokens"), 0))
+        reported_tokens += tokens
+        trace_metadata = (
+            item.get("metadata", {})
+            if isinstance(item.get("metadata"), Mapping)
+            else {}
+        )
+        finish_reason = (
+            trace_metadata.get("finish_reason")
+            or response.get("finish_reason")
+            if isinstance(response, Mapping)
+            else None
+        )
+        if finish_reason:
+            finish_reasons.append(str(finish_reason))
+        prompt_hash = trace_metadata.get("prompt_hash")
+        context_hash = trace_metadata.get("context_hash")
+        if prompt_hash:
+            prompt_hashes.append(str(prompt_hash))
+        if context_hash:
+            context_hashes.append(str(context_hash))
+        retry_count += max(
+            0,
+            int(_first_number(trace_metadata.get("attempt_count"), 1)) - 1,
+        )
+        if (
+            trace_metadata.get("llm_source") == "real_api"
+        ):
+            real_tokens += tokens
+            if not (
+                prompt_hash
+                and context_hash
+                and finish_reason
+                and tokens > 0
+            ):
+                real_trace_contract_valid = False
+    role_to_agent = {
+        AgentRole.DISPATCHER.value: "DispatcherAgent",
+        AgentRole.ORDER_PRIORITY.value: "OrderPriorityAgent",
+        AgentRole.ROBOT_RESOURCE.value: "RobotResourceAgent",
+        AgentRole.TRAFFIC_SAFETY.value: "TrafficSafetyAgent",
+        AgentRole.CHARGING_RESOURCE.value: "ChargingResourceAgent",
+        AgentRole.RULE_RAG.value: "RuleRAGAgent",
+        AgentRole.JUDGE.value: "JudgeAgent",
+        AgentRole.REPORT.value: "ReportAgent",
+    }
+    treatment = dict(configured_treatment or {})
+    enabled_roles = treatment.get("enabled_agent_roles")
+    if isinstance(enabled_roles, (list, tuple)):
+        required_agents = {
+            role_to_agent[str(role)]
+            for role in enabled_roles
+            if str(role) in role_to_agent
+        }
+    else:
+        required_agents = set(role_to_agent.values())
+    all_required_real = (
+        required_agents.issubset(sources)
+        and all(sources.get(agent) == "real_api" for agent in required_agents)
+    )
+    advisor_source = metadata.get("optimization_advisor_source")
+    advisor_enabled = treatment.get("optimization_advisor_enabled", True) is True
+    advisor_contract_valid = (
+        advisor_source == "real_api"
+        if advisor_enabled
+        else advisor_source
+        in {None, "", "disabled_by_experiment_treatment"}
+    )
+    expects_real = run_mode in {"fast_real", "full_real"}
+    real_valid = bool(
+        expects_real
+        and traces
+        and real > 0
+        and fallback == 0
+        and mock == 0
+        and failed == 0
+        and all_required_real
+        and advisor_contract_valid
+        and real_trace_contract_valid
+    )
+    return {
+        "llm_invoked": bool(traces),
+        "real_run_valid": real_valid,
+        "agent_llm_sources": sources,
+        "optimization_advisor_source": advisor_source,
+        "llm_required_agent_names": sorted(required_agents),
+        "llm_optimization_advisor_required": advisor_enabled,
+        "llm_trace_count": len(traces),
+        "real_api_call_count": real,
+        "mock_call_count": mock,
+        "fallback_call_count": fallback,
+        "failed_llm_call_count": failed,
+        "reported_token_count": reported_tokens,
+        "real_api_token_count": real_tokens,
+        "llm_retry_count": retry_count,
+        "llm_finish_reasons": finish_reasons,
+        "llm_prompt_hashes": prompt_hashes,
+        "llm_context_hashes": context_hashes,
+        "llm_trace_contract_valid": real_trace_contract_valid,
+        "llm_trace_fingerprint": hash_json(traces) if traces else None,
+        "llm_provider": metadata.get("llm_provider_actual"),
+        "llm_model": metadata.get("llm_model"),
+    }
+
+
+def _observed_evaluation_weight_hash(
+    workflow: Mapping[str, Any],
+    plan_metrics: Mapping[str, Any],
+) -> str | None:
+    trace = workflow.get("optimization_trace", {})
+    treatment = trace.get("experiment_treatment", {}) if isinstance(trace, Mapping) else {}
+    if isinstance(treatment, Mapping) and treatment:
+        if treatment.get("freeze_evaluation_weights") is not True:
+            return "not_frozen"
+    explicit = plan_metrics.get("evaluation_weight_hash")
+    return str(explicit) if explicit else None
+
+
+def _parameters(case: Mapping[str, Any]) -> dict[str, Any]:
+    value = case.get("parameters", {})
+    if not isinstance(value, Mapping):
+        raise ValueError("Campaign case parameters must be a mapping.")
+    return dict(value)
+
+
+def _nested(value: Mapping[str, Any], *keys: str) -> Any:
+    current: Any = value
+    for key in keys:
+        if not isinstance(current, Mapping):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _first_number(*values: Any) -> float:
+    for value in values:
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return 0.0
+
+
+def _number_or_none(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in {float("inf"), float("-inf")}:
+        return None
+    return number
+
+
+def _integer_or_none(value: Any) -> int | None:
+    number = _number_or_none(value)
+    return int(number) if number is not None else None
+
+
+def _required_number(
+    mapping: Any,
+    key: str,
+    evidence_path: str,
+    failures: list[str],
+) -> float | None:
+    if not isinstance(mapping, Mapping) or key not in mapping:
+        failures.append(f"missing_runtime_metric:{evidence_path}")
+        return None
+    number = _number_or_none(mapping.get(key))
+    if number is None:
+        failures.append(f"invalid_runtime_metric:{evidence_path}")
+    return number
+
+
+def _required_text(
+    value: Any,
+    evidence_path: str,
+    failures: list[str],
+) -> str | None:
+    if value is None or not str(value).strip():
+        failures.append(f"missing_runtime_metric:{evidence_path}")
+        return None
+    return str(value)
+
+
+def _planning_minimum_battery(plan: Mapping[str, Any]) -> float | None:
+    values: list[float] = []
+    for schedule in plan.get("robot_schedules", []):
+        if not isinstance(schedule, Mapping):
+            continue
+        for point in schedule.get("battery_curve", []):
+            if not isinstance(point, Mapping):
+                continue
+            value = _number_or_none(point.get("battery"))
+            if value is not None:
+                values.append(value)
+    metrics = plan.get("metrics", {})
+    if isinstance(metrics, Mapping):
+        for detail in metrics.get("energy_robot_details", []):
+            if not isinstance(detail, Mapping):
+                continue
+            for key in ("remaining_battery", "battery_before"):
+                value = _number_or_none(detail.get(key))
+                if value is not None:
+                    values.append(value)
+    return min(values) if values else None
+
+
+def _campaign_data_paths(campaign: ResearchCampaign) -> list[Path]:
+    paths = {
+        Path(str(_parameters(case)["dataset_path"])).resolve()
+        for case in campaign.iter_case_specs()
+    }
+    return sorted(paths, key=lambda path: path.as_posix())
+
+
+def _tracked_worktree_dirty(repo_root: Path) -> bool:
+    """Return whether tracked or untracked source evidence is not committed."""
+
+    try:
+        completed = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=repo_root,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return bool(completed.stdout.strip())
+
+
+@contextmanager
+def isolated_output_root(path: Path) -> Iterator[None]:
+    """Temporarily route every legacy ``outputs`` write into one attempt."""
+
+    key = "HMARS_OUTPUT_ROOT"
+    previous = os.environ.get(key)
+    path.mkdir(parents=True, exist_ok=True)
+    os.environ[key] = str(path.resolve())
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
+def _atomic_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(
+                sanitize_for_persistence(to_jsonable(value)),
+                stream,
+                ensure_ascii=False,
+                sort_keys=True,
+                indent=2,
+                allow_nan=False,
+            )
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected JSON object: {path}")
+    return value
+
+
+def _split_csv(values: Sequence[str] | None, default: Sequence[str]) -> tuple[str, ...]:
+    if not values:
+        return tuple(default)
+    result: list[str] = []
+    for value in values:
+        result.extend(item.strip() for item in value.split(",") if item.strip())
+    return tuple(result)
+
+
+def _split_int_csv(values: Sequence[str] | None, default: Sequence[int]) -> tuple[int, ...]:
+    return tuple(int(item) for item in _split_csv(values, [str(value) for value in default]))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Create or resume a preregistered H-MARS experiment campaign."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    create = commands.add_parser("create", help="Generate datasets and freeze the case matrix.")
+    create.add_argument("--campaign-root", type=Path, required=True)
+    create.add_argument("--dataset-root", type=Path)
+    create.add_argument("--campaign-id")
+    create.add_argument("--phase", choices=SUPPORTED_PHASES, required=True)
+    create.add_argument("--topologies", action="append")
+    create.add_argument("--profiles", action="append")
+    create.add_argument("--scales", action="append")
+    create.add_argument("--seeds", action="append")
+    create.add_argument("--treatments", action="append")
+    create.add_argument("--run-modes", action="append")
+    create.add_argument("--repeats", type=int)
+    create.add_argument(
+        "--dynamic-event-regime",
+        choices=("standard_dynamic", "high_disruption"),
+        default=DEFAULT_DYNAMIC_EVENT_REGIME,
+    )
+    create.add_argument("--allow-unsupported", action="store_true")
+    create.add_argument("--git-commit")
+
+    resume = commands.add_parser("resume", help="Run or resume registered cases.")
+    resume.add_argument("--campaign-root", type=Path, required=True)
+    resume.add_argument("--case-id", action="append")
+    resume.add_argument("--stop-on-error", action="store_true")
+    resume.add_argument(
+        "--skip-environment-verification",
+        action="store_true",
+        help="Development diagnostics only; formal campaigns should never use this.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "create":
+        preset = PHASE_PRESETS[args.phase]
+        campaign_id = args.campaign_id or (
+            f"{args.phase}_{int(time.time())}"
+        )
+        dataset_root = args.dataset_root or (
+            args.campaign_root.parent / f"{args.campaign_root.name}_datasets"
+        )
+        campaign = create_campaign(
+            campaign_root=args.campaign_root,
+            dataset_root=dataset_root,
+            campaign_id=campaign_id,
+            phase=args.phase,
+            topologies=_split_csv(args.topologies, preset.topologies),
+            profiles=_split_csv(args.profiles, preset.profiles),
+            scales=_split_csv(args.scales, preset.scales),
+            seeds=_split_int_csv(args.seeds, preset.seeds),
+            treatments=_split_csv(args.treatments, preset.treatments),
+            run_modes=_split_csv(args.run_modes, preset.run_modes),
+            repeats=args.repeats or preset.repeats,
+            dynamic_event_regime=args.dynamic_event_regime,
+            allow_unsupported=args.allow_unsupported,
+            git_commit=args.git_commit,
+        )
+        print(
+            json.dumps(
+                {
+                    "campaign_root": str(campaign.root),
+                    "dataset_root": str(Path(dataset_root).resolve()),
+                    "campaign_id": campaign.manifest["campaign_id"],
+                    "case_count": len(campaign.case_ids()),
+                    "phase": args.phase,
+                    "next_command": (
+                        f"{Path(sys.executable).name} scripts/research/run_campaign.py "
+                        f"resume --campaign-root {campaign.root}"
+                    ),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    result = execute_campaign(
+        args.campaign_root,
+        resume=True,
+        case_ids=args.case_id,
+        verify_environment=not args.skip_environment_verification,
+        stop_on_error=args.stop_on_error,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 1 if result["execution_counts"]["failed"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

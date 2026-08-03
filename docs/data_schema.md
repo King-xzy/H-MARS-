@@ -16,7 +16,11 @@
 
 `map.json` describes a 30x30 grid with obstacles, narrow aisles, workstations, delivery points, charging zones, congestion zones, and metadata.
 
-`events.json` stores simulation and replanning events.
+`events.json` stores exogenous simulation and replanning events. Research
+datasets additionally store `event_registration`: workload-relative schedule
+policy, scheduled-event hash, and the topology-only seeded target-selection
+evidence. Planning consumers receive an event-free projection; only
+`SimulationService.EventInjector` reads the complete list at runtime.
 
 `rules.md` stores warehouse rules for the future RuleRAGAgent. The loader extracts Markdown bullet rules without inventing policy text.
 

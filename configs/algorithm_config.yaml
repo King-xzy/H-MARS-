@@ -72,6 +72,19 @@ optimization_loop:
     - good
     - excellent
   max_deep_evaluation_top_k: 20
+research_experiment:
+  freeze_evaluation_weights: true
+  evaluate_all_candidates: true
+  strict_solver: true
+  candidate_strategies:
+    - nearest_greedy
+    - auction_based
+    - ortools_cp_sat
+    - game_balanced
+    - deadline_aware
+    - energy_reserve
+    - minmax_load
+    - local_search_repair
 mcp_tool_registry:
   enable_tool_registry: true
   save_tool_logs: true

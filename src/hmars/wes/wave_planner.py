@@ -107,6 +107,7 @@ class WavePlanner:
     def _build_wave(self, wave_type: str, index: int, tasks: list[Task]) -> TaskWave:
         priorities = [_effective_priority(task) for task in tasks]
         deadlines = [task.deadline for task in tasks]
+        release_times = [_release_time(task, self.config.current_time) for task in tasks]
         wave_id = f"wave_{wave_type}_{index:03d}"
         if index > 1:
             strategy = f"mixed_{wave_type}_overflow"
@@ -116,13 +117,18 @@ class WavePlanner:
             wave_id=wave_id,
             tasks=tasks,
             strategy=strategy,
-            created_time=self.config.current_time,
+            created_time=max(
+                self.config.current_time,
+                min(release_times, default=self.config.current_time),
+            ),
             metadata={
                 "wave_type": wave_type,
                 "task_count": len(tasks),
                 "average_effective_priority": round(mean(priorities), 4) if priorities else 0.0,
                 "earliest_deadline": min(deadlines) if deadlines else None,
                 "latest_deadline": max(deadlines) if deadlines else None,
+                "earliest_release_time": min(release_times) if release_times else None,
+                "latest_release_time": max(release_times) if release_times else None,
                 "total_payload": round(sum(task.required_payload for task in tasks), 4),
                 "generated_by": "WES.WavePlanner",
             },
@@ -131,6 +137,14 @@ class WavePlanner:
 
 def _effective_priority(task: Task) -> float:
     return float(task.metadata.get("effective_priority", 0.0))
+
+
+def _release_time(task: Task, fallback: int) -> int:
+    value = task.metadata.get("release_time", task.metadata.get("created_time", fallback))
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return max(0, int(fallback))
 
 
 def _count_waves(waves: list[TaskWave], wave_type: str) -> int:

@@ -16,6 +16,7 @@ class ReservationTable:
 
         self.vertex_reservations: dict[tuple[int, int, int], set[str]] = {}
         self.edge_reservations: dict[tuple[tuple[int, int], tuple[int, int], int], set[str]] = {}
+        self.vertex_capacities: dict[tuple[int, int], int] = {}
         self.vertex_constraints: dict[str, set[tuple[int, int, int]]] = {}
         self.edge_constraints: dict[str, set[tuple[tuple[int, int], tuple[int, int], int]]] = {}
 
@@ -48,8 +49,34 @@ class ReservationTable:
     ) -> bool:
         """Return whether a vertex is reserved at a time step."""
 
-        robots = self.vertex_reservations.get((*position_to_tuple(position), time_step), set())
-        return any(robot_id != ignore_robot_id for robot_id in robots)
+        position_key = position_to_tuple(position)
+        robots = self.vertex_reservations.get((*position_key, time_step), set())
+        occupied_by_others = {robot_id for robot_id in robots if robot_id != ignore_robot_id}
+        capacity = self.vertex_capacities.get(position_key, 1)
+        return len(occupied_by_others) >= capacity
+
+    def set_vertex_capacity(self, position: Position, capacity: int) -> None:
+        """Set an explicit shared-resource capacity for one map cell."""
+
+        self.vertex_capacities[position_to_tuple(position)] = max(1, int(capacity))
+
+    def reserve_vertex(self, robot_id: str, position: Position, time_step: int) -> None:
+        """Reserve one vertex without constructing a synthetic RobotPath."""
+
+        key = (*position_to_tuple(position), int(time_step))
+        self.vertex_reservations.setdefault(key, set()).add(robot_id)
+
+    def reserve_edge(
+        self,
+        robot_id: str,
+        from_pos: Position,
+        to_pos: Position,
+        time_step: int,
+    ) -> None:
+        """Reserve one directed movement edge."""
+
+        key = (position_to_tuple(from_pos), position_to_tuple(to_pos), int(time_step))
+        self.edge_reservations.setdefault(key, set()).add(robot_id)
 
     def is_edge_reserved(
         self,
@@ -107,6 +134,7 @@ class ReservationTable:
         cloned = ReservationTable()
         cloned.vertex_reservations = deepcopy(self.vertex_reservations)
         cloned.edge_reservations = deepcopy(self.edge_reservations)
+        cloned.vertex_capacities = deepcopy(self.vertex_capacities)
         cloned.vertex_constraints = deepcopy(self.vertex_constraints)
         cloned.edge_constraints = deepcopy(self.edge_constraints)
         return cloned
@@ -161,5 +189,6 @@ class ReservationTable:
 
         self.vertex_reservations.clear()
         self.edge_reservations.clear()
+        self.vertex_capacities.clear()
         self.vertex_constraints.clear()
         self.edge_constraints.clear()

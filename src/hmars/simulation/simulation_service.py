@@ -8,11 +8,17 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 
 from hmars.core.enums import EventType, OrderStatus, OrderType, TaskStatus
-from hmars.core.models import Order, ReplanResult, SchedulePlan, WarehouseState
+from hmars.core.models import (
+    Order,
+    Position,
+    ReplanResult,
+    SchedulePlan,
+    WarehouseState,
+)
 from hmars.simulation.event_handlers import EventHandler
 from hmars.simulation.event_injector import EventInjector
 from hmars.simulation.execution_engine import ExecutionEngine
-from hmars.simulation.replan_service import ReplanService
+from hmars.simulation.replan_service import ReplanConfig, ReplanService
 from hmars.simulation.quality import SimulationQualityGate, build_simulation_quality_report
 from hmars.simulation.runtime_conflicts import RuntimeConflictAnalyzer
 from hmars.simulation.runtime_state import RuntimeStateBuilder, RuntimeStateStore
@@ -29,10 +35,16 @@ class SimulationConfig:
     start_time: int = 0
     end_time: int | None = None
     battery_consumption_per_step: float = 0.2
+    idle_battery_consumption_per_step: float = 0.0
     enable_event_injection: bool = True
     enable_replanning: bool = True
     save_frames: bool = True
     max_replans: int = 3
+    replan_policy: str = "adaptive_safe"
+    max_scope_expansions: int = 1
+    enable_global_fallback: bool = True
+    terminal_dwell_steps: int = 2
+    ignore_future_events: bool = False
 
 
 class SimulationService:
@@ -47,23 +59,61 @@ class SimulationService:
         """Run simulation for a plan."""
 
         runtime_state = deepcopy(state)
-        effective_end_time = derive_simulation_end_time(plan, self.config.end_time, self.config.start_time)
+        scheduled_events = (
+            runtime_state.events if self.config.enable_event_injection else []
+        )
+        effective_end_time = derive_simulation_end_time(
+            plan,
+            self.config.end_time,
+            self.config.start_time,
+            events=scheduled_events,
+            ignore_future_events=self.config.ignore_future_events,
+        )
         clock = SimulationClock(self.config.start_time, effective_end_time)
         builder = RuntimeStateBuilder()
         runtime_store = RuntimeStateStore(
             builder.build_robot_states(runtime_state, plan),
             builder.build_task_states(plan, runtime_state),
             active_plan=plan,
+            warehouse_state=runtime_state,
         )
         injector = EventInjector(runtime_state.events if self.config.enable_event_injection else [])
         handler = EventHandler()
-        engine = ExecutionEngine(self.config.battery_consumption_per_step)
-        replan_service = ReplanService()
+        engine = ExecutionEngine(
+            self.config.battery_consumption_per_step,
+            self.config.idle_battery_consumption_per_step,
+            self.config.terminal_dwell_steps,
+        )
+        replan_service = ReplanService(
+            config=ReplanConfig(
+                policy=self.config.replan_policy,
+                max_scope_expansions=self.config.max_scope_expansions,
+                enable_global_fallback=self.config.enable_global_fallback,
+                terminal_dwell_steps=self.config.terminal_dwell_steps,
+            )
+        )
         current_plan = plan
         frames = []
         injected = []
         triggers = []
         replans = []
+        event_exposures = {
+            event.event_id: {
+                "event_id": event.event_id,
+                "event_type": str(event.event_type),
+                "scheduled": True,
+                "scheduled_time": int(event.trigger_time),
+                "injected": False,
+                "applied": False,
+                "effective": False,
+                "affected_robot_ids": [],
+                "affected_task_ids": [],
+                "replan_triggered": False,
+                "replan_attempted": False,
+                "replan_applied": False,
+            }
+            for event in scheduled_events
+        }
         replan_time_seconds = 0.0
         early_stop_reason = "horizon_reached"
         while not clock.is_finished():
@@ -71,14 +121,61 @@ class SimulationService:
             notes = engine.step(time_step, current_plan, runtime_store)
             active_events = injector.get_events_at(time_step)
             for event in active_events:
+                exposure = event_exposures[event.event_id]
+                exposure["injected"] = True
+                exposure["injected_time"] = time_step
+                urgent_task_id: str | None = None
                 if event.event_type == EventType.URGENT_ORDER_INSERTED:
-                    self._add_urgent_runtime_task(runtime_state, runtime_store, event, time_step)
+                    urgent_task_id = self._add_urgent_runtime_task(
+                        runtime_state,
+                        runtime_store,
+                        event,
+                        time_step,
+                    )
                 result = handler.handle_event(event, runtime_store, current_plan)
+                if event.event_type == EventType.URGENT_ORDER_INSERTED:
+                    if urgent_task_id is None:
+                        result.applied = False
+                        result.affected_task_ids = []
+                        result.metadata["state_changed"] = False
+                        result.metadata["failure_reason"] = "urgent_task_materialization_failed"
+                    else:
+                        result.affected_task_ids = [urgent_task_id]
+                        result.metadata["state_changed"] = True
+                        result.metadata["runtime_task_id"] = urgent_task_id
+                        urgent_task = runtime_store.get_task(urgent_task_id)
+                        if urgent_task is not None:
+                            result.metadata["event_subtype"] = (
+                                urgent_task.metadata.get("event_subtype")
+                            )
+                            result.metadata["task_semantics"] = (
+                                urgent_task.metadata.get("workflow_semantics")
+                            )
+                            result.metadata["destination_resource_type"] = (
+                                urgent_task.metadata.get(
+                                    "destination_resource_type"
+                                )
+                            )
                 injected.append(result)
+                exposure["applied"] = bool(result.applied)
+                exposure["effective"] = bool(
+                    result.applied
+                    and (
+                        result.metadata.get("state_changed")
+                        or result.affected_robot_ids
+                        or result.affected_task_ids
+                    )
+                )
+                exposure["affected_robot_ids"] = list(result.affected_robot_ids)
+                exposure["affected_task_ids"] = list(result.affected_task_ids)
+                exposure["injection_metadata"] = dict(result.metadata)
                 trigger = handler.should_trigger_replan(event, result)
                 if trigger:
+                    exposure["replan_triggered"] = True
+                    exposure["replan_trigger_id"] = trigger.trigger_id
                     triggers.append(trigger)
                     if self.config.enable_replanning and len(replans) < self.config.max_replans:
+                        exposure["replan_attempted"] = True
                         remaining = [task for task in runtime_store.tasks.values() if task.status != TaskStatus.COMPLETED]
                         replan_started = time.perf_counter()
                         replan_result = replan_service.replan(trigger, runtime_state, current_plan, runtime_store, remaining)
@@ -101,11 +198,13 @@ class SimulationService:
                         replan_result.metadata["execution_plan_applied"] = applied
                         replan_result.metadata["time_step"] = time_step
                         replans.append(replan_result)
+                        exposure["replan_result_id"] = replan_result.replan_id
+                        exposure["replan_success"] = bool(replan_result.success)
+                        exposure["replan_applied"] = applied
                         for task in remaining:
                             task.replanned = True
                     elif not self.config.enable_replanning:
-                        replans.append(
-                            ReplanResult(
+                        skipped_result = ReplanResult(
                                 replan_id=str(uuid.uuid4()),
                                 reason=trigger.reason,
                                 affected_tasks=trigger.affected_task_ids,
@@ -117,10 +216,11 @@ class SimulationService:
                                 skipped_reason="replanning_disabled",
                                 metadata={"event_id": trigger.event_id, "time_step": trigger.time_step},
                             )
-                        )
+                        replans.append(skipped_result)
+                        exposure["replan_result_id"] = skipped_result.replan_id
+                        exposure["replan_skipped_reason"] = skipped_result.skipped_reason
                     else:
-                        replans.append(
-                            ReplanResult(
+                        skipped_result = ReplanResult(
                                 replan_id=str(uuid.uuid4()),
                                 reason=trigger.reason,
                                 affected_tasks=trigger.affected_task_ids,
@@ -132,9 +232,18 @@ class SimulationService:
                                 skipped_reason="max_replans_reached",
                                 metadata={"event_id": trigger.event_id, "time_step": trigger.time_step, "max_replans": self.config.max_replans},
                             )
-                        )
+                        replans.append(skipped_result)
+                        exposure["replan_result_id"] = skipped_result.replan_id
+                        exposure["replan_skipped_reason"] = skipped_result.skipped_reason
             frames.append(runtime_store.snapshot(time_step, active_events=active_events, notes=notes, plan_id=current_plan.plan_id))
-            if runtime_store.tasks and all(task.status == TaskStatus.COMPLETED for task in runtime_store.tasks.values()):
+            if (
+                runtime_store.tasks
+                and all(task.status == TaskStatus.COMPLETED for task in runtime_store.tasks.values())
+                and (
+                    self.config.ignore_future_events
+                    or not injector.has_pending_events()
+                )
+            ):
                 early_stop_reason = "all_tasks_completed"
                 break
         metrics = SimulationMetricsCalculator().calculate(frames, plan, replans)
@@ -144,6 +253,18 @@ class SimulationService:
                 "requested_end_time": self.config.end_time,
                 "early_stop_reason": early_stop_reason,
                 "replan_time_seconds": round(replan_time_seconds, 4),
+                "replan_policy": self.config.replan_policy,
+                "movement_energy_rate_per_edge": self.config.battery_consumption_per_step,
+                "idle_energy_rate_per_step": self.config.idle_battery_consumption_per_step,
+                "future_events_ignored": self.config.ignore_future_events,
+                "scheduled_event_count": len(event_exposures),
+                "injected_event_count": sum(
+                    bool(item["injected"]) for item in event_exposures.values()
+                ),
+                "effective_event_count": sum(
+                    bool(item["effective"]) for item in event_exposures.values()
+                ),
+                "event_exposures": list(event_exposures.values()),
             }
         )
         runtime_conflict_report = RuntimeConflictAnalyzer(
@@ -158,6 +279,17 @@ class SimulationService:
                 "shared_resource_waits": conflict_payload["shared_resource_waits"],
                 "congestion_exposure_samples": conflict_payload["congestion_exposure_samples"],
                 "proximity_warnings": conflict_payload["proximity_warnings"],
+                "robot_time_samples": conflict_payload["robot_time_samples"],
+                "active_robot_time_samples": conflict_payload["active_robot_time_samples"],
+                "congestion_exposure_per_robot_time": conflict_payload[
+                    "congestion_exposure_per_robot_time"
+                ],
+                "shared_resource_wait_per_robot_time": conflict_payload[
+                    "shared_resource_wait_per_robot_time"
+                ],
+                "proximity_warning_per_robot_time": conflict_payload[
+                    "proximity_warning_per_robot_time"
+                ],
                 "duplicate_frame_samples_removed": conflict_payload["duplicate_frame_samples_removed"],
                 "legacy_collision_sample_count": conflict_payload["legacy_collision_sample_count"],
                 "collision_count": conflict_payload["collision_count"],
@@ -174,6 +306,7 @@ class SimulationService:
             injected_events=injected,
             replan_triggers=triggers,
             replan_results=replans,
+            event_exposures=list(event_exposures.values()),
             completed_tasks=completed,
             failed_tasks=failed,
             metrics=metrics,
@@ -208,24 +341,73 @@ class SimulationService:
         runtime_store: RuntimeStateStore,
         event,
         time_step: int,
-    ) -> None:
+    ) -> str | None:
         """Materialize an urgent-order event as an executable runtime task."""
 
         order_id = str(event.target_id or f"urgent_order_{event.event_id}")
         task_id = f"task_{order_id}"
         if runtime_store.get_task(task_id) is not None:
-            return
+            return None
         item_id = str(event.payload.get("item_id", ""))
         item = next((candidate for candidate in state.items if candidate.item_id == item_id), None)
         shelf = next((candidate for candidate in state.shelves if item_id in candidate.item_ids), None)
-        if shelf is None or not state.warehouse_map.delivery_points:
-            return
+        if shelf is None:
+            return None
+        event_subtype = str(
+            event.payload.get("event_subtype")
+            or "workstation_handoff"
+        ).strip()
+        if event_subtype == "workstation_handoff":
+            destination = SimulationService._registered_event_destination(
+                event.payload.get("workstation_location"),
+                state.warehouse_map.workstations,
+                allow_default=True,
+            )
+            workflow_semantics = (
+                "AMR execution ends at the workstation; fixed automation owns "
+                "final delivery handoff."
+            )
+            destination_resource_type = "workstation"
+            process_flow = [
+                "storage_shelf_pickup",
+                "amr_transport",
+                "workstation_processing",
+                "automated_delivery_handoff",
+            ]
+        elif event_subtype == "direct_delivery":
+            destination = SimulationService._registered_event_destination(
+                event.payload.get("delivery_location"),
+                state.warehouse_map.delivery_points,
+                allow_default=False,
+            )
+            workflow_semantics = (
+                "Explicit runtime direct-delivery event; AMR transports the "
+                "item from the shelf to a registered delivery point."
+            )
+            destination_resource_type = "delivery_point"
+            process_flow = [
+                "storage_shelf_pickup",
+                "amr_direct_delivery",
+                "delivery_handoff",
+            ]
+        else:
+            return None
+        if destination is None:
+            return None
+        registered_pickup = event.payload.get("pickup_location")
+        if isinstance(registered_pickup, dict):
+            try:
+                pickup = Position(**registered_pickup)
+            except Exception:
+                return None
+            if pickup != shelf.position:
+                return None
         order = Order(
             order_id=order_id,
             item_id=item_id,
             shelf_id=shelf.shelf_id,
             pickup_location=deepcopy(shelf.position),
-            delivery_location=deepcopy(state.warehouse_map.delivery_points[0]),
+            delivery_location=deepcopy(destination),
             priority=int(event.payload.get("priority", 9)),
             deadline=time_step + int(event.payload.get("deadline_window", 60)),
             weight=float(item.weight if item is not None else 1.0),
@@ -243,17 +425,51 @@ class SimulationService:
                 phase="urgent_inserted",
                 pickup_location=deepcopy(order.pickup_location),
                 delivery_location=deepcopy(order.delivery_location),
-                metadata={"event_id": event.event_id, "urgent": True, "deadline": order.deadline},
+                metadata={
+                    "event_id": event.event_id,
+                    "urgent": True,
+                    "deadline": order.deadline,
+                    "event_subtype": event_subtype,
+                    "destination_resource_type": destination_resource_type,
+                    "process_flow": process_flow,
+                    "workflow_semantics": workflow_semantics,
+                },
+                release_time=time_step,
             )
         )
+        return task_id
+
+    @staticmethod
+    def _registered_event_destination(
+        raw_destination,
+        registered_destinations: list[Position],
+        *,
+        allow_default: bool,
+    ) -> Position | None:
+        """Resolve an event destination only from its declared facility class."""
+
+        if isinstance(raw_destination, dict):
+            try:
+                destination = Position(**raw_destination)
+            except Exception:
+                return None
+            if destination in registered_destinations:
+                return destination
+            return None
+        if allow_default and registered_destinations:
+            return deepcopy(registered_destinations[0])
+        return None
 
 
 def derive_simulation_end_time(
     plan: SchedulePlan,
     requested_end_time: int | None = None,
     start_time: int = 0,
+    *,
+    events: list | None = None,
+    ignore_future_events: bool = False,
 ) -> int:
-    """Derive a horizon that always covers the final planned task completion."""
+    """Cover plan completion, charging intervals, and registered events."""
 
     values = [int(start_time)]
     values.extend(int(item.planned_end_time) for item in plan.task_records if item.planned_end_time is not None)
@@ -263,6 +479,14 @@ def derive_simulation_end_time(
             values.append(int(assignment.planned_end_time))
         if assignment.path and assignment.path.path:
             values.append(max(int(step.t) for step in assignment.path.path))
+    for schedule in plan.robot_schedules:
+        for action in schedule.charging_actions:
+            values.append(int(action.planned_end_time))
+    if not ignore_future_events:
+        values.extend(
+            int(event.trigger_time)
+            for event in (events or [])
+        )
     for key in ("estimated_completion_time", "global_makespan", "makespan"):
         value = plan.metrics.get(key)
         if isinstance(value, int | float):

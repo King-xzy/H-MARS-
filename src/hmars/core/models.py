@@ -172,6 +172,7 @@ class GlobalTaskRecord(HmarsBaseModel):
     pickup: Position
     delivery: Position
     deadline: int
+    release_time: int = 0
     assigned_robot: str | None = None
     status: TaskStatus = TaskStatus.CREATED
     planned_start_time: int | None = None

@@ -38,7 +38,7 @@ class PlanComparator:
             scored_pairs.append((plan, score))
         scored_pairs.sort(
             key=lambda pair: (
-                bool(pair[0].metrics.get("hard_constraint_feasible", True)),
+                pair[0].metrics.get("hard_constraint_feasible") is True,
                 pair[1].total_score,
             ),
             reverse=True,
@@ -54,7 +54,7 @@ class PlanComparator:
                     "key_strengths": _key_strengths(score),
                     "key_weaknesses": _key_weaknesses(score),
                     "recommended_next_step": plan.metrics.get("recommended_next_step", "unknown"),
-                    "feasible": bool(plan.metrics.get("hard_constraint_feasible", True)),
+                    "feasible": plan.metrics.get("hard_constraint_feasible") is True,
                     "hard_violation_count": int(plan.metrics.get("hard_violation_count", 0)),
                 }
             )
@@ -73,7 +73,7 @@ class PlanComparator:
                 ],
                 "top_plan_count": min(3, len(scored_pairs)),
                 "feasible_plan_count": sum(
-                    bool(plan.metrics.get("hard_constraint_feasible", True))
+                    plan.metrics.get("hard_constraint_feasible") is True
                     for plan, _ in scored_pairs
                 ),
             },

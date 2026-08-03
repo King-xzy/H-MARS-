@@ -42,7 +42,13 @@ class JudgeAgent(BaseAgent):
                 "rule_violation_count": best_plan.metrics.get("rule_violation_count", 0),
                 "rule_critical_violation_count": best_plan.metrics.get("rule_critical_violation_count", 0),
                 "candidate_ids": [item["plan_id"] for item in candidate_evaluations],
-                "debate_recommended_id": state.get("a2a_debate", {}).get("recommended_candidate_id"),
+                "debate_recommended_id": (
+                    state.get("a2a_debate", {}).get("recommended_candidate_id")
+                    if state.get("a2a_debate", {}).get(
+                        "judge_consumption_enabled", True
+                    )
+                    else None
+                ),
                 **context_metadata,
             },
         )
@@ -93,11 +99,22 @@ class JudgeAgent(BaseAgent):
         state.setdefault("metadata", {})["judge_selected_candidate_id"] = best_plan.plan_id
         debate = state.get("a2a_debate")
         if isinstance(debate, dict):
+            pre_judge_status = debate.get("status")
+            consumed_debate = bool(
+                debate.get("judge_consumption_enabled", True)
+            )
             debate.update(
                 {
                     "status": "judge_resolved",
-                    "judge_round": 3,
+                    "pre_judge_status": pre_judge_status,
+                    "judge_round": 3 if consumed_debate else None,
+                    "judge_resolution_stage": (
+                        "debate_round_3"
+                        if consumed_debate
+                        else "post_treatment_selection"
+                    ),
                     "judge_selected_candidate_id": best_plan.plan_id,
+                    "judge_consumed_debate": consumed_debate,
                 }
             )
             state["metadata"]["a2a_debate"] = debate
@@ -147,19 +164,72 @@ def _select_judged_plan(
     if not valid:
         return fallback, "No candidate list was available; retained the algorithmic best plan."
     by_id = {str(item["plan_id"]): item for item in valid}
-    debate_id = str(debate.get("recommended_candidate_id") or "")
+    treatment_selected_id = (
+        str(debate.get("recommended_candidate_id") or "")
+        if debate.get("deterministic_selection_enabled") is True
+        else ""
+    )
+    treatment_selected = by_id.get(treatment_selected_id)
+    if treatment_selected and _explicitly_feasible(treatment_selected):
+        return treatment_selected, (
+            f"Selected feasible {treatment_selected_id} from deterministic "
+            f"{debate.get('selection_policy') or 'debate treatment'} result."
+        )
+    debate_enabled = bool(debate.get("judge_consumption_enabled", True))
+    debate_id = (
+        str(debate.get("recommended_candidate_id") or "")
+        if debate_enabled
+        else ""
+    )
     for source, plan_id in (("judge_llm", requested_plan_id), ("debate", debate_id)):
         candidate = by_id.get(plan_id)
-        if candidate and bool((candidate.get("metrics") or {}).get("hard_constraint_feasible", True)):
+        if candidate and _explicitly_feasible(candidate):
             return candidate, f"Selected feasible {plan_id} from {source} recommendation."
-    utility = debate.get("utility_change_by_candidate", {}) if isinstance(debate.get("utility_change_by_candidate"), dict) else {}
+    utility = (
+        debate.get("utility_change_by_candidate", {})
+        if debate_enabled
+        and isinstance(debate.get("utility_change_by_candidate"), dict)
+        else {}
+    )
     selected = max(
         valid,
         key=lambda item: (
-            bool((item.get("metrics") or {}).get("hard_constraint_feasible", True)),
-            -float((item.get("metrics") or {}).get("hard_violation_count", 0)),
+            _explicitly_feasible(item),
+            -_hard_violation_count(item),
             float((item.get("metrics") or {}).get("game_total_score", item.get("total_score", 0)))
             + float(utility.get(str(item.get("plan_id")), 0)),
         ),
     )
-    return selected, "Judge fallback maximized feasibility, minimized hard violations, then applied debate-adjusted utility."
+    return selected, (
+        "Judge fallback maximized explicit feasibility, minimized hard "
+        "violations, then applied debate-adjusted utility."
+        if debate_enabled
+        else "Judge fallback maximized explicit feasibility, minimized hard "
+        "violations, and ignored debate evidence for this treatment."
+    )
+
+
+def _explicitly_feasible(candidate: dict[str, Any]) -> bool:
+    """Fail closed when hard-constraint evidence is absent or malformed."""
+
+    metrics = candidate.get("metrics")
+    if not isinstance(metrics, dict):
+        return False
+    if metrics.get("hard_constraint_feasible") is not True:
+        return False
+    if "hard_violation_count" not in metrics:
+        return False
+    try:
+        return float(metrics["hard_violation_count"]) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _hard_violation_count(candidate: dict[str, Any]) -> float:
+    metrics = candidate.get("metrics")
+    if not isinstance(metrics, dict) or "hard_violation_count" not in metrics:
+        return float("inf")
+    try:
+        return float(metrics["hard_violation_count"])
+    except (TypeError, ValueError):
+        return float("inf")

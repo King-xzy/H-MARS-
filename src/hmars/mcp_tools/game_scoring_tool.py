@@ -6,7 +6,7 @@ from typing import Any
 
 from hmars.algorithms.game_scoring import GameScoringConfig
 from hmars.algorithms.game_scoring_service import GameScoringService, save_game_scoring_result
-from hmars.core.models import SchedulePlan, Task
+from hmars.core.models import SchedulePlan, Task, WarehouseState
 from hmars.mcp_tools.base_tool import BaseTool
 
 
@@ -23,7 +23,17 @@ class GameScoringTool(BaseTool):
         plans = [SchedulePlan(**item) for item in payload.get("plans", [])]
         tasks = [Task(**item) for item in payload.get("tasks", [])]
         scoring_context = dict(payload.get("context", {}))
-        scoring_context.setdefault("tasks", tasks)
+        # HardConstraintValidator is intentionally fail-closed without the
+        # authoritative state. Keep Tasks as typed objects and bind the full
+        # state used by this exact scheduling run.
+        scoring_context["tasks"] = tasks
+        state_payload = payload.get("state")
+        if isinstance(state_payload, dict):
+            scoring_context["warehouse_state"] = WarehouseState(**state_payload)
+        scoring_context.setdefault(
+            "energy_parameters",
+            payload.get("energy_parameters", {}),
+        )
         weights = payload.get("scoring_weights", {})
         allowed = GameScoringConfig.__dataclass_fields__
         normalized_weights = {

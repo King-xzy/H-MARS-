@@ -46,6 +46,7 @@ class TaskBuilder:
                 "item_id": order.item_id,
                 "shelf_id": order.shelf_id,
                 "created_time": order.created_time,
+                "release_time": order.created_time,
                 "process_flow": [
                     "storage_shelf_pickup",
                     "amr_transport",

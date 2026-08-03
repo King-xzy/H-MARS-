@@ -1,7 +1,14 @@
 """Tests for EventHandler."""
 
 from hmars.core.enums import EventType, RobotStatus, TaskStatus
-from hmars.core.models import Position, SchedulePlan, SimulationEvent
+from hmars.core.models import (
+    PathStep,
+    Position,
+    RobotPath,
+    ScheduleAssignment,
+    SchedulePlan,
+    SimulationEvent,
+)
 from hmars.simulation.event_handlers import EventHandler
 from hmars.simulation.runtime_state import RuntimeStateStore
 from hmars.simulation.schemas import RuntimeRobotState, RuntimeTaskState
@@ -23,7 +30,7 @@ def test_event_handler_robot_fault_and_replan() -> None:
     assert trigger is not None
 
 
-def test_event_handler_battery_drop_and_urgent_missing_payload() -> None:
+def test_event_handler_does_not_claim_unmaterialized_urgent_order() -> None:
     handler = EventHandler()
     store = _store()
     battery = SimulationEvent(event_id="e2", event_type=EventType.BATTERY_DROP, trigger_time=1, target_id="r1", description="drop", payload={})
@@ -32,4 +39,53 @@ def test_event_handler_battery_drop_and_urgent_missing_payload() -> None:
     urgent_result = handler.handle_event(urgent, store, SchedulePlan(plan_id="p", strategy_name="s", assignments=[]))
     assert result.applied
     assert store.get_robot("r1").battery < 50
-    assert handler.should_trigger_replan(urgent, urgent_result)
+    assert urgent_result.applied is False
+    assert urgent_result.metadata["materialization_required"] is True
+    assert handler.should_trigger_replan(urgent, urgent_result) is None
+
+
+def test_blocked_aisle_ignores_path_segment_that_is_already_in_the_past() -> None:
+    handler = EventHandler()
+    plan = SchedulePlan(
+        plan_id="p",
+        strategy_name="s",
+        assignments=[
+            ScheduleAssignment(
+                task_id="t1",
+                order_id="o1",
+                robot_id="r1",
+                path=RobotPath(
+                    robot_id="r1",
+                    path=[
+                        PathStep(t=1, position=Position(x=1, y=0)),
+                        PathStep(t=2, position=Position(x=2, y=0)),
+                        PathStep(t=3, position=Position(x=3, y=0)),
+                    ],
+                    distance=2,
+                    estimated_time=2,
+                ),
+            )
+        ],
+    )
+    past = SimulationEvent(
+        event_id="past",
+        event_type=EventType.AISLE_BLOCKED,
+        trigger_time=3,
+        description="past cell",
+        payload={"blocked_position": {"x": 1, "y": 0}},
+    )
+    future = SimulationEvent(
+        event_id="future",
+        event_type=EventType.AISLE_BLOCKED,
+        trigger_time=2,
+        description="future cell",
+        payload={"blocked_position": {"x": 3, "y": 0}},
+    )
+
+    past_result = handler.handle_event(past, _store(), plan)
+    future_result = handler.handle_event(future, _store(), plan)
+
+    assert past_result.metadata["paths_affected"] == []
+    assert handler.should_trigger_replan(past, past_result) is None
+    assert future_result.metadata["paths_affected"] == ["r1"]
+    assert handler.should_trigger_replan(future, future_result) is not None

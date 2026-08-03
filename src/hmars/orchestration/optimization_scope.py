@@ -42,6 +42,22 @@ class OptimizationScope(str, Enum):
             target = str(item.get("target") or str(item.get("canonical_parameter", "")).split(".", 1)[0])
             if target in priority:
                 scopes.append(priority[target])
+        structural_actions = [
+            item
+            for item in profile.get("structural_actions", [])
+            if isinstance(item, dict)
+        ]
+        if any(
+            str(item.get("action_type")) == "SET_MAPF_PRIORITY"
+            for item in structural_actions
+        ):
+            scopes.append(cls.MAPF)
+        if any(
+            str(item.get("action_type"))
+            in {"REASSIGN_TASK", "SWAP_TASK_ORDER", "INSERT_CHARGE"}
+            for item in structural_actions
+        ):
+            scopes.append(cls.MRTA)
         if int(profile.get("max_tasks_per_robot", 1) or 1) != 1:
             scopes.append(cls.MRTA)
         if float(profile.get("low_battery_threshold", 30.0) or 30.0) != 30.0:

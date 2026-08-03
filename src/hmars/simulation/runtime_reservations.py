@@ -1,0 +1,577 @@
+"""Runtime reservation context and fail-closed merged-plan validation.
+
+Dynamic replanning cannot validate a local candidate in isolation: the
+candidate shares robot calendars, map cells, directed edges, and finite
+resources with the unaffected suffix of the active plan.  This module builds
+that retained context and independently validates the merged plan before the
+simulation is allowed to adopt it.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
+from itertools import combinations
+from typing import Any, Iterable
+
+from hmars.algorithms.reservation_table import ReservationTable
+from hmars.core.enums import RobotStatus, TaskStatus
+from hmars.core.models import Charger, Position, ScheduleAssignment, SchedulePlan, WarehouseMap
+from hmars.core.resource_capacity import resource_capacity_map
+from hmars.simulation.runtime_state import RuntimeStateStore
+
+
+@dataclass(frozen=True)
+class RobotCalendarInterval:
+    """One retained robot commitment in the future execution calendar."""
+
+    robot_id: str
+    task_id: str
+    start_time: int
+    end_time: int
+    start_position: tuple[int, int] | None
+    end_position: tuple[int, int] | None
+
+
+@dataclass
+class RuntimeReservationContext:
+    """Time-space/resource context retained while a local suffix is replanned."""
+
+    current_time: int
+    horizon: int
+    reservation_table: ReservationTable
+    robot_calendars: dict[str, tuple[RobotCalendarInterval, ...]]
+    robot_available_time: dict[str, int]
+    resource_capacities: dict[tuple[int, int], int]
+    resource_types: dict[tuple[int, int], str]
+    blocked_cells: set[tuple[int, int]]
+    preserved_task_ids: tuple[str, ...]
+    terminal_dwell_steps: int = 2
+
+    @classmethod
+    def build(
+        cls,
+        current_plan: SchedulePlan,
+        runtime_store: RuntimeStateStore,
+        warehouse_map: WarehouseMap,
+        chargers: list[Charger],
+        *,
+        affected_task_ids: set[str],
+        current_time: int,
+        blocked_cells: Iterable[tuple[int, int]] = (),
+        terminal_dwell_steps: int = 2,
+        horizon_padding: int = 20,
+        minimum_horizon: int | None = None,
+    ) -> "RuntimeReservationContext":
+        """Build reservations for the unaffected future plan and live robots."""
+
+        retained = [
+            assignment
+            for assignment in current_plan.assignments
+            if assignment.task_id not in affected_task_ids
+            and not _runtime_task_completed(runtime_store, assignment.task_id)
+            and _assignment_end(assignment) >= current_time
+        ]
+        latest = max((_assignment_end(item) for item in retained), default=current_time)
+        horizon = max(
+            max(current_time, latest) + max(1, int(horizon_padding)),
+            int(minimum_horizon) if minimum_horizon is not None else current_time,
+        )
+        dwell_steps = max(0, int(terminal_dwell_steps))
+        capacities, resource_types = _resource_capacity_map(warehouse_map, chargers)
+        table = ReservationTable()
+        for location, capacity in capacities.items():
+            table.set_vertex_capacity(Position(x=location[0], y=location[1]), capacity)
+
+        calendars: dict[str, list[RobotCalendarInterval]] = defaultdict(list)
+        grouped: dict[str, list[ScheduleAssignment]] = defaultdict(list)
+        for assignment in retained:
+            grouped[assignment.robot_id].append(assignment)
+            calendars[assignment.robot_id].append(_calendar_interval(assignment))
+
+        # Every physical robot occupies its observed cell at the trigger time.
+        # Retained plan suffixes then reserve paths, inter-task waits, and a
+        # bounded terminal dwell.  Candidate planners ignore only their own
+        # reservations and therefore still avoid every other robot.
+        for robot_id, runtime_robot in runtime_store.robots.items():
+            assignments = sorted(
+                grouped.get(robot_id, []),
+                key=lambda item: (_assignment_start(item), _assignment_end(item), item.task_id),
+            )
+            cursor_time = current_time
+            cursor_position = runtime_robot.position
+            table.reserve_vertex(robot_id, cursor_position, current_time)
+            for assignment in assignments:
+                future_steps = [
+                    step for step in (assignment.path.path if assignment.path is not None else [])
+                    if step.t >= current_time
+                ]
+                if not future_steps:
+                    continue
+                first = future_steps[0]
+                for time_step in range(cursor_time + 1, first.t):
+                    table.reserve_vertex(robot_id, cursor_position, time_step)
+                previous = None
+                for step in future_steps:
+                    table.reserve_vertex(robot_id, step.position, step.t)
+                    if previous is not None and step.t == previous.t + 1:
+                        table.reserve_edge(robot_id, previous.position, step.position, step.t)
+                    previous = step
+                cursor_time = future_steps[-1].t
+                cursor_position = future_steps[-1].position
+            terminal_end = (
+                horizon
+                if runtime_robot.status == RobotStatus.FAULT or runtime_robot.blocked
+                else min(horizon, cursor_time + dwell_steps)
+            )
+            for time_step in range(cursor_time + 1, terminal_end + 1):
+                table.reserve_vertex(robot_id, cursor_position, time_step)
+
+        calendar_payload = {
+            robot_id: tuple(sorted(items, key=lambda item: (item.start_time, item.end_time, item.task_id)))
+            for robot_id, items in calendars.items()
+        }
+        available = {
+            robot_id: max(
+                current_time,
+                max((interval.end_time + 1 for interval in calendar_payload.get(robot_id, ())), default=current_time),
+            )
+            for robot_id in runtime_store.robots
+        }
+        return cls(
+            current_time=current_time,
+            horizon=horizon,
+            reservation_table=table,
+            robot_calendars=calendar_payload,
+            robot_available_time=available,
+            resource_capacities=capacities,
+            resource_types=resource_types,
+            blocked_cells={
+                (position.x, position.y) for position in warehouse_map.obstacles
+            }
+            | {tuple(item) for item in blocked_cells},
+            preserved_task_ids=tuple(sorted(item.task_id for item in retained)),
+            terminal_dwell_steps=dwell_steps,
+        )
+
+    def to_metadata(self) -> dict[str, Any]:
+        """Return compact, JSON-safe diagnostics for a ReplanResult."""
+
+        return {
+            "current_time": self.current_time,
+            "horizon": self.horizon,
+            "preserved_task_ids": list(self.preserved_task_ids),
+            "robot_calendars": {
+                robot_id: [asdict(interval) for interval in intervals]
+                for robot_id, intervals in self.robot_calendars.items()
+            },
+            "robot_available_time": dict(self.robot_available_time),
+            "reserved_vertex_count": len(self.reservation_table.vertex_reservations),
+            "reserved_edge_count": len(self.reservation_table.edge_reservations),
+            "resource_capacity_count": len(self.resource_capacities),
+            "terminal_dwell_steps": self.terminal_dwell_steps,
+        }
+
+
+@dataclass(frozen=True)
+class MergedPlanSafetyResult:
+    """Deterministic structural validation result for an adopted plan."""
+
+    feasible: bool
+    violations: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    checked_assignment_count: int = 0
+    checked_horizon: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "feasible": self.feasible,
+            "violations": [dict(item) for item in self.violations],
+            "checked_assignment_count": self.checked_assignment_count,
+            "checked_horizon": self.checked_horizon,
+        }
+
+
+class MergedPlanSafetyValidator:
+    """Recompute merged-plan structure and reject uncertainty fail-closed."""
+
+    def validate(
+        self,
+        plan: SchedulePlan,
+        runtime_store: RuntimeStateStore,
+        warehouse_map: WarehouseMap,
+        chargers: list[Charger],
+        *,
+        current_time: int,
+        blocked_cells: Iterable[tuple[int, int]] = (),
+        terminal_dwell_steps: int = 2,
+    ) -> MergedPlanSafetyResult:
+        violations: list[dict[str, Any]] = []
+        blocked = {(item.x, item.y) for item in warehouse_map.obstacles} | {
+            tuple(item) for item in blocked_cells
+        }
+        capacities, resource_types = _resource_capacity_map(warehouse_map, chargers)
+        seen_tasks: dict[str, str] = {}
+        future_assignments: list[ScheduleAssignment] = []
+
+        for assignment in plan.assignments:
+            if _runtime_task_completed(runtime_store, assignment.task_id):
+                continue
+            if _assignment_end(assignment) < current_time:
+                continue
+            if assignment.task_id in seen_tasks:
+                violations.append(
+                    _violation(
+                        "duplicate_task_assignment",
+                        task_id=assignment.task_id,
+                        robot_ids=sorted({seen_tasks[assignment.task_id], assignment.robot_id}),
+                    )
+                )
+            else:
+                seen_tasks[assignment.task_id] = assignment.robot_id
+            if assignment.path is None or not assignment.path.path:
+                violations.append(
+                    _violation(
+                        "missing_future_path",
+                        task_id=assignment.task_id,
+                        robot_ids=[assignment.robot_id],
+                    )
+                )
+                continue
+            if assignment.path.robot_id != assignment.robot_id:
+                violations.append(
+                    _violation(
+                        "path_robot_mismatch",
+                        task_id=assignment.task_id,
+                        robot_ids=[assignment.robot_id, assignment.path.robot_id],
+                    )
+                )
+            self._validate_path(
+                assignment,
+                current_time,
+                blocked,
+                warehouse_map.width,
+                warehouse_map.height,
+                violations,
+            )
+            future_assignments.append(assignment)
+
+        grouped: dict[str, list[ScheduleAssignment]] = defaultdict(list)
+        for assignment in future_assignments:
+            grouped[assignment.robot_id].append(assignment)
+        self._validate_robot_calendars(grouped, runtime_store, current_time, violations)
+
+        occupancy, movements, horizon = self._build_occupancy(
+            grouped,
+            runtime_store,
+            current_time,
+            terminal_dwell_steps=max(0, int(terminal_dwell_steps)),
+        )
+        for (position, time_step), robot_ids in sorted(
+            occupancy.items(),
+            key=lambda item: (item[0][1], item[0][0]),
+        ):
+            unique_robots = sorted(set(robot_ids))
+            capacity = capacities.get(position, 1)
+            if len(unique_robots) > capacity:
+                violations.append(
+                    _violation(
+                        "shared_resource_capacity"
+                        if position in capacities
+                        else "vertex_conflict",
+                        time_step=time_step,
+                        location={"x": position[0], "y": position[1]},
+                        robot_ids=unique_robots,
+                        capacity=capacity,
+                        resource_type=resource_types.get(position),
+                    )
+                )
+
+        movement_index: dict[tuple[int, str], tuple[tuple[int, int], tuple[int, int]]] = {}
+        for robot_id, time_step, from_pos, to_pos in movements:
+            if from_pos == to_pos:
+                continue
+            movement_index[(time_step, robot_id)] = (from_pos, to_pos)
+        by_time: dict[int, list[str]] = defaultdict(list)
+        for time_step, robot_id in movement_index:
+            by_time[time_step].append(robot_id)
+        for time_step, robot_ids in by_time.items():
+            for left, right in combinations(sorted(robot_ids), 2):
+                left_edge = movement_index[(time_step, left)]
+                right_edge = movement_index[(time_step, right)]
+                if left_edge[0] == right_edge[1] and left_edge[1] == right_edge[0]:
+                    violations.append(
+                        _violation(
+                            "edge_swap_conflict",
+                            time_step=time_step,
+                            robot_ids=[left, right],
+                            edge=[
+                                {"x": left_edge[0][0], "y": left_edge[0][1]},
+                                {"x": left_edge[1][0], "y": left_edge[1][1]},
+                            ],
+                        )
+                    )
+
+        # Stable de-duplication keeps attempt traces readable without hiding
+        # distinct times or robot pairs.
+        unique: list[dict[str, Any]] = []
+        fingerprints: set[str] = set()
+        for violation in violations:
+            fingerprint = repr(sorted(violation.items(), key=lambda item: item[0]))
+            if fingerprint not in fingerprints:
+                fingerprints.add(fingerprint)
+                unique.append(violation)
+        return MergedPlanSafetyResult(
+            feasible=not unique,
+            violations=tuple(unique),
+            checked_assignment_count=len(future_assignments),
+            checked_horizon=horizon,
+        )
+
+    @staticmethod
+    def _validate_path(
+        assignment: ScheduleAssignment,
+        current_time: int,
+        blocked: set[tuple[int, int]],
+        map_width: int,
+        map_height: int,
+        violations: list[dict[str, Any]],
+    ) -> None:
+        steps = assignment.path.path if assignment.path is not None else []
+        previous = None
+        for step in steps:
+            if step.t < current_time:
+                previous = step
+                continue
+            position = (step.position.x, step.position.y)
+            if not (0 <= position[0] < map_width and 0 <= position[1] < map_height):
+                violations.append(
+                    _violation(
+                        "out_of_bounds_path",
+                        task_id=assignment.task_id,
+                        robot_ids=[assignment.robot_id],
+                        time_step=step.t,
+                        location={"x": position[0], "y": position[1]},
+                    )
+                )
+            if position in blocked:
+                violations.append(
+                    _violation(
+                        "blocked_cell_traversal",
+                        task_id=assignment.task_id,
+                        robot_ids=[assignment.robot_id],
+                        time_step=step.t,
+                        location={"x": position[0], "y": position[1]},
+                    )
+                )
+            if previous is not None:
+                if step.t != previous.t + 1:
+                    violations.append(
+                        _violation(
+                            "non_contiguous_path_time",
+                            task_id=assignment.task_id,
+                            robot_ids=[assignment.robot_id],
+                            time_step=step.t,
+                        )
+                    )
+                distance = abs(step.position.x - previous.position.x) + abs(
+                    step.position.y - previous.position.y
+                )
+                if distance > 1:
+                    violations.append(
+                        _violation(
+                            "non_contiguous_path_position",
+                            task_id=assignment.task_id,
+                            robot_ids=[assignment.robot_id],
+                            time_step=step.t,
+                            distance=distance,
+                        )
+                    )
+            previous = step
+
+    @staticmethod
+    def _validate_robot_calendars(
+        grouped: dict[str, list[ScheduleAssignment]],
+        runtime_store: RuntimeStateStore,
+        current_time: int,
+        violations: list[dict[str, Any]],
+    ) -> None:
+        for robot_id, assignments in grouped.items():
+            ordered = sorted(assignments, key=lambda item: (_assignment_start(item), _assignment_end(item), item.task_id))
+            runtime_robot = runtime_store.get_robot(robot_id)
+            first_future = next(
+                (
+                    item
+                    for item in ordered
+                    if item.path is not None and item.path.path and _assignment_end(item) >= current_time
+                ),
+                None,
+            )
+            if runtime_robot is None:
+                violations.append(_violation("missing_runtime_robot", robot_ids=[robot_id]))
+            elif first_future is not None:
+                first_step = next(
+                    (step for step in first_future.path.path if step.t >= current_time),
+                    None,
+                )
+                if (
+                    first_step is not None
+                    and first_step.t == current_time
+                    and (first_step.position.x, first_step.position.y)
+                    != (runtime_robot.position.x, runtime_robot.position.y)
+                ):
+                    violations.append(
+                        _violation(
+                            "runtime_start_discontinuity",
+                            task_id=first_future.task_id,
+                            robot_ids=[robot_id],
+                            time_step=current_time,
+                        )
+                    )
+            for previous, current in zip(ordered, ordered[1:]):
+                previous_end = _assignment_end(previous)
+                current_start = _assignment_start(current)
+                if current_start <= previous_end:
+                    violations.append(
+                        _violation(
+                            "robot_calendar_overlap",
+                            robot_ids=[robot_id],
+                            task_ids=[previous.task_id, current.task_id],
+                            previous_end=previous_end,
+                            current_start=current_start,
+                        )
+                    )
+                    continue
+                previous_position = _last_position(previous)
+                current_position = _first_position(current)
+                if previous_position is not None and current_position is not None and previous_position != current_position:
+                    violations.append(
+                        _violation(
+                            "inter_task_position_discontinuity",
+                            robot_ids=[robot_id],
+                            task_ids=[previous.task_id, current.task_id],
+                            previous_end_position={"x": previous_position[0], "y": previous_position[1]},
+                            current_start_position={"x": current_position[0], "y": current_position[1]},
+                        )
+                    )
+
+    @staticmethod
+    def _build_occupancy(
+        grouped: dict[str, list[ScheduleAssignment]],
+        runtime_store: RuntimeStateStore,
+        current_time: int,
+        *,
+        terminal_dwell_steps: int,
+    ) -> tuple[
+        dict[tuple[tuple[int, int], int], list[str]],
+        list[tuple[str, int, tuple[int, int], tuple[int, int]]],
+        int,
+    ]:
+        occupancy: dict[tuple[tuple[int, int], int], list[str]] = defaultdict(list)
+        movements: list[tuple[str, int, tuple[int, int], tuple[int, int]]] = []
+        horizon = max(
+            (
+                step.t
+                for assignments in grouped.values()
+                for assignment in assignments
+                if assignment.path is not None
+                for step in assignment.path.path
+                if step.t >= current_time
+            ),
+            default=current_time,
+        ) + terminal_dwell_steps
+        for robot_id, runtime_robot in runtime_store.robots.items():
+            ordered = sorted(
+                grouped.get(robot_id, []),
+                key=lambda item: (_assignment_start(item), _assignment_end(item), item.task_id),
+            )
+            timeline: dict[int, tuple[int, int]] = {
+                current_time: (runtime_robot.position.x, runtime_robot.position.y)
+            }
+            for assignment in ordered:
+                if assignment.path is None:
+                    continue
+                for step in assignment.path.path:
+                    if step.t >= current_time:
+                        timeline[step.t] = (step.position.x, step.position.y)
+            if timeline:
+                final_time = max(timeline)
+                final_position = timeline[final_time]
+                terminal_end = (
+                    horizon
+                    if runtime_robot.status == RobotStatus.FAULT or runtime_robot.blocked
+                    else final_time + terminal_dwell_steps
+                )
+                for time_step in range(final_time + 1, terminal_end + 1):
+                    timeline[time_step] = final_position
+                ordered_times = sorted(timeline)
+                # Fill a robot's idle gaps at its last known cell.
+                cursor_position = timeline[ordered_times[0]]
+                cursor_time = ordered_times[0]
+                completed: dict[int, tuple[int, int]] = {}
+                for time_step in ordered_times:
+                    for gap_time in range(cursor_time, time_step):
+                        completed.setdefault(gap_time, cursor_position)
+                    cursor_position = timeline[time_step]
+                    cursor_time = time_step
+                    completed[time_step] = cursor_position
+                timeline = completed
+            for time_step, position in sorted(timeline.items()):
+                occupancy[(position, time_step)].append(robot_id)
+            for time_step in sorted(timeline):
+                if time_step - 1 not in timeline:
+                    continue
+                movements.append((robot_id, time_step, timeline[time_step - 1], timeline[time_step]))
+        return occupancy, movements, horizon
+
+
+def _resource_capacity_map(
+    warehouse_map: WarehouseMap,
+    chargers: list[Charger],
+) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], str]]:
+    return resource_capacity_map(warehouse_map, chargers)
+
+
+def _runtime_task_completed(runtime_store: RuntimeStateStore, task_id: str) -> bool:
+    task = runtime_store.get_task(task_id)
+    return bool(task is not None and (task.delivery_done or task.status == TaskStatus.COMPLETED))
+
+
+def _assignment_start(assignment: ScheduleAssignment) -> int:
+    if assignment.path is not None and assignment.path.path:
+        return min(step.t for step in assignment.path.path)
+    return int(assignment.planned_start_time or 0)
+
+
+def _assignment_end(assignment: ScheduleAssignment) -> int:
+    if assignment.path is not None and assignment.path.path:
+        return max(step.t for step in assignment.path.path)
+    return int(assignment.planned_end_time or assignment.planned_start_time or 0)
+
+
+def _first_position(assignment: ScheduleAssignment) -> tuple[int, int] | None:
+    if assignment.path is None or not assignment.path.path:
+        return None
+    step = min(assignment.path.path, key=lambda item: item.t)
+    return (step.position.x, step.position.y)
+
+
+def _last_position(assignment: ScheduleAssignment) -> tuple[int, int] | None:
+    if assignment.path is None or not assignment.path.path:
+        return None
+    step = max(assignment.path.path, key=lambda item: item.t)
+    return (step.position.x, step.position.y)
+
+
+def _calendar_interval(assignment: ScheduleAssignment) -> RobotCalendarInterval:
+    return RobotCalendarInterval(
+        robot_id=assignment.robot_id,
+        task_id=assignment.task_id,
+        start_time=_assignment_start(assignment),
+        end_time=_assignment_end(assignment),
+        start_position=_first_position(assignment),
+        end_position=_last_position(assignment),
+    )
+
+
+def _violation(code: str, **evidence: Any) -> dict[str, Any]:
+    return {"code": code, **evidence}

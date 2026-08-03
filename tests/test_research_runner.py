@@ -1,0 +1,902 @@
+"""Tests for the formal campaign execution adapter.
+
+The smoke tests use a fake executor and therefore never access a real LLM API.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from copy import deepcopy
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Mapping
+
+import pytest
+
+from scripts.research.run_campaign import (
+    DEBATE_EXECUTION_TREATMENTS,
+    PHASE_PRESETS,
+    ProductionCaseExecutor,
+    UnsupportedTreatmentError,
+    _apply_replanning_pairing_integrity,
+    _dynamic_event_evidence,
+    analysis_treatment_id,
+    build_production_experiment_treatment,
+    build_plan_fingerprint,
+    build_result_summary,
+    create_campaign,
+    execute_campaign,
+    isolated_output_root,
+    treatment_capability,
+    _tracked_worktree_dirty,
+)
+from hmars.algorithms.game_scoring import GameScoringConfig
+from hmars.monitoring.research_campaign import hash_file, hash_json
+
+
+class FakeExecutor:
+    def __init__(self, *, fail_once: bool = False):
+        self.fail_once = fail_once
+        self.schedule_calls = 0
+        self.simulation_calls = 0
+
+    def run_scheduling(
+        self,
+        case: Mapping[str, Any],
+        output_root: Path,
+        run_id: str,
+    ) -> dict[str, Any]:
+        self.schedule_calls += 1
+        if self.fail_once and self.schedule_calls == 1:
+            raise RuntimeError("controlled smoke failure")
+        output_root.mkdir(parents=True, exist_ok=True)
+        (output_root / "algorithm_trace.json").write_text(
+            json.dumps({"run_id": run_id}),
+            encoding="utf-8",
+        )
+        plan = {
+            "plan_id": f"plan-{run_id}",
+            "strategy_name": "nearest_greedy",
+            "total_score": 0.8,
+            "assignments": [
+                {
+                    "task_id": "task-1",
+                    "robot_id": "robot-1",
+                    "planned_start_time": 0,
+                    "planned_end_time": 2,
+                    "path": {
+                        "positions": [
+                            {"x": 0, "y": 0, "time_step": 0},
+                            {"x": 1, "y": 0, "time_step": 1},
+                        ]
+                    },
+                }
+            ],
+            "task_records": [
+                {
+                    "task_id": "task-1",
+                    "wave_id": "wave-1",
+                    "assigned_robot": "robot-1",
+                    "status": "assigned",
+                }
+            ],
+            "robot_schedules": [
+                {
+                    "robot_id": "robot-1",
+                    "battery_curve": [
+                        {"time_step": 0, "battery": 80.0},
+                        {"time_step": 2, "battery": 75.0},
+                    ],
+                }
+            ],
+            "metrics": {
+                "actual_strategy": "nearest_greedy",
+                "canonical_score": 0.8,
+                "game_total_score": 0.8,
+                "game_scoring_weights": asdict(GameScoringConfig()),
+                "evaluation_weight_hash": hash_json(
+                    asdict(GameScoringConfig())
+                ),
+                "game_scoring_evidence_schema_version": (
+                    "game_scoring_evidence_v1"
+                ),
+                "game_scoring_evidence_schema_hash": "schema-hash",
+                "hard_constraint_feasible": True,
+                "hard_violation_count": 0,
+                "assigned_task_count": 1,
+                "unassigned_task_count": 0,
+                "path_planned_count": 1,
+                "path_failed_count": 0,
+                "game_objective_details": {
+                    "deadline_satisfaction": {
+                        "raw_value": {
+                            "evaluated": 1,
+                            "on_time": 1,
+                            "average_delay": 0.0,
+                        },
+                        "normalized_value": 1.0,
+                    }
+                },
+                "energy_low_battery_robot_count": 0,
+                "energy_critical_robot_count": 0,
+                "energy_infeasible_assignment_count": 0,
+                "charging_decision_count": 0,
+                "queue_for_charging_count": 0,
+                "traffic_conflict_count": 0,
+                "traffic_vertex_conflict_count": 0,
+                "traffic_edge_conflict_count": 0,
+                "traffic_severity_score": 0,
+                "rule_violation_count": 0,
+                "rule_critical_violation_count": 0,
+            },
+        }
+        return {
+            "success": True,
+            "best_plan": plan,
+            "requested_strategy": "nearest_greedy",
+            "workflow_state": None,
+            "result": {"best_plan": plan},
+        }
+
+    def run_simulation(
+        self,
+        case: Mapping[str, Any],
+        output_root: Path,
+        scheduling: Mapping[str, Any],
+        run_id: str,
+    ) -> dict[str, Any]:
+        self.simulation_calls += 1
+        output_root.mkdir(parents=True, exist_ok=True)
+        (output_root / "simulation_trace.json").write_text(
+            json.dumps({"run_id": run_id}),
+            encoding="utf-8",
+        )
+        return {
+            "success": True,
+            "result": {
+                "initial_plan_id": scheduling["best_plan"]["plan_id"],
+                "final_plan_id": scheduling["best_plan"]["plan_id"],
+                "frames": [
+                    {
+                        "time_step": 2,
+                        "plan_id": scheduling["best_plan"]["plan_id"],
+                    }
+                ],
+                "completed_tasks": ["task-1"],
+                "failed_tasks": [],
+                "replan_results": [],
+                "task_metrics": {
+                    "planned_tasks": 1,
+                    "simulated_tasks": 1,
+                    "completed_tasks": 1,
+                    "failed_tasks": 0,
+                    "unassigned_tasks": 0,
+                    "inserted_runtime_tasks": 0,
+                    "completion_rate": 1.0,
+                },
+                "deadline_metrics": {
+                    "total_task_count": 1,
+                    "completed_task_count": 1,
+                    "on_time_task_count": 1,
+                    "late_task_count": 0,
+                    "total_lateness": 0,
+                    "average_lateness": 0,
+                    "max_lateness": 0,
+                    "deadline_satisfaction_normalized": 1.0,
+                },
+                "energy_metrics": {
+                    "minimum_battery": 50.0,
+                    "robots_below_warning_threshold": 0,
+                    "robots_below_critical_threshold": 0,
+                    "energy_failure_count": 0,
+                    "charging_action_count": 0,
+                    "unserved_charging_request_count": 0,
+                },
+                "runtime_conflict_report": {
+                    "runtime_collision_events": 0,
+                    "edge_swap_events": 0,
+                    "shared_resource_waits": 0,
+                    "congestion_exposure_samples": 0,
+                    "proximity_warnings": 0,
+                    "duplicate_frame_samples_removed": 0,
+                },
+                "quality_report": {
+                    "actual_completion": 1.0,
+                    "deadline_delay": 0,
+                    "collision_count": 0,
+                    "waiting_time": 0,
+                    "energy_failure": 0,
+                    "replan_success": 1.0,
+                },
+                "metrics": {
+                    "completion_rate": 1.0,
+                    "runtime_collision_events": 0,
+                    "edge_swap_events": 0,
+                    "shared_resource_waits": 0,
+                    "total_replan_count": 0,
+                    "successful_replan_count": 0,
+                    "failed_replan_count": 0,
+                    "replan_time_seconds": 0,
+                    "replan_policy": "adaptive_safe",
+                },
+            },
+        }
+
+
+def _campaign(tmp_path: Path):
+    return create_campaign(
+        campaign_root=tmp_path / "campaign",
+        dataset_root=tmp_path / "datasets",
+        campaign_id="smoke_campaign",
+        phase="development",
+        topologies=("parallel_standard",),
+        profiles=("balanced",),
+        scales=("small",),
+        seeds=(1,),
+        treatments=("A0",),
+        run_modes=("mock",),
+        repeats=1,
+        git_commit="a" * 40,
+    )
+
+
+def test_phase_presets_match_frozen_protocol() -> None:
+    assert PHASE_PRESETS["development"].scales == ("medium",)
+    assert PHASE_PRESETS["development"].seeds == (11, 23)
+    assert PHASE_PRESETS["validation"].scales == ("small", "medium", "large")
+    assert PHASE_PRESETS["validation"].seeds == (37,)
+    assert set(DEBATE_EXECUTION_TREATMENTS).issubset(
+        PHASE_PRESETS["validation"].treatments
+    )
+    assert "G5" in PHASE_PRESETS["validation"].treatments
+    assert "M4" in PHASE_PRESETS["validation"].treatments
+    assert PHASE_PRESETS["final_test"].scales == ("small", "medium", "large")
+    assert PHASE_PRESETS["final_test"].seeds == (41, 53, 67)
+    assert set(DEBATE_EXECUTION_TREATMENTS).issubset(
+        PHASE_PRESETS["final_test"].treatments
+    )
+    assert "G5" in PHASE_PRESETS["final_test"].treatments
+    assert "M4" in PHASE_PRESETS["final_test"].treatments
+    assert "ablation" in PHASE_PRESETS
+    assert "M4@optimization_advisor" in PHASE_PRESETS["ablation"].treatments
+
+
+def test_m1_is_pure_dispatcher_and_disables_optimization_advisor() -> None:
+    treatment = build_production_experiment_treatment(
+        treatment_id="M1",
+        family="collaboration",
+    )
+
+    assert treatment.enabled_agent_roles == ("dispatcher",)
+    assert treatment.optimization_advisor_enabled is False
+
+
+def test_component_ablations_have_unique_analysis_identity_and_g5_is_alias(
+    tmp_path: Path,
+) -> None:
+    assert analysis_treatment_id("M4", ("traffic_safety",)) == (
+        "M4@traffic_safety"
+    )
+    campaign = create_campaign(
+        campaign_root=tmp_path / "campaign",
+        dataset_root=tmp_path / "datasets",
+        campaign_id="identity-and-alias",
+        phase="development",
+        topologies=("parallel_standard",),
+        profiles=("balanced",),
+        scales=("small",),
+        seeds=(1,),
+        treatments=(
+            "M4@traffic_safety",
+            "M4@charging_resource",
+            "G0",
+            "G5",
+        ),
+        run_modes=("mock",),
+        repeats=1,
+        git_commit="a" * 40,
+    )
+    identities = {
+        case["parameters"]["analysis_treatment_id"]
+        for case in campaign.iter_case_specs()
+    }
+
+    assert {
+        "M4@traffic_safety",
+        "M4@charging_resource",
+        "G0",
+        "M4",
+    }.issubset(identities)
+    assert "G5" not in identities
+    aliases = campaign.manifest["config"]["evidence_aliases"]
+    assert aliases == [
+        {
+            "analysis_treatment_id": "G5",
+            "source_analysis_treatment_id": "M4",
+            "source_family": "collaboration",
+            "target_family": "debate",
+            "reason": aliases[0]["reason"],
+        }
+    ]
+
+
+def test_capability_registry_refuses_missing_and_historical_treatments() -> None:
+    assert treatment_capability("A2").supported is True
+    assert all(
+        treatment_capability(f"G{index}").supported for index in range(6)
+    )
+    historical = treatment_capability("D3")
+    assert historical.supported is False
+    assert historical.historical_only is True
+    assert "historical_legacy" in (historical.reason or "")
+
+
+def test_create_accepts_production_debate_treatment_registration(
+    tmp_path: Path,
+) -> None:
+    campaign = create_campaign(
+        campaign_root=tmp_path / "campaign",
+        dataset_root=tmp_path / "datasets",
+        campaign_id="debate-supported",
+        phase="development",
+        topologies=("parallel_standard",),
+        profiles=("balanced",),
+        scales=("small",),
+        seeds=(1,),
+        treatments=("G0",),
+        run_modes=("mock",),
+        repeats=1,
+        git_commit="a" * 40,
+    )
+
+    case = campaign.case_spec(campaign.case_ids()[0])
+    assert case["parameters"]["treatment_id"] == "G0"
+    assert case["parameters"]["support_status"] == "supported"
+
+
+def test_fake_smoke_run_is_isolated_completed_and_resumable(tmp_path: Path) -> None:
+    campaign = _campaign(tmp_path)
+    case = campaign.case_spec(campaign.case_ids()[0])
+    assert case["parameters"]["layout_hash"]
+    assert case["parameters"]["dataset_hash"]
+    assert case["parameters"]["run_mode"] == "deterministic"
+
+    fake = FakeExecutor()
+    first = execute_campaign(
+        campaign.root,
+        executor=fake,
+        verify_environment=False,
+    )
+    assert first["execution_counts"] == {
+        "completed": 1,
+        "skipped": 0,
+        "failed": 0,
+    }
+    assert fake.schedule_calls == 1
+    assert fake.simulation_calls == 1
+
+    second = execute_campaign(
+        campaign.root,
+        executor=fake,
+        verify_environment=False,
+    )
+    assert second["execution_counts"]["skipped"] == 1
+    assert fake.schedule_calls == 1
+    summary = campaign.rebuild_summary()
+    evidence = summary["completed_cases"][0]["result_summary"]
+    assert evidence["valid_completed_case"] is True
+    assert evidence["llm_invoked"] is False
+    assert evidence["plan_fingerprint"]
+    assert (
+        Path(campaign.root)
+        / "attempts"
+        / campaign.case_ids()[0]
+        / "attempt_0001"
+        / "outputs"
+        / "runtime"
+        / "scheduling"
+        / "algorithm_trace.json"
+    ).is_file()
+
+
+def test_failed_attempt_is_preserved_then_resume_completes(tmp_path: Path) -> None:
+    campaign = _campaign(tmp_path)
+    fake = FakeExecutor(fail_once=True)
+    failed = execute_campaign(
+        campaign.root,
+        executor=fake,
+        verify_environment=False,
+    )
+    assert failed["execution_counts"]["failed"] == 1
+    case_id = campaign.case_ids()[0]
+    first_result = (
+        campaign.attempts_dir / case_id / "attempt_0001" / "result.json"
+    )
+    assert json.loads(first_result.read_text(encoding="utf-8"))["status"] == "failed"
+    original = first_result.read_bytes()
+
+    resumed = execute_campaign(
+        campaign.root,
+        executor=fake,
+        verify_environment=False,
+    )
+    assert resumed["execution_counts"]["completed"] == 1
+    assert first_result.read_bytes() == original
+    assert (
+        campaign.attempts_dir / case_id / "attempt_0002" / "result.json"
+    ).is_file()
+
+
+def test_strategy_fallback_and_mock_as_real_are_invalid() -> None:
+    case = {
+        "case_id": "case",
+        "parameters": {
+            "scenario_id": "s",
+            "dataset_hash": "d",
+            "layout_id": "l",
+            "layout_hash": "h",
+            "treatment_id": "A2",
+            "treatment_family": "algorithm",
+            "run_mode": "deterministic",
+            "support_status": "supported",
+        },
+    }
+    plan = {
+        "plan_id": "p",
+        "strategy_name": "auction_based",
+        "assignments": [{"task_id": "t", "robot_id": "r"}],
+        "metrics": {
+            "actual_strategy": "auction_based",
+            "canonical_score": 0.7,
+        },
+    }
+    summary = build_result_summary(
+        case,
+        {
+            "best_plan": plan,
+            "requested_strategy": "ortools_cp_sat",
+            "workflow_state": None,
+        },
+        {
+            "result": {
+                "completed_tasks": [],
+                "failed_tasks": [],
+                "metrics": {},
+            }
+        },
+        run_id="run",
+        evaluation_weight_hash="weights",
+        duration_seconds=1,
+        scheduling_seconds=0.5,
+        simulation_seconds=0.5,
+    )
+    assert summary["strategy_fallback"] is True
+    assert summary["treatment_integrity_valid"] is False
+    assert any("strategy_fallback" in item for item in summary["integrity_failures"])
+
+
+def _valid_fake_evidence(tmp_path: Path):
+    case = {
+        "case_id": "case-audit",
+        "parameters": {
+            "scenario_id": "scenario-audit",
+            "dataset_hash": "dataset-audit",
+            "layout_id": "layout-audit",
+            "layout_hash": "layout-hash",
+            "treatment_id": "A0",
+            "treatment_family": "algorithm",
+            "run_mode": "deterministic",
+            "support_status": "supported",
+        },
+    }
+    executor = FakeExecutor()
+    scheduling = executor.run_scheduling(case, tmp_path / "scheduling", "run-audit")
+    simulation = executor.run_simulation(
+        case,
+        tmp_path / "simulation",
+        scheduling,
+        "run-audit",
+    )
+    return case, scheduling, simulation
+
+
+def _summarize(case, scheduling, simulation):
+    return build_result_summary(
+        case,
+        scheduling,
+        simulation,
+        run_id="run-audit",
+        evaluation_weight_hash=hash_json(asdict(GameScoringConfig())),
+        duration_seconds=1,
+        scheduling_seconds=0.5,
+        simulation_seconds=0.5,
+    )
+
+
+def test_missing_canonical_score_and_weight_evidence_fail_closed(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    del scheduling["best_plan"]["metrics"]["canonical_score"]
+    del scheduling["best_plan"]["metrics"]["evaluation_weight_hash"]
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["valid_completed_case"] is False
+    assert summary["canonical_score"] is None
+    assert "missing_observed_evaluation_weight_hash" in summary[
+        "integrity_failures"
+    ]
+    assert any(
+        "planning.canonical_score" in item
+        for item in summary["integrity_failures"]
+    )
+
+
+def test_missing_required_runtime_metric_is_invalid_not_zero(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    del simulation["result"]["runtime_conflict_report"]["proximity_warnings"]
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["valid_completed_case"] is False
+    assert summary["execution_proximity_warnings"] is None
+    assert (
+        "missing_runtime_metric:"
+        "execution.runtime_conflict_report.proximity_warnings"
+    ) in summary["integrity_failures"]
+
+
+def test_replan_success_requires_execution_apply_and_contiguous_plan_chain(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    initial = scheduling["best_plan"]
+    proposed = deepcopy(initial)
+    proposed["plan_id"] = "plan-replanned"
+    proposed["assignments"][0]["planned_end_time"] = 3
+    simulation["result"]["replan_results"] = [
+        {
+            "replan_id": "r1",
+            "old_plan_id": initial["plan_id"],
+            "new_plan_id": proposed["plan_id"],
+            "success": True,
+            "skipped": False,
+            "metadata": {
+                "execution_plan_applied": False,
+                "scope_name": "local",
+            },
+            "new_plan": proposed,
+        }
+    ]
+    simulation["result"]["metrics"].update(
+        {
+            "total_replan_count": 1,
+            "successful_replan_count": 0,
+            "failed_replan_count": 1,
+        }
+    )
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["replan_success_count"] == 0
+    assert summary["execution_applied_replan_count"] == 0
+    assert "replan_success_without_execution_apply:0" in summary[
+        "integrity_failures"
+    ]
+
+
+def test_applied_replan_chain_binds_initial_final_ids_and_fingerprints(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    initial = scheduling["best_plan"]
+    applied = deepcopy(initial)
+    applied["plan_id"] = "plan-replanned"
+    applied["assignments"][0]["planned_end_time"] = 3
+    simulation["result"]["final_plan_id"] = applied["plan_id"]
+    simulation["result"]["frames"][-1]["plan_id"] = applied["plan_id"]
+    simulation["result"]["replan_results"] = [
+        {
+            "replan_id": "r1",
+            "old_plan_id": initial["plan_id"],
+            "new_plan_id": applied["plan_id"],
+            "success": True,
+            "skipped": False,
+            "metadata": {
+                "execution_plan_applied": True,
+                "scope_name": "local",
+                "local_replan": True,
+                "global_replan_used": False,
+                "global_fallback_used": False,
+                "time_step": 2,
+                "attempt_trace": [{"scope": "local", "accepted": True}],
+            },
+            "new_plan": applied,
+        }
+    ]
+    simulation["result"]["metrics"].update(
+        {
+            "total_replan_count": 1,
+            "successful_replan_count": 1,
+            "failed_replan_count": 0,
+        }
+    )
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["treatment_integrity_valid"] is True
+    assert summary["replan_chain_continuous"] is True
+    assert summary["simulation_initial_plan_id"] == initial["plan_id"]
+    assert summary["simulation_final_plan_id"] == applied["plan_id"]
+    assert summary["execution_local_replan_applied_count"] == 1
+    assert summary["replan_success_count"] == 1
+    assert summary["applied_replan_chain"][0]["execution_plan_applied"] is True
+
+
+def test_formal_clean_tree_check_includes_untracked_files(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    observed: dict[str, Any] = {}
+
+    class Completed:
+        stdout = ""
+
+    def fake_run(command, **kwargs):
+        observed["command"] = list(command)
+        return Completed()
+
+    monkeypatch.setattr("scripts.research.run_campaign.subprocess.run", fake_run)
+
+    assert _tracked_worktree_dirty(tmp_path) is False
+    assert "--untracked-files=all" in observed["command"]
+    assert "--untracked-files=no" not in observed["command"]
+
+
+def test_plan_fingerprint_ignores_plan_id_but_detects_assignment_change() -> None:
+    base = {
+        "plan_id": "p1",
+        "assignments": [{"task_id": "t1", "robot_id": "r1"}],
+    }
+    renamed = {**base, "plan_id": "p2"}
+    changed = {
+        **base,
+        "assignments": [{"task_id": "t1", "robot_id": "r2"}],
+    }
+    assert build_plan_fingerprint(base) == build_plan_fingerprint(renamed)
+    assert build_plan_fingerprint(base) != build_plan_fingerprint(changed)
+
+
+def test_isolated_output_root_restores_process_environment(tmp_path: Path) -> None:
+    previous = os.environ.get("HMARS_OUTPUT_ROOT")
+    with isolated_output_root(tmp_path / "isolated"):
+        assert os.environ["HMARS_OUTPUT_ROOT"] == str(
+            (tmp_path / "isolated").resolve()
+        )
+    assert os.environ.get("HMARS_OUTPUT_ROOT") == previous
+
+
+def _runner_plan(
+    tmp_path: Path,
+    plan_id: str = "global-m4__opt_r1_frozen",
+) -> dict[str, Any]:
+    plan = FakeExecutor().run_scheduling(
+        {},
+        tmp_path / "plan-fixture",
+        "fake",
+    )["best_plan"]
+    plan["plan_id"] = plan_id
+    return plan
+
+
+def test_replanning_policies_share_one_frozen_m4_mock_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    plan = _runner_plan(tmp_path)
+
+    class FakeGraphRunner:
+        def __init__(self, **kwargs):
+            calls.append(dict(kwargs))
+
+        def run(self):
+            return {
+                "errors": [],
+                "best_plan": deepcopy(plan),
+                "initial_best_plan": deepcopy(plan),
+                "candidate_plans": [deepcopy(plan)],
+                "judge_selected_candidate_id": plan["plan_id"],
+                "adopted_optimized_plan_id": plan["plan_id"],
+                "metadata": {},
+            }
+
+    monkeypatch.setattr(
+        "hmars.orchestration.graph_runner.HMARSLangGraphRunner",
+        FakeGraphRunner,
+    )
+    block_id = "b" * 64
+    common = {
+        "dataset_path": str(tmp_path),
+        "dataset_hash": "dataset",
+        "layout_hash": "layout",
+        "event_input_hash": "events-file",
+        "standard_event_schedule_hash": hash_json([]),
+        "initial_plan_block_id": block_id,
+        "treatment_family": "replanning",
+        "run_mode": "deterministic",
+    }
+    executor = ProductionCaseExecutor()
+    first = executor.run_scheduling(
+        {"parameters": {**common, "treatment_id": "D0"}},
+        tmp_path / "d0",
+        "case-d0",
+    )
+    second = executor.run_scheduling(
+        {"parameters": {**common, "treatment_id": "D5"}},
+        tmp_path / "d5",
+        "case-d5",
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["llm_execution_mode"] == "mock"
+    assert calls[0]["use_real_llm_if_available"] is False
+    assert calls[0]["experiment_treatment"]["treatment_id"] == "M4"
+    assert first["baseline_source"] == "frozen_M4_mock"
+    assert first["baseline_cache_hit"] is False
+    assert second["baseline_cache_hit"] is True
+    assert first["best_plan"]["plan_id"] == second["best_plan"]["plan_id"]
+    assert (
+        first["baseline_scheduling_evidence_hash"]
+        == second["baseline_scheduling_evidence_hash"]
+    )
+
+
+@pytest.mark.parametrize("run_mode", ("fast_real", "full_real"))
+def test_real_execution_mode_label_is_not_rewritten(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    run_mode: str,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    plan = _runner_plan(tmp_path)
+
+    class FakeGraphRunner:
+        def __init__(self, **kwargs):
+            calls.append(dict(kwargs))
+
+        def run(self):
+            return {"errors": [], "best_plan": deepcopy(plan), "metadata": {}}
+
+    monkeypatch.setattr(
+        "hmars.orchestration.graph_runner.HMARSLangGraphRunner",
+        FakeGraphRunner,
+    )
+    result = ProductionCaseExecutor().run_scheduling(
+        {
+            "parameters": {
+                "dataset_path": str(tmp_path),
+                "treatment_id": "M4",
+                "treatment_family": "collaboration",
+                "run_mode": run_mode,
+            }
+        },
+        tmp_path / run_mode,
+        f"case-{run_mode}",
+    )
+
+    assert calls[0]["llm_execution_mode"] == run_mode
+    assert result["effective_llm_mode"] == run_mode
+
+
+def test_replanning_pairing_rejects_a_treatment_specific_initial_plan() -> None:
+    registry: dict[str, dict[str, Any]] = {}
+    first = {
+        "treatment_family": "replanning",
+        "initial_plan_block_id": "block",
+        "replanning_baseline_source": "frozen_M4_mock",
+        "dataset_hash": "dataset",
+        "event_input_hash": "event-file",
+        "standard_event_schedule_hash": "event-schedule",
+        "planning_plan_id": "shared-plan",
+        "planning_plan_fingerprint": "shared-fingerprint",
+        "replanning_baseline_scheduling_evidence_hash": "shared-evidence",
+        "integrity_failures": [],
+    }
+    second = deepcopy(first)
+    second["planning_plan_fingerprint"] = "treatment-specific-plan"
+
+    _apply_replanning_pairing_integrity(first, registry)
+    _apply_replanning_pairing_integrity(second, registry)
+
+    assert first["replanning_pair_verified"] is True
+    assert second["replanning_pair_verified"] is False
+    assert (
+        "paired_replanning_baseline_mismatch:plan_fingerprint"
+        in second["integrity_failures"]
+    )
+
+
+def test_ineffective_dynamic_event_is_classified_not_fabricated_as_failure(
+    tmp_path: Path,
+) -> None:
+    events_path = tmp_path / "events.json"
+    events_path.write_text('{"events":[]}', encoding="utf-8")
+    scheduled = [
+        {
+            "event_id": "effective",
+            "event_type": "battery_drop",
+            "trigger_time": 10,
+            "target_id": "r1",
+        },
+        {
+            "event_id": "not-injected",
+            "event_type": "aisle_blocked",
+            "trigger_time": 20,
+            "target_id": "a1",
+        },
+    ]
+    parameters = {
+        "dataset_path": str(tmp_path),
+        "scheduled_events": scheduled,
+        "scheduled_event_count": 2,
+        "standard_event_schedule_hash": hash_json(scheduled),
+        "event_input_hash": hash_file(events_path),
+    }
+    payload = {
+        "event_exposures": [
+            {
+                "event_id": "effective",
+                "scheduled_time": 10,
+                "injected": True,
+                "applied": True,
+                "effective": True,
+                "affected_robot_ids": ["r1"],
+                "affected_task_ids": ["t1"],
+                "replan_triggered": True,
+                "replan_attempted": True,
+                "replan_applied": True,
+            },
+            {
+                "event_id": "not-injected",
+                "scheduled_time": 20,
+                "injected": False,
+                "applied": False,
+                "effective": False,
+                "affected_robot_ids": [],
+                "affected_task_ids": [],
+                "replan_triggered": False,
+                "replan_attempted": False,
+                "replan_applied": False,
+            },
+        ],
+        "metrics": {
+            "scheduled_event_count": 2,
+            "injected_event_count": 1,
+            "effective_event_count": 1,
+        },
+    }
+    failures: list[str] = []
+    evidence = _dynamic_event_evidence(
+        parameters,
+        payload,
+        {
+            "enable_event_injection": True,
+            "enable_replanning": True,
+        },
+        failures,
+    )
+
+    assert failures == []
+    assert evidence["dynamic_event_effective_count"] == 1
+    assert evidence["dynamic_event_classification_counts"] == {
+        "replan_applied": 1,
+        "scheduled_not_injected": 1,
+    }
+    assert evidence["dynamic_event_evidence_class"] == (
+        "contains_ineffective_or_unexposed_events"
+    )

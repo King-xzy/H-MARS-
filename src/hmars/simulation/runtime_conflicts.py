@@ -18,6 +18,7 @@ from itertools import combinations
 from typing import Any
 
 from hmars.core.models import Charger, Position, WarehouseMap
+from hmars.core.resource_capacity import capacity_for
 from hmars.simulation.schemas import RuntimeRobotState, SimulationFrame
 
 
@@ -35,6 +36,12 @@ class RuntimeConflictReport:
     shared_resource_co_location_samples: int
     shared_resource_capacity_overflow_samples: int
     shared_resource_wait_samples: int
+    proximity_warning_samples: int
+    robot_time_samples: int
+    active_robot_time_samples: int
+    congestion_exposure_per_robot_time: float
+    shared_resource_wait_per_robot_time: float
+    proximity_warning_per_robot_time: float
     collision_count: int
     collision_count_deprecated: bool = True
     metric_version: str = "runtime_conflicts_v2"
@@ -89,11 +96,18 @@ class RuntimeConflictAnalyzer:
         shared_co_location_samples = 0
         shared_overflow_samples = 0
         shared_wait_samples = 0
+        robot_time_samples = 0
+        active_robot_time_samples = 0
 
         previous: SimulationFrame | None = None
         for frame in ordered_frames:
             occupancy: dict[tuple[int, int], list[RuntimeRobotState]] = defaultdict(list)
             for robot in frame.robot_states:
+                if _is_released_terminal(robot, frame.time_step):
+                    continue
+                robot_time_samples += 1
+                if _is_active(robot):
+                    active_robot_time_samples += 1
                 occupancy[_position_key(robot.position)].append(robot)
                 if _is_active(robot) and _position_key(robot.position) in self.congestion_cells:
                     congestion_exposure_samples += 1
@@ -209,6 +223,21 @@ class RuntimeConflictAnalyzer:
             shared_resource_co_location_samples=shared_co_location_samples,
             shared_resource_capacity_overflow_samples=shared_overflow_samples,
             shared_resource_wait_samples=shared_wait_samples,
+            proximity_warning_samples=len(proximity_samples),
+            robot_time_samples=robot_time_samples,
+            active_robot_time_samples=active_robot_time_samples,
+            congestion_exposure_per_robot_time=_normalized_rate(
+                congestion_exposure_samples,
+                robot_time_samples,
+            ),
+            shared_resource_wait_per_robot_time=_normalized_rate(
+                shared_wait_samples,
+                robot_time_samples,
+            ),
+            proximity_warning_per_robot_time=_normalized_rate(
+                len(proximity_samples),
+                robot_time_samples,
+            ),
             collision_count=unsafe_event_count,
             plan_ids=sorted({str(frame.plan_id) for frame in ordered_frames if frame.plan_id}),
             event_details=event_details,
@@ -287,19 +316,7 @@ class RuntimeConflictAnalyzer:
     def _capacity(self, resource_type: str, location: tuple[int, int]) -> int:
         default = self.default_capacities[resource_type]
         metadata = self.warehouse_map.metadata if self.warehouse_map is not None else {}
-        configured = metadata.get("resource_capacities", {}) if isinstance(metadata, dict) else {}
-        if not isinstance(configured, dict):
-            return default
-        exact_key = f"{resource_type}:{_format_position(location)}"
-        value = configured.get(exact_key)
-        if value is None:
-            value = configured.get(resource_type)
-        if isinstance(value, dict):
-            value = value.get(_format_position(location), value.get("default"))
-        try:
-            return max(1, int(value)) if value is not None else default
-        except (TypeError, ValueError):
-            return default
+        return capacity_for(metadata, resource_type, location, default)
 
 
 def _sample(
@@ -392,6 +409,26 @@ def _merge_continuous_samples(samples: list[dict[str, Any]]) -> list[dict[str, A
 def _is_active(robot: RuntimeRobotState) -> bool:
     status = str(robot.status).lower()
     return status.endswith("busy") or bool(robot.current_task_id)
+
+
+def _is_released_terminal(robot: RuntimeRobotState, time_step: int) -> bool:
+    """Return whether a completed robot has released its terminal resource."""
+
+    metadata = robot.metadata if isinstance(robot.metadata, dict) else {}
+    release_time = metadata.get("terminal_resource_release_time")
+    if release_time is None:
+        return False
+    try:
+        return (
+            not _is_active(robot)
+            and int(time_step) > int(release_time)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _normalized_rate(numerator: int, denominator: int) -> float:
+    return round(float(numerator) / max(int(denominator), 1), 6)
 
 
 def _position_key(position: Position) -> tuple[int, int]:
