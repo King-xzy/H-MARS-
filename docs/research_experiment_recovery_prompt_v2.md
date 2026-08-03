@@ -5,6 +5,16 @@
 > 但内容停留在较早检查点，因此保留为历史记录，不在其上覆盖。本文件按 UTF-8
 > 无 BOM 保存。
 
+## 0. 2026-08-03 最新恢复检查点
+
+- 当前 HEAD：`508eac7892222f3b7148775279a34aa829879674`（`feat: persist paired replanning baselines`）。
+- 当前分支：`codex/research-experiment-completion`。
+- 工作树在该提交后应为空；若不为空，先审计修改，禁止直接覆盖。
+- 全量测试：589 collected，589 passed，耗时 390.8 秒；仅有测试类命名和 Starlette/httpx 两条既有警告。
+- 研究 CAS、失败清单、追加式哈希账本、严格真实 LLM trace 门禁、场景块聚合统计和 D 组跨进程共享基线均已集成。
+- 精确实验矩阵、计数、停止规则和 CLI 模板见 `docs/research_experiment_execution_plan_v3.md`。
+- 下一动作是从这个干净 commit 创建 `dev_core_v3`，先执行开发矩阵；不得直接跳到验证、最终测试或论文结论。
+
 ## 1. 不可破坏的基线
 
 - 仓库：`E:\Users\xzy\文档\H-MARS：基于混合智能体的智能仓储多机器人协作调度与资源博弈平台 2`
@@ -17,14 +27,14 @@
 
 当前最近四个提交如下：
 
-1. `83390577320e898c11c7e40f8217545e58fadc64`  
-   `fix: persist terminal lifecycle evidence in campaigns`
-2. `dbad13d72c9ff90ce0c5109c00684f8614b6777b`  
-   `feat: model terminal robot egress explicitly`
-3. `0171cfc74f76fb86a76705ef92b0c9cb5924b58e`  
-   `feat: add deterministic research artifact CAS`
-4. `2fc68848d014e25bd86c5c15ab2f1da0dffc58d8`  
-   `feat: harden research scheduling and runtime semantics`
+1. `508eac7892222f3b7148775279a34aa829879674`
+   `feat: persist paired replanning baselines`
+2. `eb943717420e3254716283817d1ba4eba0f2ab79`
+   `feat: harden research evidence and clustered inference`
+3. `b5b283c471e57d98340a4746e7151105a98ff469`
+   `feat: add fail-closed real LLM evidence gate`
+4. `b606b8701316a82501a97e5039d5be12d4332420`
+   `feat: integrate content-addressed research artifacts`
 
 恢复后第一步必须重新执行：
 
@@ -58,11 +68,11 @@ git tag --list "hmars_v4_*"
 
 ## 3. 当前测试基线
 
-- 显式 TerminalEgressPlan 集成后执行全量测试：**523 collected，523 passed**，约 434.1 秒。
+- 在提交 `508eac7892222f3b7148775279a34aa829879674` 前完成全量回归：**589 collected，589 passed**，耗时 **390.8 秒**，失败为 0。
+- 全量测试使用独立 `--basetemp` 和 pytest cache，没有写入真实研究 outputs。
 - 全量测试仅有既知警告：测试代理类因自定义 `__init__` 不收集，以及 Starlette/httpx 弃用提示；没有测试失败。
-- 随后仅对 campaign summary 做了很小的终端生命周期证据补丁；补丁后相关测试：**40 passed**。
-- CAS Batch A 独立测试：**15 passed**。
-- 因全量 523 项测试发生在 summary 小修之前，完成后续 CAS 集成和实验基础设施改造后必须再跑一次全量测试，不能把“40 个相关测试通过”等同于新的全量回归。
+- D 组共享基线的 campaign + runner 组合回归为 **81 passed**；另覆盖 fresh process 恢复、并发唯一发布、registry/reference/blob 篡改 fail-closed 和 freeze 禁写。
+- 新修改进入开发 campaign 前仍须重新运行受影响测试；方法冻结前须再次完成全量回归。
 
 ## 4. 正确的 v3i 根烟测证据
 
@@ -192,34 +202,25 @@ git tag --list "hmars_v4_*"
 - 明确区分新引用读取和旧版直接 JSON 读取；引用损坏时禁止退回同名旧文件。
 - Batch A 测试 15/15 通过。
 
-CAS 仍只是底层能力。正式实验前必须完成 runner、reader、失败记录和账本集成；否则 campaign 仍会产生大量重复完整 JSON。
+截至提交 `508eac7`，CAS 已进入 runner、reader、失败证据、账本、冻结快照和 D 组共享基线，不再只是孤立底层类。旧 campaign 只通过显式 legacy 路径读取；新引用损坏时必须 fail-closed。
 
 ## 7. 接下来必须按顺序完成的工作
 
-### Batch B：CAS 写入与读取集成
+### 已完成：Batch B（CAS 写入与读取集成）
 
-1. 将 `scripts/research/run_campaign.py` 的 attempt 大对象写入改为 CAS blob + 轻量引用。
-2. 修改 `scripts/research/analyze_campaign.py` 和 `src/hmars/monitoring/research_campaign.py` 读取新引用。
-3. 旧 campaign 继续从 legacy path 读取；新引用必须严格验证，损坏引用不能静默 fallback。
-4. 增加 staging → CAS → reference 的原子提交测试、并发去重测试和压缩率/去重率证据。
+attempt 大对象、分析读取、legacy 兼容、原子引用、并发去重和严格损坏拒绝均已完成并提交。
 
-### Batch C：失败证据与生命周期
+### 已完成：Batch C（失败证据与生命周期）
 
-1. 每个失败 attempt 保存结构化 `failure_manifest`，包括阶段、异常类型、消息、输入/配置/代码哈希、已完成 artifact 引用和可恢复性。
-2. Windows 文件句柄必须正常关闭；失败记录不得依赖被锁定的临时目录。
-3. campaign 恢复必须从账本判断终态，不能通过目录是否存在猜测。
+所有失败、超时和中断 attempt 均进入结构化 failure manifest 与反向账本覆盖；恢复以账本终态为准，篡改和缺失证据 fail-closed。
 
-### D 组持久化基线
+### 已完成：D 组持久化基线
 
-1. 将 D0/D1/D2/D4/D5 共享的 `frozen_M4_mock` 初始调度结果持久化到 CAS。
-2. 后续进程和恢复运行必须读取相同 hash-bound baseline，不得只依赖进程内缓存。
-3. 记录 baseline run、来源、调度证据哈希和命中状态，保证动态重规划方法之间真正配对。
+D0/D1/D2/D4/D5 通过 `shared/replanning_baselines/<initial_plan_block_id>.artifact-ref.json` 读取同一份 hash-bound `frozen_M4_mock`。fresh process 在 claim 前恢复；完成兄弟 case 但共享引用缺失或损坏时立即拒绝。
 
-### 追加式哈希链账本
+### 已完成：追加式哈希链账本与严格证据门禁
 
-1. ledger 每条记录包含前序哈希、当前记录哈希、attempt 状态与 artifact 引用。
-2. 禁止覆盖成功或失败终态；重试使用新的 attempt id。
-3. 冻结分析前验证整条哈希链、manifest、matrix、数据集、配置、代码和 artifact 引用。
+ledger、terminal 状态、artifact 引用、failure manifest、真实 LLM trace 和冻结快照均有哈希校验；重试保留新 attempt，旧失败不会被覆盖。
 
 ### 开发实验与方法迭代
 
@@ -248,9 +249,9 @@ CAS 仍只是底层能力。正式实验前必须完成 runner、reader、失败
 - 工作树干净，Git 为完整 40 位哈希，且注册哈希等于当前 HEAD。
 - 数据集、matrix、配置、代码、评分证据 schema 和事件输入均有稳定哈希。
 - 全量测试通过。
-- CAS Batch B/C、持久化 D 基线和账本哈希链通过恢复/损坏测试。
+- CAS Batch B/C、持久化 D 基线和账本哈希链已通过恢复/损坏测试。
 - 代表性 smoke 没有无效完成样本或未解释失败。
-- 完成磁盘占用和每 case 时间基准评估；当前旧协议估算为 7354 次真实执行加 529 个别名、约 126–155 小时和 0.8–1.0 TiB 未压缩数据，未经协议复核和 CAS 集成不得直接启动。
+- 按 `research_experiment_execution_plan_v3.md` 分阶段执行，不再使用旧版 7354 次估算。当前预注册总量为 2067 次实际执行、111 条只读 alias；必须先完成 26 次 `dev_core`，再决定是否进入 117 次压力开发矩阵。
 - 正式 campaign 的 treatment、重复数、主要指标、统计 family、排除规则和停止规则均已预注册。
 
 ## 9. 可直接复制的新会话恢复提示词
@@ -261,13 +262,13 @@ E:\Users\xzy\文档\H-MARS：基于混合智能体的智能仓储多机器人协
 
 先完整读取 docs/research_experiment_recovery_prompt_v2.md，再执行 git status、当前分支、最近四个提交和稳定标签检查。当前研究分支应为 codex/research-experiment-completion；稳定标签 hmars_v4_real_llm_stable 和 hmars_v4_dashboard_light_stable 不得移动。
 
-当前正确检查点是 83390577320e898c11c7e40f8217545e58fadc64。TerminalEgressPlan 已显式进入规划、硬约束、能源、仿真和研究证据；全量测试曾为 523/523 通过，随后 summary 小修的 40 个相关测试通过。CAS Batch A 已完成并有 15 个测试通过。
+当前正确检查点是 508eac7892222f3b7148775279a34aa829879674。TerminalEgressPlan 已显式进入规划、硬约束、能源、仿真和研究证据；CAS、failure manifest、哈希账本、严格真实 LLM trace 门禁、场景块统计和 D 组跨进程 frozen baseline 均已集成。全量测试为 589 collected / 589 passed，耗时 390.8 秒。
 
-先确认没有并发代理留下的未提交工作，再继续 CAS Batch B runner/reader 集成、Batch C failure_manifest、D 组持久化 frozen baseline、追加式哈希链 ledger 和对应测试；完成后重新跑全量测试。不要立刻启动正式大 campaign。
+先确认没有并发代理留下的未提交工作，完整读取 docs/research_experiment_execution_plan_v3.md，核对 HEAD 与工作树，再从这个干净 commit 创建 dev_core_v3。先执行 26 个开发 case 和 2 条 G5 alias；分析真实性、失败率、处理身份和效果方向后，才决定是否修改方法或进入 dev_stress。不要直接启动验证、最终或真实 LLM 大矩阵。
 
 开发诊断只可参考 tmp/traffic_smoke_a3_v3i_root；它绑定正确提交并完成 60/60、0 碰撞、0 能源失败、12/12 终端离场，但 deadline 按时率只有 0.4333，绝不能作为最终论文证据。tmp/traffic_smoke_a3_v3h_root 是手抄 commit hash 错误且从未执行的注册，禁止执行或使用。development_smoke_v1 和 development_smoke_v2 都是失败批次，必须保留审计但不得用于论文。
 
-存储与证据基础设施稳定后，注册全新的开发矩阵，逐项审计 A/M/G/D 实际 treatment 差异，依据真实结果迭代方法；随后才执行验证集、冻结后的最终集和真实 fast_real LLM 分层实验。任何数据、代码、配置、trace 或 artifact 完整性失败都必须 fail-closed，不得伪造、补写或挑选结果。最终基于冻结证据重写第三、四章和完整论文 DOCX，并按模板逐页渲染检查。
+开发阶段逐项审计 A/M/G/D 实际 treatment 差异，依据真实结果迭代方法；每次改方法都新建 commit 与 campaign。随后才执行验证集、冻结后的最终集和真实 fast_real/full_real 分层实验。任何数据、代码、配置、trace 或 artifact 完整性失败都必须 fail-closed，不得伪造、补写或挑选结果。最终基于冻结证据重写第三、四章和完整论文 DOCX，并按唯一 PDF 模板逐页渲染检查。
 ```
 
 ## 10. 恢复时的最小核验命令
