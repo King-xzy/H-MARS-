@@ -92,16 +92,10 @@ class OptimizationCoordinator:
                     },
                 }
             )
-        judge_actions = (state.get("judge_decision") or {}).get("optimization_actions", [])
-        if judge_actions and debate.get("judge_consumption_enabled", True):
-            structural_actions = [
-                item for item in judge_actions
-                if isinstance(item, dict) and item.get("action_type")
-            ]
-            parameter_directives = [
-                item for item in judge_actions
-                if isinstance(item, dict) and not item.get("action_type")
-            ]
+        parameter_directives, structural_actions = _judge_guidance(
+            state.get("judge_decision") or {}
+        )
+        if (parameter_directives or structural_actions) and debate.get("judge_consumption_enabled", True):
             optimization_opinions.append({
                 "agent_name": "JudgeAgent", "objective": "judge_decision", "position": "decide",
                 "recommendation": "apply_judge_optimization_actions",
@@ -153,8 +147,12 @@ class OptimizationCoordinator:
         best_plan = result.get("best_plan") or state.get("best_plan")
         state["initial_best_plan"] = state.get("algorithmic_best_plan") or state.get("best_plan")
         state["best_plan"] = best_plan
-        state["adopted_optimized_plan_id"] = (
+        state["final_selected_plan_id"] = (
             best_plan.get("plan_id") if isinstance(best_plan, dict) else None
+        )
+        state["adopted_optimized_plan_id"] = _adopted_optimized_plan_id(
+            result.get("optimization_trace", {}),
+            best_plan,
         )
         state["candidate_plans"] = result.get("candidate_plans", state.get("candidate_plans", []))
         state["plan_quality_gate"] = result.get("plan_quality_gate", {})
@@ -199,6 +197,8 @@ class OptimizationCoordinator:
         state["metadata"].update(
             {
                 "best_plan_id": state["game_summary"].get("best_plan_id"),
+                "final_selected_plan_id": state.get("final_selected_plan_id"),
+                "adopted_optimized_plan_id": state.get("adopted_optimized_plan_id"),
                 "best_strategy": state["game_summary"].get("best_strategy"),
                 "best_score": state["game_summary"].get("best_score"),
                 "plan_quality_gate": state["plan_quality_gate"],
@@ -271,6 +271,47 @@ class OptimizationCoordinator:
         state.setdefault("a2a_messages", []).extend(debate.get("messages", []))
         state.setdefault("metadata", {})["a2a_debate"] = debate
         return append_event(state, "debate", "A2A debate produced challenges and compromise candidates.", {"recommended_candidate_id": debate.get("recommended_candidate_id"), "conflict_count": debate.get("conflict_count")})
+
+
+def _adopted_optimized_plan_id(
+    trace: dict[str, Any] | Any,
+    best_plan: dict[str, Any] | Any,
+) -> str | None:
+    """Return an optimized plan ID only when a non-initial round was adopted."""
+
+    if not isinstance(trace, dict) or not isinstance(best_plan, dict):
+        return None
+    rounds = trace.get("rounds", [])
+    if not isinstance(rounds, list):
+        return None
+    adopted = any(
+        isinstance(item, dict)
+        and int(item.get("round", item.get("optimization_round", 0)) or 0) > 0
+        and item.get("adopted") is True
+        for item in rounds
+    )
+    return str(best_plan.get("plan_id")) if adopted and best_plan.get("plan_id") else None
+
+
+def _judge_guidance(
+    decision: dict[str, Any] | Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Consume canonical Judge arrays while accepting legacy mixed actions."""
+
+    if not isinstance(decision, dict):
+        return [], []
+    values: list[Any] = []
+    for key in ("optimization_directives", "optimization_actions"):
+        raw = decision.get(key, [])
+        if isinstance(raw, list):
+            values.extend(raw)
+    directives: list[dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
+    for raw in values:
+        if not isinstance(raw, dict):
+            continue
+        (actions if raw.get("action_type") else directives).append(dict(raw))
+    return directives, actions
 
 
 def _mark_opinion_adoption(opinions: list[dict[str, Any]], trace: dict[str, Any]) -> None:

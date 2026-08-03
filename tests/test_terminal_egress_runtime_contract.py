@@ -297,6 +297,30 @@ def test_runtime_reservations_keep_egress_and_parked_occupancy() -> None:
     assert "egress-r1-t1" in context.to_metadata()["retained_terminal_egress_ids"]
 
 
+def test_replanned_robot_replaces_old_egress_from_observed_tail() -> None:
+    """A new suffix must not first consume an egress that merge will replace."""
+
+    plan = _plan()
+    store = _store(completed=True, time_step=2)
+    context = RuntimeReservationContext.build(
+        plan,
+        store,
+        _map(),
+        [],
+        affected_task_ids=set(),
+        affected_egress_robot_ids={"r1"},
+        current_time=2,
+        minimum_horizon=10,
+    )
+
+    assert context.to_metadata()["retained_terminal_egress_ids"] == []
+    assert context.robot_available_time["r1"] == 2
+    assert context.reservation_table.get_robot_position("r1", 3) == Position(
+        x=2,
+        y=0,
+    )
+
+
 def test_merged_validator_rejects_blocked_terminal_egress() -> None:
     plan = _plan()
     store = _store(completed=True, time_step=2)

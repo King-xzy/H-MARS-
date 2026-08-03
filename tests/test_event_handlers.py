@@ -10,6 +10,7 @@ from hmars.core.models import (
     SimulationEvent,
 )
 from hmars.simulation.event_handlers import EventHandler
+from hmars.simulation.execution_engine import ExecutionEngine
 from hmars.simulation.runtime_state import RuntimeStateStore
 from hmars.simulation.schemas import RuntimeRobotState, RuntimeTaskState
 
@@ -89,3 +90,73 @@ def test_blocked_aisle_ignores_path_segment_that_is_already_in_the_past() -> Non
     assert handler.should_trigger_replan(past, past_result) is None
     assert future_result.metadata["paths_affected"] == ["r1"]
     assert handler.should_trigger_replan(future, future_result) is not None
+
+
+def test_blocked_aisle_is_persisted_and_execution_waits_instead_of_crossing() -> None:
+    """A failed replan must not let the retained plan traverse a closed cell."""
+
+    store = RuntimeStateStore(
+        [
+            RuntimeRobotState(
+                robot_id="r1",
+                position=Position(x=0, y=0),
+                battery=50,
+                status=RobotStatus.IDLE,
+            )
+        ],
+        [
+            RuntimeTaskState(
+                task_id="t1",
+                order_id="o1",
+                assigned_robot_id="r1",
+                status=TaskStatus.ASSIGNED,
+                pickup_location=Position(x=1, y=0),
+                delivery_location=Position(x=2, y=0),
+            )
+        ],
+    )
+    plan = SchedulePlan(
+        plan_id="retained",
+        strategy_name="test",
+        assignments=[
+            ScheduleAssignment(
+                task_id="t1",
+                order_id="o1",
+                robot_id="r1",
+                planned_start_time=0,
+                planned_end_time=2,
+                path=RobotPath(
+                    robot_id="r1",
+                    path=[
+                        PathStep(t=0, position=Position(x=0, y=0)),
+                        PathStep(t=1, position=Position(x=1, y=0)),
+                        PathStep(t=2, position=Position(x=2, y=0)),
+                    ],
+                    distance=2,
+                    estimated_time=2,
+                ),
+            )
+        ],
+        metrics={
+            "task_service_start_times": {"t1": 0},
+            "task_service_end_times": {"t1": 2},
+        },
+    )
+    event = SimulationEvent(
+        event_id="closed",
+        event_type=EventType.AISLE_BLOCKED,
+        trigger_time=0,
+        description="closed cell",
+        payload={"blocked_cells": [{"x": 1, "y": 0}]},
+    )
+
+    result = EventHandler().handle_event(event, store, plan)
+    first_notes = ExecutionEngine().step(1, plan, store)
+    second_notes = ExecutionEngine().step(2, plan, store)
+
+    assert result.applied is True
+    assert result.metadata["blocked_cells_added"] == [{"x": 1, "y": 0}]
+    assert store.is_cell_blocked(Position(x=1, y=0)) is True
+    assert store.get_robot("r1").position == Position(x=0, y=0)
+    assert any("dynamic blocked cell" in note for note in first_notes)
+    assert any("discontinuous" in note for note in second_notes)

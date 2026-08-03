@@ -5,8 +5,12 @@ from pathlib import Path
 
 from hmars.algorithms.path_planning_service import PathPlanningService
 from hmars.algorithms.task_allocator import TaskAllocator
+from hmars.core.enums import EventType
+from hmars.core.models import SimulationEvent
 from hmars.data.repository import WarehouseRepository
 from hmars.simulation import SimulationConfig, SimulationService, save_simulation_result
+from hmars.simulation.replan_service import ReplanService
+from hmars.simulation.schemas import ReplanResult
 from hmars.wes.wave_service import WESService
 
 
@@ -67,3 +71,46 @@ def test_simulation_records_selected_replan_policy() -> None:
     ).run(state, plan)
 
     assert result.metrics["replan_policy"] == "global"
+
+
+def test_rejected_replan_does_not_mark_remaining_tasks_as_replanned(monkeypatch) -> None:
+    state = WarehouseRepository("data/sample").load_state()
+    wes = WESService(current_time=0).run(state)
+    plan = TaskAllocator().allocate_waves(
+        wes["waves"], state.robots, state.warehouse_map
+    )[0]
+    plan = PathPlanningService().plan_multiple(
+        [plan], state.robots, wes["tasks"], state.warehouse_map
+    )[0]
+    target_robot = state.robots[0].robot_id
+    state.events = [
+        SimulationEvent(
+            event_id="battery-drop",
+            event_type=EventType.BATTERY_DROP,
+            trigger_time=1,
+            target_id=target_robot,
+            description="force a rejected replan",
+            payload={"drop_amount": 1},
+        )
+    ]
+
+    def reject_replan(self, trigger, current_state, current_plan, runtime_store, remaining_tasks):
+        return ReplanResult(
+            replan_id="rejected",
+            reason=trigger.reason,
+            affected_tasks=[task.task_id for task in remaining_tasks[:1]],
+            old_plan_id=current_plan.plan_id,
+            new_plan_id=None,
+            success=False,
+            explanation="test rejection",
+            metadata={"attempt_trace": []},
+        )
+
+    monkeypatch.setattr(ReplanService, "replan", reject_replan)
+    result = SimulationService(
+        SimulationConfig(end_time=1, enable_event_injection=True, max_replans=1)
+    ).run(state, plan)
+
+    assert result.replan_results[0].success is False
+    assert result.replan_results[0].metadata["execution_plan_applied"] is False
+    assert all(task.replanned is False for task in result.frames[-1].task_states)

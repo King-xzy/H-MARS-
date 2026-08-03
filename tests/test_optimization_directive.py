@@ -38,6 +38,28 @@ def test_parameter_validator_applies_whitelist_and_rejects_unknown_parameter() -
     assert result["rejected"][0]["rejected_reason"] == "parameter_not_whitelisted"
 
 
+def test_parameter_validator_rejects_no_effect_patch() -> None:
+    """An in-range directive is not accepted when it changes no algorithm input."""
+
+    directive = OptimizationDirective(
+        agent="JudgeAgent",
+        target="mrta",
+        parameter="global_load_penalty",
+        operation="set",
+        value=0.015,
+        reason="Keep the current value.",
+    )
+
+    result = ParameterValidator().apply(
+        [directive],
+        {"mrta.global_load_penalty": 0.015},
+    )
+
+    assert result["accepted"] == []
+    assert result["parameters"]["mrta.global_load_penalty"] == 0.015
+    assert result["rejected"][0]["rejected_reason"] == "no_effect"
+
+
 def test_optimization_profile_routes_directives_to_algorithm_layers() -> None:
     """Legacy advisor actions should become typed patches consumed by tools."""
 
@@ -74,4 +96,46 @@ def test_global_workload_directive_reaches_mrta_profile() -> None:
     assert any(
         row.get("canonical_parameter") == "mrta.global_load_penalty"
         for row in profile["accepted_parameter_directives"]
+    )
+
+
+def test_noop_typed_directive_does_not_mask_effective_legacy_patch() -> None:
+    advice = {
+        "optimization_directives": [
+            {
+                "agent": "JudgeAgent",
+                "target": "mrta",
+                "parameter": "global_load_penalty",
+                "operation": "set",
+                "value": 0.015,
+                "reason": "The current value is already 0.015.",
+            }
+        ],
+        "directives": [
+            {
+                "action": "rebalance_global_robot_workload",
+                "source_agent": "RobotResourceAgent",
+                "reason": "Apply an actual bounded workload change.",
+            }
+        ],
+    }
+
+    profile = _optimization_profile(
+        advice,
+        {"observed_metrics": {}},
+        1,
+        20,
+        "run-noop-mask",
+    )
+
+    assert profile["global_load_penalty"] == 0.035
+    assert any(
+        item.get("rejected_reason") == "no_effect"
+        and item.get("agent") == "JudgeAgent"
+        for item in profile["rejected_parameter_directives"]
+    )
+    assert any(
+        item.get("canonical_parameter") == "mrta.global_load_penalty"
+        and item.get("agent") == "RobotResourceAgent"
+        for item in profile["accepted_parameter_directives"]
     )

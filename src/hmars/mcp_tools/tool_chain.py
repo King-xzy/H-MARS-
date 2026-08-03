@@ -424,7 +424,12 @@ class ToolChainRunner:
             {
                 "plans": rule_result["checked_plans"],
                 "tasks": wes_result["tasks"],
-                "context": {},
+                "state": state,
+                "context": {
+                    "energy_parameters": profile.get(
+                        "charging_parameters", {}
+                    ),
+                },
                 "scoring_weights": profile.get("scoring_weights", {}),
                 "run_id": run_id,
                 "optimization_round": optimization_round,

@@ -37,6 +37,7 @@ class HMARSGraphState(TypedDict, total=False):
     initial_candidate_plans: list[dict[str, Any]]
     judge_selected_candidate_id: str | None
     adopted_optimized_plan_id: str | None
+    final_selected_plan_id: str | None
     final_executed_plan_id: str | None
     algorithmic_best_plan: dict[str, Any] | None
     agent_contribution_report: dict[str, Any]
@@ -98,6 +99,7 @@ def create_initial_state(
         initial_candidate_plans=[],
         judge_selected_candidate_id=None,
         adopted_optimized_plan_id=None,
+        final_selected_plan_id=None,
         final_executed_plan_id=None,
         algorithmic_best_plan=None,
         agent_contribution_report={},

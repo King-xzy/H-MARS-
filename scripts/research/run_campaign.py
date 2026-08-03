@@ -2615,6 +2615,12 @@ def build_result_summary(
             debate,
             integrity_failures,
         )
+    _validate_optimization_treatment_contract(
+        str(parameters.get("treatment_id")),
+        debate,
+        optimization_trace,
+        integrity_failures,
+    )
     if str(parameters.get("treatment_id")) == "M1":
         enabled_roles = set(
             configured_treatment.get("enabled_agent_roles", ())
@@ -4183,6 +4189,44 @@ def _validate_debate_treatment_contract(
             failures.append("G4_compromise_status_mismatch")
         if debate.get("judge_consumed_debate") is not False:
             failures.append("G4_unexpected_judge_debate_consumption")
+
+
+def _validate_optimization_treatment_contract(
+    treatment_id: str,
+    debate: Mapping[str, Any],
+    trace: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    """Fail closed when an executable treatment did not execute its evidence."""
+
+    context_failures = trace.get("regeneration_integrity_failures", [])
+    if isinstance(context_failures, list):
+        failures.extend(
+            f"regeneration_context_integrity:{item}"
+            for item in context_failures
+            if str(item).strip()
+        )
+    elif context_failures:
+        failures.append("regeneration_context_integrity:malformed")
+
+    if treatment_id not in {"M4", "G4"}:
+        return
+    proposal_count = sum(
+        len(debate.get(key, []))
+        for key in ("compromise_directives", "compromise_actions")
+        if isinstance(debate.get(key), list)
+    )
+    if proposal_count <= 0:
+        return
+    if trace.get("executable_agent_guidance_present") is not True:
+        failures.append(f"{treatment_id}_compromise_not_executable")
+    completed_rounds = _integer_or_none(
+        trace.get("completed_optimization_rounds")
+    )
+    if completed_rounds is None or completed_rounds < 1:
+        failures.append(
+            f"{treatment_id}_compromise_optimization_not_executed"
+        )
 
 
 def _planning_minimum_battery(plan: Mapping[str, Any]) -> float | None:

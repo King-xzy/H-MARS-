@@ -706,30 +706,48 @@ def _json_repair_messages(
 def _structured_schema_error(prompt_name: str | None, data: dict[str, Any]) -> str | None:
     """Validate the runtime contract for Judge and OptimizationAdvisor JSON."""
 
-    directive_key = {
-        "judge": "optimization_actions",
-        "optimization_advisor": "optimization_directives",
-    }.get(str(prompt_name))
-    if directive_key is None:
+    if prompt_name not in {"judge", "optimization_advisor"}:
         return None
     required_top_level = (
-        {"decision", "selected_plan_id", directive_key}
+        {"decision", "selected_plan_id"}
         if prompt_name == "judge"
-        else {"target_plan_id", directive_key}
+        else {"target_plan_id", "optimization_directives"}
     )
     missing_top_level = sorted(key for key in required_top_level if key not in data)
     if missing_top_level:
         return f"missing top-level fields: {missing_top_level}"
-    directives = data.get(directive_key)
+    if prompt_name == "judge" and not any(
+        key in data for key in ("optimization_directives", "optimization_actions")
+    ):
+        return "missing top-level fields: ['optimization_actions', 'optimization_directives']"
+    directives = data.get("optimization_directives", [])
     if not isinstance(directives, list):
-        return f"{directive_key} must be a list"
+        return "optimization_directives must be a list"
     required_directive = {"agent", "target", "parameter", "operation", "value", "reason", "confidence"}
     for index, directive in enumerate(directives):
         if not isinstance(directive, dict):
-            return f"{directive_key}[{index}] must be an object"
+            return f"optimization_directives[{index}] must be an object"
         missing = sorted(required_directive - set(directive))
         if missing:
-            return f"{directive_key}[{index}] missing fields: {missing}"
+            return f"optimization_directives[{index}] missing fields: {missing}"
+    if prompt_name == "judge":
+        actions = data.get("optimization_actions", [])
+        if not isinstance(actions, list):
+            return "optimization_actions must be a list"
+        for index, action in enumerate(actions):
+            if not isinstance(action, dict):
+                return f"optimization_actions[{index}] must be an object"
+            # Legacy Judge payloads used optimization_actions for parameter
+            # directives.  Accept them at the boundary; Agent/Judge
+            # normalization immediately moves them to the canonical array.
+            required = (
+                {"agent", "action_type", "reason", "confidence"}
+                if action.get("action_type")
+                else required_directive
+            )
+            missing = sorted(required - set(action))
+            if missing:
+                return f"optimization_actions[{index}] missing fields: {missing}"
     return None
 
 

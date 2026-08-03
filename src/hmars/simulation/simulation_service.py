@@ -164,7 +164,7 @@ class SimulationService:
                             )
                 injected.append(result)
                 exposure["applied"] = bool(result.applied)
-                exposure["effective"] = bool(
+                execution_effective = bool(
                     result.applied
                     and (
                         result.metadata.get("state_changed")
@@ -172,6 +172,14 @@ class SimulationService:
                         or result.affected_task_ids
                     )
                 )
+                if event.event_type == EventType.AISLE_BLOCKED:
+                    # Persisting a closure is an applied environment mutation,
+                    # but it is only an effective experimental disturbance when
+                    # the active/future execution plan actually crosses it.
+                    execution_effective = bool(
+                        result.applied and result.metadata.get("paths_affected")
+                    )
+                exposure["effective"] = execution_effective
                 exposure["affected_robot_ids"] = list(result.affected_robot_ids)
                 exposure["affected_task_ids"] = list(result.affected_task_ids)
                 exposure["injection_metadata"] = dict(result.metadata)
@@ -224,8 +232,11 @@ class SimulationService:
                         exposure["replan_result_id"] = replan_result.replan_id
                         exposure["replan_success"] = bool(replan_result.success)
                         exposure["replan_applied"] = applied
-                        for task in remaining:
-                            task.replanned = True
+                        if applied:
+                            for task_id in replan_result.affected_tasks:
+                                task = runtime_store.get_task(task_id)
+                                if task is not None:
+                                    task.replanned = True
                     elif not self.config.enable_replanning:
                         skipped_result = ReplanResult(
                                 replan_id=str(uuid.uuid4()),

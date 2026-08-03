@@ -53,6 +53,7 @@ class EventHandler:
                     metadata["state_changed"] = False
             elif event.event_type == EventType.AISLE_BLOCKED:
                 blocked_positions = event.payload.get("blocked_cells", event.payload.get("blocked_position", []))
+                added_cells = runtime_store.block_cells(blocked_positions)
                 affected_paths = self._assignments_cross_blocked(
                     plan,
                     blocked_positions,
@@ -62,7 +63,10 @@ class EventHandler:
                 metadata["tasks_affected"] = sorted({item[1] for item in affected_paths})
                 affected_robots.extend(metadata["paths_affected"])
                 affected_tasks.extend(metadata["tasks_affected"])
-                metadata["state_changed"] = bool(affected_paths)
+                metadata["blocked_cells_added"] = [
+                    {"x": x, "y": y} for x, y in added_cells
+                ]
+                metadata["state_changed"] = bool(added_cells)
             elif event.event_type == EventType.URGENT_ORDER_INSERTED:
                 # Materialization belongs to SimulationService because it must
                 # validate item, shelf, event subtype, and facility semantics.

@@ -329,6 +329,74 @@ def test_role_ablation_prevents_disabled_role_from_entering_debate(
     )
 
 
+def test_round2_compromise_cannot_relabel_an_ablated_source_agent() -> None:
+    candidates = [_candidate("safe", 0.8)]
+    disabled = _opinion(
+        "o-disabled-traffic",
+        "TrafficSafetyAgent",
+        "traffic_safety",
+        "safe",
+        directives=[
+            {
+                # Deliberately claim the identity of the enabled agent.  The
+                # debate must use the enclosing opinion's actual identity.
+                "agent": "ChargingResourceAgent",
+                "target": "traffic",
+                "parameter": "critical_conflict_threshold",
+                "operation": "decrease",
+                "value": 1,
+                "reason": "A disabled source must not enter the compromise.",
+            }
+        ],
+    )
+    enabled = _opinion(
+        "o-enabled-charging",
+        "ChargingResourceAgent",
+        "charging_resource",
+        "safe",
+        directives=[
+            {
+                "agent": "ChargingResourceAgent",
+                "target": "charging",
+                "parameter": "reserve_battery",
+                "operation": "increase",
+                "value": 2,
+                "reason": "Retain an auditable enabled contribution.",
+            }
+        ],
+    )
+
+    result = A2ADebateCoordinator().run(
+        candidates[0],
+        candidates,
+        [disabled, enabled],
+        treatment_id="G4",
+        enabled_agent_roles=("charging_resource",),
+    )
+
+    assert len(result["compromise_directives"]) == 1
+    proposal = result["compromise_directives"][0]
+    assert proposal["agent"] == "ChargingResourceAgent"
+    assert proposal["debate_provenance"] == {
+        "source_agent_name": "ChargingResourceAgent",
+        "source_agent_role": "charging_resource",
+        "source_opinion_id": "o-enabled-charging",
+    }
+    assert (
+        proposal["evidence"]["debate_provenance"]
+        == proposal["debate_provenance"]
+    )
+    assert result["excluded_opinions"] == [
+        {
+            "opinion_id": "o-disabled-traffic",
+            "agent_name": "TrafficSafetyAgent",
+            "role": "traffic_safety",
+            "selected_candidate_id": "safe",
+            "reason": "role_disabled_by_experiment_treatment",
+        }
+    ]
+
+
 def test_judge_selection_cannot_choose_infeasible_candidate() -> None:
     unsafe = _candidate("unsafe", 0.95, False)
     safe = _candidate("safe", 0.70, True)

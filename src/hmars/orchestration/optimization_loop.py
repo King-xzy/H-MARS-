@@ -160,6 +160,7 @@ class OptimizationLoop:
                 )
                 generated_result: dict[str, Any] = {}
                 regenerated = False
+                regeneration_integrity_failures: list[str] = []
                 optimization_scope = OptimizationScope.from_profile(profile)
                 cache_snapshot = self.tool_chain_runner.cache_snapshot() if self.tool_chain_runner is not None else {}
                 if (
@@ -170,6 +171,9 @@ class OptimizationLoop:
                         optimization_profile=profile,
                         scope=optimization_scope,
                         data_dir=data_dir,
+                    )
+                    regeneration_integrity_failures = (
+                        _regeneration_integrity_failures(generated_result)
                     )
                     if generated_result.get("success"):
                         regenerated_plans = generated_result.get("scored_plans", [])
@@ -223,6 +227,7 @@ class OptimizationLoop:
                         "recomputed_stages": list(optimization_scope.stages),
                         "candidate_count": len(ranked_candidates),
                         "regenerated_candidate_count": len(ranked_candidates) if regenerated else 0,
+                        "regeneration_integrity_failures": regeneration_integrity_failures,
                         "reranked_candidate_count": len(ranked_candidates),
                         "proposed_plan_id": proposed_best.get("plan_id"),
                         "new_best_plan_id": final_best.get("plan_id"),
@@ -291,6 +296,15 @@ class OptimizationLoop:
             "score_improvement": improvement,
             "stopped_reason": stopped_reason,
             "completed_optimization_rounds": max(0, len(rounds) - 1),
+            "regeneration_integrity_failures": sorted(
+                {
+                    str(failure)
+                    for round_item in rounds[1:]
+                    for failure in round_item.get(
+                        "regeneration_integrity_failures", []
+                    )
+                }
+            ),
             "algorithm_boundary": (
                 "LLM and Agent proposals are parsed into whitelist parameters or "
                 "validated structural actions; deterministic algorithms regenerate "
@@ -604,7 +618,20 @@ def _optimization_profile(
             ("mrta", "global_load_penalty", "increase", 0.02),
         ],
     }
-    protected_parameters = {f"{item.target}.{item.parameter}" for item in typed_directives}
+    # Only an executable typed change may suppress the deterministic legacy
+    # translation for the same parameter.  Previously, an in-range no-op such
+    # as ``set 0.015`` masked a later ``increase 0.02`` and made the recorded
+    # Agent/Judge guidance appear accepted without changing any algorithm
+    # input.
+    typed_preview = ParameterValidator().apply(
+        typed_directives,
+        parameter_values,
+    )
+    protected_parameters = {
+        str(item.get("canonical_parameter"))
+        for item in typed_preview["accepted"]
+        if item.get("canonical_parameter")
+    }
     for legacy in (
         advice.get("directives", []) if directive_execution_enabled else []
     ):
@@ -716,7 +743,17 @@ def _select_best_candidate(candidates: list[dict[str, Any]], fallback: dict[str,
 
     def key(plan: dict[str, Any]) -> tuple[float, ...]:
         metrics = plan.get("metrics", {}) if isinstance(plan.get("metrics"), dict) else {}
+        try:
+            hard_violation_count = float(metrics["hard_violation_count"])
+        except (KeyError, TypeError, ValueError):
+            hard_violation_count = float("inf")
+        explicitly_feasible = (
+            metrics.get("hard_constraint_feasible") is True
+            and hard_violation_count == 0
+        )
         return (
+            float(explicitly_feasible),
+            -hard_violation_count,
             -_num(metrics.get("rule_critical_violation_count")),
             -float(bool(metrics.get("has_critical_conflict", False))),
             -_num(metrics.get("rule_violation_count")),
@@ -727,6 +764,34 @@ def _select_best_candidate(candidates: list[dict[str, Any]], fallback: dict[str,
         )
 
     return deepcopy(max(candidates, key=key))
+
+
+def _regeneration_integrity_failures(
+    generated_result: dict[str, Any] | Any,
+) -> list[str]:
+    """Detect evidence-context failures that invalidate a regenerated round."""
+
+    if not isinstance(generated_result, dict):
+        return []
+    forbidden = {
+        "validation_context_incomplete",
+        "unknown_robot_assignment",
+        "charging_resource_missing",
+    }
+    observed: set[str] = set()
+    for plan in generated_result.get("scored_plans", []):
+        if not isinstance(plan, dict):
+            continue
+        metrics = plan.get("metrics", {})
+        if not isinstance(metrics, dict):
+            continue
+        for violation in metrics.get("hard_violations", []):
+            if not isinstance(violation, dict):
+                continue
+            code = str(violation.get("code") or violation.get("violation_type") or "")
+            if code in forbidden:
+                observed.add(code)
+    return sorted(observed)
 
 
 def _is_quality_improvement(
@@ -971,6 +1036,19 @@ def _filter_opinions_for_treatment(
     for opinion in opinions:
         if not isinstance(opinion, dict):
             continue
+        if (
+            str(opinion.get("agent_name") or "") == "A2ADebateCoordinator"
+            and str(opinion.get("objective") or "") == "multi_agent_compromise"
+        ):
+            compromise = _filter_compromise_opinion_for_treatment(
+                opinion,
+                treatment,
+                enabled,
+                agent_roles,
+            )
+            if compromise is not None:
+                filtered.append(compromise)
+            continue
         role = str(opinion.get("role") or "")
         if not role:
             role = agent_roles.get(str(opinion.get("agent_name") or ""), "")
@@ -979,3 +1057,107 @@ def _filter_opinions_for_treatment(
         if role in enabled:
             filtered.append(opinion)
     return filtered
+
+
+def _filter_compromise_opinion_for_treatment(
+    opinion: dict[str, Any],
+    treatment: ExperimentTreatment,
+    enabled_roles: set[str],
+    agent_roles: dict[str, str],
+) -> dict[str, Any] | None:
+    """Fail-closed filter for executable Round-2 compromise proposals.
+
+    The coordinator opinion is synthetic, so it has no specialist role of its
+    own.  Each contained proposal instead carries immutable provenance written
+    by :class:`A2ADebateCoordinator`.  Filtering must happen per proposal: a
+    single enabled contribution must not accidentally carry a disabled role's
+    action into an ablation treatment.
+    """
+
+    if not treatment.directive_execution_enabled:
+        return None
+    copied = deepcopy(opinion)
+    metadata = copied.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+
+    accepted: dict[str, list[dict[str, Any]]] = {
+        "optimization_directives": [],
+        "optimization_actions": [],
+    }
+    rejected: list[dict[str, Any]] = []
+    for proposal_kind in accepted:
+        proposals = metadata.get(proposal_kind, [])
+        if not isinstance(proposals, list):
+            rejected.append(
+                {
+                    "proposal_kind": proposal_kind,
+                    "reason": "proposal_collection_not_list",
+                }
+            )
+            continue
+        for index, proposal in enumerate(proposals):
+            if not isinstance(proposal, dict):
+                rejected.append(
+                    {
+                        "proposal_kind": proposal_kind,
+                        "proposal_index": index,
+                        "reason": "proposal_not_mapping",
+                    }
+                )
+                continue
+            provenance = proposal.get("debate_provenance")
+            if not isinstance(provenance, dict):
+                evidence = proposal.get("evidence")
+                provenance = (
+                    evidence.get("debate_provenance")
+                    if isinstance(evidence, dict)
+                    else None
+                )
+            if not isinstance(provenance, dict):
+                rejected.append(
+                    {
+                        "proposal_kind": proposal_kind,
+                        "proposal_index": index,
+                        "reason": "missing_debate_provenance",
+                    }
+                )
+                continue
+            source_agent = str(provenance.get("source_agent_name") or "")
+            source_role = str(provenance.get("source_agent_role") or "")
+            canonical_role = agent_roles.get(source_agent, "")
+            reason = ""
+            if not source_agent or not source_role:
+                reason = "incomplete_debate_provenance"
+            elif canonical_role and canonical_role != source_role:
+                reason = "source_agent_role_mismatch"
+            elif str(proposal.get("agent") or "") != source_agent:
+                reason = "proposal_agent_source_mismatch"
+            elif source_role not in enabled_roles:
+                reason = "source_role_disabled_by_experiment_treatment"
+            if reason:
+                rejected.append(
+                    {
+                        "proposal_kind": proposal_kind,
+                        "proposal_index": index,
+                        "source_agent_name": source_agent or None,
+                        "source_agent_role": source_role or None,
+                        "source_opinion_id": provenance.get("source_opinion_id"),
+                        "reason": reason,
+                    }
+                )
+                continue
+            accepted[proposal_kind].append(deepcopy(proposal))
+
+    metadata["optimization_directives"] = accepted["optimization_directives"]
+    metadata["optimization_actions"] = accepted["optimization_actions"]
+    metadata["compromise_execution_filter"] = {
+        "directive_execution_enabled": True,
+        "enabled_agent_roles": sorted(enabled_roles),
+        "accepted_directive_count": len(accepted["optimization_directives"]),
+        "accepted_action_count": len(accepted["optimization_actions"]),
+        "rejected_proposals": rejected,
+    }
+    if not accepted["optimization_directives"] and not accepted["optimization_actions"]:
+        return None
+    return copied

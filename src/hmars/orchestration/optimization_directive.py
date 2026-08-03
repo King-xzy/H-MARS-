@@ -93,6 +93,18 @@ class ParameterValidator:
                 )
                 continue
             applied = int(round(proposed)) if spec.integer else round(float(proposed), 6)
+            if applied == current:
+                rejected.append(
+                    {
+                        **directive.model_dump(mode="json"),
+                        "canonical_parameter": canonical,
+                        "current_value": current,
+                        "proposed_value": proposed,
+                        "applied_value": applied,
+                        "rejected_reason": "no_effect",
+                    }
+                )
+                continue
             patched[canonical] = applied
             accepted.append(
                 {

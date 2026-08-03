@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
+from hmars.mcp_tools.game_scoring_tool import GameScoringTool
 from hmars.mcp_tools.tool_chain import (
     ToolChainRunner,
     _apply_structural_actions,
@@ -129,6 +131,189 @@ class _RecordingRegistry:
 
     def save_logs(self):
         return "tool-log.json"
+
+
+class _ScoringContextRegistry:
+    """Preserve deterministic stages while exercising the real scoring tool."""
+
+    def __init__(self, plan: dict):
+        self.plan = deepcopy(plan)
+        self.payload_history: dict[str, list[dict]] = {}
+        self.scoring_tool = GameScoringTool()
+
+    def run_tool(self, name, payload, context=None):
+        self.payload_history.setdefault(name, []).append(deepcopy(payload))
+        if name == "game_scoring_tool":
+            return self.scoring_tool.run(payload, context)
+        results = {
+            "task_allocator_tool": {
+                "plans": [deepcopy(self.plan)],
+                "summary": {},
+            },
+            "path_planner_tool": {
+                "path_planned_plans": [deepcopy(self.plan)],
+                "summary": {},
+            },
+            "traffic_analysis_tool": {
+                "analyzed_plans": [deepcopy(self.plan)],
+                "summary": {},
+            },
+            "charging_scheduler_tool": {
+                "analyzed_plans": [deepcopy(self.plan)],
+                "summary": {},
+            },
+            "rule_rag_tool": {
+                "checked_plans": [deepcopy(self.plan)],
+                "rule_check_results": [],
+                "summary": {},
+            },
+        }
+        return SimpleNamespace(success=True, error=None, result=results[name])
+
+    def list_tools(self):
+        return []
+
+    def save_logs(self):
+        return "tool-log.json"
+
+
+def _scoring_context_fixture() -> tuple[dict, list[dict], dict]:
+    task = {
+        "task_id": "task-1",
+        "order_id": "order-1",
+        "pickup_location": {"x": 1, "y": 0},
+        "delivery_location": {"x": 2, "y": 0},
+        "required_payload": 1,
+        "priority": 1,
+        "deadline": 20,
+    }
+    state = {
+        "warehouse_map": {
+            "width": 5,
+            "height": 5,
+            "obstacles": [],
+            "narrow_aisles": [],
+            "workstations": [],
+            "delivery_points": [{"x": 2, "y": 0}],
+            "charging_zones": [{"x": 4, "y": 4}],
+            "congestion_zones": [],
+        },
+        "orders": [],
+        "robots": [
+            {
+                "robot_id": "robot-1",
+                "position": {"x": 0, "y": 0},
+                "battery": 80,
+                "max_payload": 10,
+            }
+        ],
+        "shelves": [],
+        "chargers": [
+            {
+                "charger_id": "charger-1",
+                "position": {"x": 4, "y": 4},
+                "charging_rate": 2,
+            }
+        ],
+        "items": [],
+        "events": [],
+        "rules": [],
+    }
+    wave = {
+        "wave_id": "wave-1",
+        "tasks": [task],
+        "strategy": "test",
+        "created_time": 0,
+    }
+    plan = {
+        "plan_id": "context-plan",
+        "strategy_name": "test",
+        "assignments": [
+            {
+                "task_id": "task-1",
+                "order_id": "order-1",
+                "robot_id": "robot-1",
+                "planned_start_time": 0,
+                "planned_end_time": 2,
+                "path": {
+                    "robot_id": "robot-1",
+                    "path": [
+                        {"t": 0, "position": {"x": 0, "y": 0}},
+                        {"t": 1, "position": {"x": 1, "y": 0}},
+                        {"t": 2, "position": {"x": 2, "y": 0}},
+                    ],
+                    "distance": 2,
+                    "estimated_time": 2,
+                },
+            }
+        ],
+        "metrics": {
+            "assigned_task_count": 1,
+            "unassigned_task_count": 0,
+            "assignment_fingerprint": "a" * 64,
+        },
+        "robot_schedules": [
+            {
+                "robot_id": "robot-1",
+                "task_sequence": ["task-1"],
+                "planned_start_time": 0,
+                "planned_end_time": 4,
+                "charging_actions": [
+                    {
+                        "planned_start_time": 3,
+                        "planned_end_time": 4,
+                        "battery_before": 79,
+                        "battery_after": 81,
+                        "charging_position": {"x": 4, "y": 4},
+                    }
+                ],
+            }
+        ],
+    }
+    return state, [wave], plan
+
+
+def test_incremental_scoring_uses_same_authoritative_context_as_full_chain() -> None:
+    state, waves, plan = _scoring_context_fixture()
+    registry = _ScoringContextRegistry(plan)
+    runner = ToolChainRunner(registry)
+    profile = {
+        "save_artifacts": False,
+        "charging_parameters": {
+            "reserve_battery": 12,
+            "safe_battery_threshold": 45,
+        },
+    }
+
+    full_result = runner.run_full_scheduling_chain(
+        warehouse_state=state,
+        task_waves=waves,
+        optimization_profile=profile,
+    )
+    incremental_result = runner.run_incremental_scheduling_chain(
+        optimization_profile=profile,
+        scope=OptimizationScope.SCORING,
+    )
+
+    assert full_result["success"] is True
+    assert incremental_result["success"] is True
+    full_payload, incremental_payload = registry.payload_history["game_scoring_tool"]
+    assert incremental_payload["state"] == full_payload["state"]
+    assert incremental_payload["context"] == full_payload["context"]
+    assert incremental_payload["context"]["energy_parameters"] == profile["charging_parameters"]
+
+    forbidden_context_failures = {
+        "validation_context_incomplete",
+        "unknown_robot_assignment",
+        "charging_resource_missing",
+    }
+    for result in (full_result, incremental_result):
+        violation_codes = {
+            violation.get("code")
+            for scored_plan in result["scored_plans"]
+            for violation in scored_plan.get("metrics", {}).get("hard_violations", [])
+        }
+        assert violation_codes.isdisjoint(forbidden_context_failures)
 
 
 def test_rules_path_is_bound_to_current_dataset_and_can_be_overridden() -> None:

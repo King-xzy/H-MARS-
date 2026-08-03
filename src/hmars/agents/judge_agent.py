@@ -70,7 +70,15 @@ class JudgeAgent(BaseAgent):
         decision.setdefault("key_strengths", [])
         decision.setdefault("key_risks", [])
         decision.setdefault("recommended_actions", [])
-        decision["optimization_actions"] = analysis.get("optimization_directives", [])
+        # Canonical Judge contract: parameter patches and structural schedule
+        # edits are distinct.  enrich_candidate_analysis already normalizes
+        # legacy payloads that placed directives in optimization_actions.
+        decision["optimization_directives"] = analysis.get(
+            "optimization_directives", []
+        )
+        decision["optimization_actions"] = analysis.get(
+            "optimization_actions", []
+        )
         decision["candidate_evaluations"] = candidate_evaluations
         selected_plan, selection_reason = _select_judged_plan(
             state.get("candidate_plans", []),
@@ -128,7 +136,13 @@ class JudgeAgent(BaseAgent):
             risks=decision.get("key_risks", []),
             strengths=decision.get("key_strengths", []),
             action_items=decision.get("recommended_actions", []),
-            metadata=self.llm_metadata(analysis),
+            metadata={
+                **self.llm_metadata(analysis),
+                "optimization_directives": decision.get(
+                    "optimization_directives", []
+                ),
+                "optimization_actions": decision.get("optimization_actions", []),
+            },
             round_id=3,
             plan_version=f"{best_plan.plan_id}:judge-final",
             candidate_id=best_plan.plan_id,

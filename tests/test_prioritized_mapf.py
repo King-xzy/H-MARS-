@@ -246,6 +246,46 @@ def test_terminal_robot_is_reserved_until_explicit_egress() -> None:
     )
 
 
+def test_terminal_egress_follows_actual_last_task_when_time_hints_tie() -> None:
+    """Boundary construction and MAPF planning must use one robot sequence."""
+
+    warehouse_map = _open_map()
+    robot = _robot("r1", 0)
+    first = _task("z-high-priority", (1, 1), (2, 1))
+    first.priority = 10
+    following = _task("a-low-priority", (3, 1), (4, 1))
+    following.priority = 1
+    plan = SchedulePlan(
+        plan_id="tied-runtime-order",
+        strategy_name="test",
+        assignments=[
+            ScheduleAssignment(
+                task_id=first.task_id,
+                order_id=first.order_id,
+                robot_id=robot.robot_id,
+            ),
+            ScheduleAssignment(
+                task_id=following.task_id,
+                order_id=following.order_id,
+                robot_id=robot.robot_id,
+            ),
+        ],
+    )
+
+    planned = PrioritizedMAPFPlanner(
+        warehouse_map,
+        max_time=30,
+    ).plan_for_assignments(plan, [robot], [first, following])
+    ordered = sorted(planned.assignments, key=lambda item: item.planned_start_time)
+    schedule = planned.robot_schedules[0]
+
+    assert [item.task_id for item in ordered] == [first.task_id, following.task_id]
+    assert ordered[0].path.path[-1].position == ordered[1].path.path[0].position
+    assert schedule.terminal_egress is not None
+    assert schedule.terminal_egress.after_task_id == following.task_id
+    assert schedule.terminal_egress.planned_start_time == ordered[1].planned_end_time + 1
+
+
 def test_replanned_robot_releases_only_replaced_base_suffix() -> None:
     """A peer may enter an old cell only after the replacement path departs."""
 

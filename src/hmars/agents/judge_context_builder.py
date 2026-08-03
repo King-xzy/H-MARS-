@@ -196,6 +196,7 @@ class JudgeContextBuilder:
                     "reason": _short(opinion.get("reason"), 420),
                     "recommendation": _short(opinion.get("recommendation"), 240),
                     "optimization_directives": _directive_summary(metadata.get("optimization_directives", [])),
+                    "optimization_actions": _action_summary(metadata.get("optimization_actions", [])),
                 }
             )
         return rows
@@ -266,6 +267,26 @@ def _directive_summary(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
     keys = ("agent", "target", "parameter", "operation", "value", "reason", "confidence")
+    return [_pick(item, keys) for item in value[:4] if isinstance(item, dict)]
+
+
+def _action_summary(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    keys = (
+        "agent",
+        "action_type",
+        "target_plan_id",
+        "task_id",
+        "other_task_id",
+        "robot_id",
+        "from_robot_id",
+        "to_robot_id",
+        "target_battery",
+        "priority",
+        "reason",
+        "confidence",
+    )
     return [_pick(item, keys) for item in value[:4] if isinstance(item, dict)]
 
 

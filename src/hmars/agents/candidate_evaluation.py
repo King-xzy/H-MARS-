@@ -66,13 +66,13 @@ def enrich_candidate_analysis(
     raw = analysis.get("raw", {}) if isinstance(analysis.get("raw"), dict) else {}
     requested = str(raw.get("selected_plan_id") or raw.get("selected_plan") or "")
     selected_id = requested if requested in valid_ids else (evaluations[0]["plan_id"] if evaluations else None)
-    raw_actions = raw.get("optimization_actions") or raw.get("optimization_directives") or []
-    directives = [item for item in raw_actions if _looks_like_directive(item, agent_name)]
-    if not directives:
+    directives, actions = split_optimization_guidance(raw, agent_name)
+    if not directives and not actions:
         directives = default_directives(agent_name, objective, evaluations)
     analysis["selected_plan_id"] = selected_id
     analysis["candidate_evaluations"] = evaluations
     analysis["optimization_directives"] = directives
+    analysis["optimization_actions"] = actions
     analysis["multi_candidate_evaluation"] = True
     analysis["reason"] = str(analysis.get("reason") or f"{agent_name} selected {selected_id} for {objective}.")
     return analysis
@@ -83,14 +83,56 @@ def apply_candidate_metadata(opinion: Any, analysis: dict[str, Any]) -> Any:
     selected_id = analysis.get("selected_plan_id")
     if selected_id:
         opinion.plan_id = str(selected_id)
+    directives = list(analysis.get("optimization_directives", []) or [])
+    actions = list(analysis.get("optimization_actions", []) or [])
     opinion.metadata.update({
         "multi_candidate_evaluation": True,
         "selected_plan_id": selected_id,
         "candidate_evaluations": analysis.get("candidate_evaluations", []),
-        "optimization_directives": analysis.get("optimization_directives", []),
-        "optimization_action_count": len(analysis.get("optimization_directives", [])),
+        "optimization_directives": directives,
+        "optimization_actions": actions,
+        "optimization_directive_count": len(directives),
+        "optimization_action_count": len(actions),
+        "optimization_guidance_count": len(directives) + len(actions),
     })
     return opinion
+
+
+def split_optimization_guidance(
+    payload: dict[str, Any],
+    fallback_agent: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Normalize new and legacy LLM guidance into two unambiguous arrays.
+
+    Older Agent/Judge payloads placed parameter directives in
+    ``optimization_actions``.  Some payloads also mixed structural actions into
+    ``optimization_directives``.  Read both fields for compatibility, then use
+    ``action_type`` as the stable discriminator and never expose a mixed result.
+    Final schema and feasibility validation remains the responsibility of
+    ParameterValidator and OptimizationActionValidator.
+    """
+
+    raw_values: list[Any] = []
+    for key in ("optimization_directives", "optimization_actions"):
+        value = payload.get(key, [])
+        if isinstance(value, list):
+            raw_values.extend(value)
+    singular = payload.get("optimization_action")
+    if isinstance(singular, dict):
+        raw_values.append(singular)
+
+    directives: list[dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
+    for raw in raw_values:
+        if not isinstance(raw, dict):
+            continue
+        value = dict(raw)
+        if value.get("action_type"):
+            if _looks_like_action(value, fallback_agent):
+                actions.append(value)
+        elif _looks_like_directive(value, fallback_agent):
+            directives.append(value)
+    return directives, actions
 
 
 def default_directives(agent_name: str, objective: str, evaluations: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -140,7 +182,19 @@ def candidate_prompt_contract(evaluations: list[dict[str, Any]]) -> dict[str, An
             "risk": "objective-specific risk summary",
             "reason": "selection reason grounded in metrics",
             "suggestion": "algorithm change",
-            "optimization_actions": "list of OptimizationDirective objects",
+            "optimization_directives": (
+                "parameter-only OptimizationDirective[]; each item contains "
+                "agent,target,parameter,operation,value,reason,evidence,confidence,expected_effect"
+            ),
+            "optimization_actions": (
+                "structural-only OptimizationAction[]; each item contains agent,action_type,"
+                "target_plan_id,reason,evidence,confidence,expected_effect and the references "
+                "required by REASSIGN_TASK/SWAP_TASK_ORDER/INSERT_CHARGE/SET_MAPF_PRIORITY"
+            ),
+            "guidance_contract": (
+                "Never place parameter directives in optimization_actions and never place "
+                "action_type objects in optimization_directives. Use [] when absent."
+            ),
         },
     }
 
@@ -155,6 +209,18 @@ def _looks_like_directive(item: Any, fallback_agent: str) -> bool:
     item.setdefault("evidence", {})
     item.setdefault("confidence", 0.7)
     item.setdefault("expected_effect", "Improve algorithm-validated schedule quality.")
+    return True
+
+
+def _looks_like_action(item: Any, fallback_agent: str) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if not {"action_type", "reason"}.issubset(item):
+        return False
+    item.setdefault("agent", fallback_agent)
+    item.setdefault("evidence", {})
+    item.setdefault("confidence", 0.7)
+    item.setdefault("expected_effect", "Improve the validated schedule structure.")
     return True
 
 

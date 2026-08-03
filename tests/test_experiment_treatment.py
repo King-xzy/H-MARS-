@@ -59,6 +59,100 @@ def test_role_ablation_filters_opinions_before_optimization_input() -> None:
     assert "traffic_safety" not in treatment.enabled_agent_roles
 
 
+def test_role_ablation_filters_each_aggregated_compromise_proposal() -> None:
+    treatment = ExperimentTreatment.preset(
+        "M4",
+        ablate_roles=("traffic_safety",),
+        debate_treatment_id="G4",
+    )
+
+    def proposal(agent_name: str, role: str, parameter: str) -> dict:
+        provenance = {
+            "source_agent_name": agent_name,
+            "source_agent_role": role,
+            "source_opinion_id": f"opinion-{role}",
+        }
+        return {
+            "agent": agent_name,
+            "target": "traffic" if role == "traffic_safety" else "charging",
+            "parameter": parameter,
+            "operation": "increase",
+            "value": 1,
+            "reason": "test",
+            "debate_provenance": provenance,
+            "evidence": {"debate_provenance": provenance},
+        }
+
+    compromise = {
+        "agent_name": "A2ADebateCoordinator",
+        "objective": "multi_agent_compromise",
+        "metadata": {
+            "optimization_directives": [
+                proposal(
+                    "TrafficSafetyAgent",
+                    "traffic_safety",
+                    "critical_conflict_threshold",
+                ),
+                proposal(
+                    "ChargingResourceAgent",
+                    "charging_resource",
+                    "reserve_battery",
+                ),
+            ],
+            "optimization_actions": [],
+        },
+    }
+
+    filtered = _filter_opinions_for_treatment([compromise], treatment)
+
+    assert len(filtered) == 1
+    metadata = filtered[0]["metadata"]
+    assert [
+        item["agent"] for item in metadata["optimization_directives"]
+    ] == ["ChargingResourceAgent"]
+    audit = metadata["compromise_execution_filter"]
+    assert audit["accepted_directive_count"] == 1
+    assert audit["rejected_proposals"] == [
+        {
+            "proposal_kind": "optimization_directives",
+            "proposal_index": 0,
+            "source_agent_name": "TrafficSafetyAgent",
+            "source_agent_role": "traffic_safety",
+            "source_opinion_id": "opinion-traffic_safety",
+            "reason": "source_role_disabled_by_experiment_treatment",
+        }
+    ]
+
+
+def test_compromise_does_not_execute_when_directive_execution_is_disabled() -> None:
+    treatment = ExperimentTreatment.preset("M4", debate_treatment_id="G3")
+    provenance = {
+        "source_agent_name": "TrafficSafetyAgent",
+        "source_agent_role": "traffic_safety",
+        "source_opinion_id": "opinion-traffic",
+    }
+    compromise = {
+        "agent_name": "A2ADebateCoordinator",
+        "objective": "multi_agent_compromise",
+        "metadata": {
+            "optimization_directives": [
+                {
+                    "agent": "TrafficSafetyAgent",
+                    "target": "traffic",
+                    "parameter": "critical_conflict_threshold",
+                    "operation": "decrease",
+                    "value": 1,
+                    "reason": "test",
+                    "debate_provenance": provenance,
+                }
+            ]
+        },
+    }
+
+    assert treatment.directive_execution_enabled is False
+    assert _filter_opinions_for_treatment([compromise], treatment) == []
+
+
 def test_frozen_experiment_evaluator_rejects_score_weight_changes() -> None:
     treatment = ExperimentTreatment.preset("M4")
     advice = {

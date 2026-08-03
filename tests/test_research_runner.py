@@ -27,6 +27,7 @@ from scripts.research.run_campaign import (
     _replanning_baseline_reference_path,
     _replanning_baseline_registry_bindings,
     _validate_debate_treatment_contract,
+    _validate_optimization_treatment_contract,
     analysis_treatment_id,
     build_production_experiment_treatment,
     build_plan_fingerprint,
@@ -487,6 +488,51 @@ def test_debate_treatment_contract_rejects_label_only_rounds() -> None:
         item.startswith("debate_challenge_response_mismatch")
         for item in failures
     )
+
+
+def test_executable_compromise_must_enter_an_optimization_round() -> None:
+    debate = {
+        "compromise_directives": [{"agent": "TrafficSafetyAgent"}],
+        "compromise_actions": [],
+    }
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "G4",
+        debate,
+        {
+            "executable_agent_guidance_present": False,
+            "completed_optimization_rounds": 0,
+            "regeneration_integrity_failures": [],
+        },
+        failures,
+    )
+
+    assert failures == [
+        "G4_compromise_not_executable",
+        "G4_compromise_optimization_not_executed",
+    ]
+
+
+def test_regeneration_context_failure_invalidates_any_treatment() -> None:
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "M2",
+        {},
+        {
+            "regeneration_integrity_failures": [
+                "validation_context_incomplete",
+                "unknown_robot_assignment",
+            ]
+        },
+        failures,
+    )
+
+    assert failures == [
+        "regeneration_context_integrity:validation_context_incomplete",
+        "regeneration_context_integrity:unknown_robot_assignment",
+    ]
 
 
 def test_capability_registry_refuses_missing_and_historical_treatments() -> None:

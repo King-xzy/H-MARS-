@@ -499,6 +499,10 @@ class ReplanService:
             updated_state.warehouse_map,
             updated_state.chargers,
             affected_task_ids=task_ids,
+            # A candidate robot may receive new work.  Its previous terminal
+            # egress is a replaceable suffix, not an intermediate transfer to
+            # be consumed and then silently dropped during merge.
+            affected_egress_robot_ids=robot_ids,
             current_time=execution_start_time,
             blocked_cells=blocked_cells,
             terminal_dwell_steps=self.config.terminal_dwell_steps,
@@ -544,12 +548,35 @@ class ReplanService:
             trace["failed_tool_name"] = result.get("failed_tool_name")
             return {"trace": trace, "reservation_context": context}
         local_plan = SchedulePlan(**result["best_plan"])
+        # Allocation may use helper robots from the candidate scope, but only
+        # robots that actually received local work may replace their terminal
+        # egress.  Rebuild the retained calendar now that allocation is known,
+        # so unused helpers keep both their egress and parked occupancy as
+        # physical reservations during the authoritative MAPF pass.
+        locally_replanned_robot_ids = {
+            assignment.robot_id for assignment in local_plan.assignments
+        }
+        context = RuntimeReservationContext.build(
+            current_plan,
+            runtime_store,
+            updated_state.warehouse_map,
+            updated_state.chargers,
+            affected_task_ids=task_ids,
+            affected_egress_robot_ids=locally_replanned_robot_ids,
+            current_time=execution_start_time,
+            blocked_cells=blocked_cells,
+            terminal_dwell_steps=self.config.terminal_dwell_steps,
+            horizon_padding=self.config.reservation_horizon_padding,
+            minimum_horizon=execution_start_time + self.config.mapf_max_time,
+        )
+        self._place_robots_at_calendar_tail(updated_state, context)
         # The general tool chain validates a standalone local plan.  Recompute
         # its paths against the retained global suffix before attempting merge.
         for assignment in local_plan.assignments:
             assignment.path = None
-            assignment.planned_start_time = None
-            assignment.planned_end_time = None
+            # Keep the allocator's stable per-robot ordering hints.  MAPF
+            # recomputes absolute times above ``start_time_floor`` but uses
+            # these values to preserve the runtime task sequence.
         local_plan = PrioritizedMAPFPlanner(
             updated_state.warehouse_map,
             max_time=self.config.mapf_max_time,

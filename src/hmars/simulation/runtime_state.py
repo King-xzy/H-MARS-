@@ -130,6 +130,7 @@ class RuntimeStateStore:
         self.current_time = 0
         self.active_plan = deepcopy(active_plan)
         self.reservations: dict[str, object] = {}
+        self.blocked_cells: set[tuple[int, int]] = set()
         self.charger_state: dict[str, dict[str, object]] = {}
         self.charging_episodes: list[dict[str, object]] = []
         if warehouse_state is not None:
@@ -208,6 +209,29 @@ class RuntimeStateStore:
         resource["external_occupied"] = True
         resource["blocked_until"] = until_time
         return True
+
+    def block_cells(self, positions) -> list[tuple[int, int]]:
+        """Persist newly closed runtime cells and return the cells added."""
+
+        raw_positions = positions if isinstance(positions, list) else [positions]
+        added: list[tuple[int, int]] = []
+        for item in raw_positions:
+            if isinstance(item, dict):
+                x, y = item.get("x"), item.get("y")
+            else:
+                x, y = getattr(item, "x", None), getattr(item, "y", None)
+            if x is None or y is None:
+                continue
+            cell = (int(x), int(y))
+            if cell not in self.blocked_cells:
+                self.blocked_cells.add(cell)
+                added.append(cell)
+        return added
+
+    def is_cell_blocked(self, position) -> bool:
+        """Return whether a runtime event has closed ``position``."""
+
+        return (int(position.x), int(position.y)) in self.blocked_cells
 
     def apply_plan(
         self,
@@ -402,5 +426,9 @@ class RuntimeStateStore:
                 "failed_task_count": sum(1 for task in self.tasks.values() if task.status == TaskStatus.FAILED),
                 "active_robot_count": sum(1 for robot in self.robots.values() if robot.status == RobotStatus.BUSY),
                 "active_plan_id": self.active_plan.plan_id if self.active_plan is not None else plan_id,
+                "dynamic_blocked_cell_count": len(self.blocked_cells),
+                "dynamic_blocked_cells": [
+                    {"x": x, "y": y} for x, y in sorted(self.blocked_cells)
+                ],
             },
         )

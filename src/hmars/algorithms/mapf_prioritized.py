@@ -97,9 +97,14 @@ class PrioritizedMAPFPlanner:
             assignment.task_id: int(assignment.planned_start_time or 0)
             for assignment in planned_plan.assignments
         }
+        ordered_assignments = self.get_planning_order(
+            planned_plan.assignments,
+            tasks_by_id,
+        )
         next_start_by_task, first_start_by_robot = self._task_time_boundaries(
             planned_plan,
             original_start_times,
+            ordered_assignments,
         )
         stationary_holds: dict[str, tuple[Position, int, int]] = {}
         released_base_future: set[str] = set()
@@ -144,7 +149,6 @@ class PrioritizedMAPFPlanner:
         charging_by_task, orphaned_charging_count, charging_bindings = self._bind_charging_actions(
             planned_plan
         )
-        ordered_assignments = self.get_planning_order(planned_plan.assignments, tasks_by_id)
         assignments_by_id = {assignment.task_id: assignment for assignment in planned_plan.assignments}
         for ordered_assignment in ordered_assignments:
             assignment = assignments_by_id[ordered_assignment.task_id]
@@ -177,6 +181,7 @@ class PrioritizedMAPFPlanner:
                     )
                     prefix_steps = _merge_steps(prefix_steps, action_prefix)
                     robot.position = deepcopy(action.charging_position)
+                    robot.battery = min(100.0, float(action.battery_after))
                     robot_available_time[robot.robot_id] = action.planned_end_time
 
                 planner = TimeExpandedAStarPlanner(
@@ -366,6 +371,12 @@ class PrioritizedMAPFPlanner:
             )
             reservation_table.reserve_path(robot_path)
             robot.position = deepcopy(robot_path.path[-1].position)
+            robot.battery = max(
+                -1.0,
+                float(robot.battery)
+                - _movement_distance(task_path.path)
+                * self.movement_energy_rate_per_edge,
+            )
             # The final path step belongs to the finishing assignment.  Starting
             # the next task at the same timestamp creates two executable
             # assignments for one robot and lets the execution loop overwrite
@@ -382,6 +393,12 @@ class PrioritizedMAPFPlanner:
                 )
                 terminal_egress_by_robot[robot.robot_id] = terminal_egress
                 robot.position = deepcopy(terminal_egress.destination_position)
+                robot.battery = max(
+                    -1.0,
+                    float(robot.battery)
+                    - float(terminal_egress.expected_movement_edges)
+                    * self.movement_energy_rate_per_edge,
+                )
                 robot_available_time[robot.robot_id] = (
                     terminal_egress.planned_end_time + 1
                 )
@@ -643,24 +660,19 @@ class PrioritizedMAPFPlanner:
     def _task_time_boundaries(
         plan: SchedulePlan,
         original_start_times: dict[str, int],
+        planning_order: list[ScheduleAssignment] | None = None,
     ) -> tuple[dict[str, int], dict[str, int]]:
-        """Return finite next-task and first-mobility schedule boundaries."""
+        """Return boundaries from the same per-robot order MAPF will execute."""
 
         assignments_by_robot: dict[str, list[ScheduleAssignment]] = {}
-        for assignment in plan.assignments:
+        for assignment in planning_order or plan.assignments:
             assignments_by_robot.setdefault(assignment.robot_id, []).append(
                 assignment
             )
         next_start_by_task: dict[str, int] = {}
         first_start_by_robot: dict[str, int] = {}
         for robot_id, assignments in assignments_by_robot.items():
-            ordered = sorted(
-                assignments,
-                key=lambda assignment: (
-                    original_start_times.get(assignment.task_id, 0),
-                    assignment.task_id,
-                ),
-            )
+            ordered = list(assignments)
             if ordered:
                 first_start_by_robot[robot_id] = original_start_times.get(
                     ordered[0].task_id,
@@ -805,7 +817,7 @@ class PrioritizedMAPFPlanner:
             declared_battery_before = float(action.battery_before)
             arrival_battery = max(
                 -1.0,
-                declared_battery_before
+                float(robot.battery)
                 - approach_distance * self.movement_energy_rate_per_edge,
             )
             action.battery_before = round(arrival_battery, 4)

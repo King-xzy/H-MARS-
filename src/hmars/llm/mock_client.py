@@ -62,6 +62,7 @@ class MockLLMClient(BaseLLMClient):
             "key_strengths": ["deterministic scoring evidence", "available A2A opinions"],
             "key_risks": [f"rule violations: {rule_violations}"] if rule_violations else [],
             "recommended_actions": ["manual_review"] if decision == "manual_review" else ["monitor_execution"],
+            "optimization_directives": [],
             "optimization_actions": [],
         }
 

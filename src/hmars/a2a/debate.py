@@ -753,7 +753,28 @@ def _collect_compromise_proposals(
                 )
                 continue
             value = dict(raw)
-            value.setdefault("agent", str(opinion.get("agent_name") or ""))
+            source_agent = str(opinion.get("agent_name") or "")
+            source_role = str(opinion.get("role") or "")
+            claimed_agent = str(value.get("agent") or "")
+            provenance = {
+                "source_agent_name": source_agent,
+                "source_agent_role": source_role,
+                "source_opinion_id": opinion.get("opinion_id"),
+            }
+            if claimed_agent and claimed_agent != source_agent:
+                provenance["claimed_agent_name"] = claimed_agent
+            # A proposal is owned by the opinion that actually entered the
+            # debate.  Never trust an agent name repeated inside an LLM payload:
+            # otherwise a role removed by an ablation could masquerade as an
+            # enabled role when Round 2 is executed.
+            value["agent"] = source_agent
+            value["debate_provenance"] = provenance
+            raw_evidence = value.get("evidence", {})
+            evidence = dict(raw_evidence) if isinstance(raw_evidence, dict) else {
+                "source_proposal_evidence": raw_evidence,
+            }
+            evidence["debate_provenance"] = provenance
+            value["evidence"] = evidence
             target_plan = value.get("target_plan_id")
             if target_plan and str(target_plan) not in candidate_ids:
                 rejected.append(

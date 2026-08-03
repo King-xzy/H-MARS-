@@ -119,9 +119,35 @@ class ExecutionEngine:
 
             previous_position = robot.position
             next_position = path_steps[step_index].position
+            if runtime_store.is_cell_blocked(next_position):
+                self._record_dynamic_block_wait(
+                    robot,
+                    time_step,
+                    next_position,
+                    assignment.task_id,
+                    notes,
+                )
+                runtime_store.update_robot(robot)
+                continue
             movement_edges = abs(int(next_position.x) - int(previous_position.x)) + abs(
                 int(next_position.y) - int(previous_position.y)
             )
+            if movement_edges > 1:
+                robot.completed_wait_steps += 1
+                robot.metadata.setdefault("task_path_discontinuities", []).append(
+                    {
+                        "time_step": time_step,
+                        "task_id": assignment.task_id,
+                        "from": robot.position.model_dump(mode="json"),
+                        "to": next_position.model_dump(mode="json"),
+                    }
+                )
+                notes.append(
+                    f"Rejected discontinuous task movement for robot "
+                    f"{robot.robot_id} at t={time_step}."
+                )
+                runtime_store.update_robot(robot)
+                continue
             robot.position = next_position
             robot.current_path_index = step_index
             if movement_edges > 0:
@@ -271,9 +297,30 @@ class ExecutionEngine:
             if step_index is None:
                 continue
             next_position = egress.path.path[step_index].position
+            if runtime_store.is_cell_blocked(next_position):
+                self._record_dynamic_block_wait(
+                    robot,
+                    time_step,
+                    next_position,
+                    None,
+                    notes,
+                )
+                runtime_store.update_robot(robot)
+                continue
             movement_edges = abs(int(next_position.x) - int(robot.position.x)) + abs(
                 int(next_position.y) - int(robot.position.y)
             )
+            if movement_edges > 1 and robot.metadata.get(
+                "dynamic_blocked_wait_active"
+            ):
+                robot.completed_wait_steps += 1
+                notes.append(
+                    f"Robot {robot.robot_id} safely waited because its terminal "
+                    f"egress suffix was invalidated by a dynamic blocked cell at "
+                    f"t={time_step}."
+                )
+                runtime_store.update_robot(robot)
+                continue
             if movement_edges > 1:
                 robot.status = RobotStatus.FAULT
                 robot.blocked = True
@@ -403,6 +450,16 @@ class ExecutionEngine:
             movement_edges = abs(
                 int(path_step.position.x) - int(robot.position.x)
             ) + abs(int(path_step.position.y) - int(robot.position.y))
+            if runtime_store.is_cell_blocked(path_step.position):
+                self._record_dynamic_block_wait(
+                    robot,
+                    time_step,
+                    path_step.position,
+                    assignment.task_id,
+                    notes,
+                )
+                runtime_store.update_robot(robot)
+                continue
             if movement_edges > 1:
                 robot.metadata.setdefault(
                     "pre_service_path_discontinuities",
@@ -451,6 +508,30 @@ class ExecutionEngine:
                 runtime_store.update_task(task)
             runtime_store.update_robot(robot)
         return energized
+
+    @staticmethod
+    def _record_dynamic_block_wait(
+        robot,
+        time_step: int,
+        position,
+        task_id: str | None,
+        notes: list[str],
+    ) -> None:
+        """Record a physical wait when the retained path enters a closed cell."""
+
+        robot.completed_wait_steps += 1
+        robot.metadata["dynamic_blocked_wait_active"] = True
+        robot.metadata.setdefault("dynamic_blocked_waits", []).append(
+            {
+                "time_step": int(time_step),
+                "task_id": task_id,
+                "blocked_position": position.model_dump(mode="json"),
+            }
+        )
+        notes.append(
+            f"Robot {robot.robot_id} safely waited before dynamic blocked cell "
+            f"({position.x}, {position.y}) at t={time_step}."
+        )
 
     def _execute_charging_actions(
         self,
