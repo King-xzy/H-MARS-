@@ -32,6 +32,8 @@ class ReplanConfig:
     terminal_dwell_steps: int = 2
     reservation_horizon_padding: int = 20
     mapf_max_time: int = 200
+    movement_energy_rate_per_edge: float = 0.2
+    idle_energy_rate_per_step: float = 0.0
 
 
 class ReplanService:
@@ -62,6 +64,7 @@ class ReplanService:
         """Generate, merge, and structurally validate a runtime plan."""
 
         try:
+            execution_start_time = _execution_start_time(trigger)
             impact = self.impact_analyzer.analyze(trigger, current_plan, runtime_store, remaining_tasks)
             remaining = {
                 task.task_id: task
@@ -78,7 +81,13 @@ class ReplanService:
                     new_plan_id=current_plan.plan_id,
                     success=True,
                     explanation="Impact analysis found no unfinished task requiring a plan change.",
-                    metadata={"same_plan_id": True, "local_replan": True, "impact": impact.__dict__},
+                    metadata={
+                        "same_plan_id": True,
+                        "local_replan": True,
+                        "impact": impact.__dict__,
+                        "event_time_step": int(trigger.time_step),
+                        "execution_start_time": execution_start_time,
+                    },
                 )
             faulted = {
                 robot.robot_id
@@ -112,6 +121,7 @@ class ReplanService:
                     blocked_cells=blocked_cells,
                     scope_name=scope_name,
                     attempt_index=attempt_index,
+                    execution_start_time=execution_start_time,
                 )
                 attempt_trace.append(attempt["trace"])
                 if attempt.get("new_plan") is None:
@@ -147,6 +157,8 @@ class ReplanService:
                         - len([item for item in current_plan.assignments if item.task_id in task_ids]),
                         "reservation_context": attempt["reservation_context"].to_metadata(),
                         "attempt_trace": attempt_trace,
+                        "event_time_step": int(trigger.time_step),
+                        "execution_start_time": execution_start_time,
                     },
                     new_plan=new_plan,
                 )
@@ -167,6 +179,8 @@ class ReplanService:
                     "validation_feasible": False,
                     "global_fallback_enabled": self.config.enable_global_fallback,
                     "attempt_trace": attempt_trace,
+                    "event_time_step": int(trigger.time_step),
+                    "execution_start_time": execution_start_time,
                 },
             )
         except Exception as exc:
@@ -238,6 +252,7 @@ class ReplanService:
         blocked_cells: set[tuple[int, int]],
         scope_name: str,
         attempt_index: int,
+        execution_start_time: int,
     ) -> dict[str, object]:
         trace: dict[str, object] = {
             "attempt": attempt_index,
@@ -247,6 +262,8 @@ class ReplanService:
             "task_ids": sorted(task_ids),
             "robot_ids": sorted(robot_ids),
             "accepted": False,
+            "event_time_step": int(trigger.time_step),
+            "execution_start_time": int(execution_start_time),
         }
         updated_state = self._runtime_state_for_scope(
             current_state,
@@ -275,11 +292,11 @@ class ReplanService:
             updated_state.warehouse_map,
             updated_state.chargers,
             affected_task_ids=task_ids,
-            current_time=trigger.time_step,
+            current_time=execution_start_time,
             blocked_cells=blocked_cells,
             terminal_dwell_steps=self.config.terminal_dwell_steps,
             horizon_padding=self.config.reservation_horizon_padding,
-            minimum_horizon=trigger.time_step + self.config.mapf_max_time,
+            minimum_horizon=execution_start_time + self.config.mapf_max_time,
         )
         self._place_robots_at_calendar_tail(updated_state, context)
         pending_order_ids = {task.order_id for task in runtime_tasks}
@@ -287,10 +304,10 @@ class ReplanService:
             order for order in updated_state.orders if order.order_id in pending_order_ids
         ]
         wave = TaskWave(
-            wave_id=f"runtime_replan_{trigger.time_step}_{attempt_index}",
+            wave_id=f"runtime_replan_{execution_start_time}_{attempt_index}",
             tasks=runtime_tasks,
             strategy=f"runtime_event_replan:{scope_name}",
-            created_time=trigger.time_step,
+            created_time=execution_start_time,
             metadata={
                 "trigger_id": trigger.trigger_id,
                 "event_id": trigger.event_id,
@@ -332,26 +349,40 @@ class ReplanService:
             allow_wait=True,
             reservation_table=context.reservation_table,
             robot_available_time=context.robot_available_time,
-            start_time_floor=trigger.time_step,
+            start_time_floor=execution_start_time,
+            movement_energy_rate_per_edge=(
+                self.config.movement_energy_rate_per_edge
+            ),
+            terminal_dwell_steps=self.config.terminal_dwell_steps,
         ).plan_for_assignments(local_plan, updated_state.robots, runtime_tasks)
         merged = _merge_local_plan(
             current_plan,
             local_plan,
             task_ids,
-            trigger.time_step,
+            execution_start_time,
             paths_are_absolute=True,
         )
         merged.metrics["runtime_replan_trigger_id"] = trigger.trigger_id
-        merged.metrics["runtime_replan_time"] = trigger.time_step
+        merged.metrics["runtime_replan_event_time"] = int(trigger.time_step)
+        merged.metrics["runtime_replan_time"] = execution_start_time
+        merged.metrics["runtime_replan_execution_start_time"] = (
+            execution_start_time
+        )
         merged.metrics["runtime_replan_scope"] = scope_name
         validation = self.safety_validator.validate(
             merged,
             runtime_store,
             updated_state.warehouse_map,
             updated_state.chargers,
-            current_time=trigger.time_step,
+            current_time=execution_start_time - 1,
             blocked_cells=blocked_cells,
             terminal_dwell_steps=self.config.terminal_dwell_steps,
+            movement_energy_rate_per_edge=(
+                self.config.movement_energy_rate_per_edge
+            ),
+            idle_energy_rate_per_step=(
+                self.config.idle_energy_rate_per_step
+            ),
         )
         trace["merged_plan_validation"] = validation.to_dict()
         if not validation.feasible:
@@ -431,7 +462,10 @@ class ReplanService:
                     delivery_location=deepcopy(runtime_task.delivery_location),
                     required_payload=order.weight,
                     priority=order.priority,
-                    deadline=max(order.deadline, trigger.time_step + 1),
+                    deadline=max(
+                        order.deadline,
+                        _execution_start_time(trigger) + 1,
+                    ),
                     metadata={
                         "order_type": order.order_type,
                         "runtime_replan": True,
@@ -486,7 +520,29 @@ def _merge_local_plan(
             if record.planned_end_time is not None:
                 record.planned_end_time += current_time
     merged.task_records = [item for item in merged.task_records if item.task_id not in affected_task_ids] + list(local_records.values())
-    merged.robot_schedules = _rebuild_robot_schedules(merged)
+    merged.robot_schedules = _rebuild_robot_schedules(
+        merged,
+        current_plan=current_plan,
+        local_plan=local,
+        affected_task_ids=affected_task_ids,
+        current_time=current_time,
+    )
+    current_service_times = _task_service_times(current_plan)
+    local_service_times = _task_service_times(local)
+    merged_service_times = {
+        task_id: time_step
+        for task_id, time_step in current_service_times.items()
+        if task_id not in affected_task_ids
+    }
+    merged_service_times.update(local_service_times)
+    current_service_end_times = _task_service_end_times(current_plan)
+    local_service_end_times = _task_service_end_times(local)
+    merged_service_end_times = {
+        task_id: time_step
+        for task_id, time_step in current_service_end_times.items()
+        if task_id not in affected_task_ids
+    }
+    merged_service_end_times.update(local_service_end_times)
     merged.plan_id = f"{current_plan.plan_id}_local_replan_t{current_time}_{str(uuid.uuid4())[:8]}"
     merged.metrics = {
         **current_plan.metrics,
@@ -494,8 +550,63 @@ def _merge_local_plan(
         "runtime_local_plan_id": local_plan.plan_id,
         "runtime_affected_task_count": len(affected_task_ids),
         "runtime_local_score": local_plan.metrics.get("game_total_score", local_plan.total_score),
+        "runtime_local_planned_charging_action_count": sum(
+            len(schedule.charging_actions)
+            for schedule in local.robot_schedules
+        ),
+        "runtime_merged_charging_action_count": sum(
+            len(schedule.charging_actions)
+            for schedule in merged.robot_schedules
+        ),
+        "task_service_start_times": merged_service_times,
+        "task_service_end_times": merged_service_end_times,
+        "charging_action_task_bindings": _merged_charging_bindings(
+            merged.robot_schedules,
+            current_plan,
+            local,
+            affected_task_ids,
+            current_time,
+        ),
     }
     return merged
+
+
+def _task_service_times(plan: SchedulePlan) -> dict[str, int]:
+    """Return validated per-task service boundaries from MAPF metadata."""
+
+    payload = (
+        plan.metrics.get("task_service_start_times", {})
+        if isinstance(plan.metrics, dict)
+        else {}
+    )
+    if not isinstance(payload, dict):
+        return {}
+    result: dict[str, int] = {}
+    for task_id, value in payload.items():
+        try:
+            result[str(task_id)] = int(value)
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _task_service_end_times(plan: SchedulePlan) -> dict[str, int]:
+    """Return delivery-completion ticks before post-service egress."""
+
+    payload = (
+        plan.metrics.get("task_service_end_times", {})
+        if isinstance(plan.metrics, dict)
+        else {}
+    )
+    if not isinstance(payload, dict):
+        return {}
+    result: dict[str, int] = {}
+    for task_id, value in payload.items():
+        try:
+            result[str(task_id)] = int(value)
+        except (TypeError, ValueError):
+            continue
+    return result
 
 
 def _blocked_cell_tuples(trigger: ReplanTrigger) -> set[tuple[int, int]]:
@@ -508,22 +619,287 @@ def _blocked_cell_tuples(trigger: ReplanTrigger) -> set[tuple[int, int]]:
     return blocked
 
 
-def _rebuild_robot_schedules(plan: SchedulePlan) -> list[RobotTaskSequence]:
+def _execution_start_time(trigger: ReplanTrigger) -> int:
+    """Return the first not-yet-executed tick for a replan proposal.
+
+    Simulation events are observed after the current tick has executed, while
+    direct callers may invoke replanning before a tick.  The explicit metadata
+    boundary preserves both call contracts without guessing from wall time.
+    """
+
+    raw = trigger.metadata.get("execution_start_time", trigger.time_step)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = int(trigger.time_step)
+    return max(int(trigger.time_step), value)
+
+
+def _rebuild_robot_schedules(
+    plan: SchedulePlan,
+    *,
+    current_plan: SchedulePlan | None = None,
+    local_plan: SchedulePlan | None = None,
+    affected_task_ids: set[str] | None = None,
+    current_time: int = 0,
+) -> list[RobotTaskSequence]:
+    """Rebuild routes without silently dropping planned energy actions."""
+
+    affected = set(affected_task_ids or ())
     grouped = defaultdict(list)
     for assignment in plan.assignments:
         grouped[assignment.robot_id].append(assignment)
+    current_schedules = {
+        schedule.robot_id: schedule
+        for schedule in (current_plan.robot_schedules if current_plan else [])
+    }
+    local_schedules = {
+        schedule.robot_id: schedule
+        for schedule in (local_plan.robot_schedules if local_plan else [])
+    }
+    local_robot_ids = {
+        assignment.robot_id
+        for assignment in (local_plan.assignments if local_plan else [])
+    }
+    ongoing_charge_robot_ids = {
+        robot_id
+        for robot_id, schedule in current_schedules.items()
+        if any(
+            int(action.planned_start_time) <= int(current_time)
+            < int(action.planned_end_time)
+            for action in schedule.charging_actions
+        )
+    }
+    schedule_robot_ids = set(grouped) | ongoing_charge_robot_ids
     schedules = []
-    for robot_id, assignments in grouped.items():
+    for robot_id in sorted(schedule_robot_ids):
+        assignments = grouped.get(robot_id, [])
         assignments.sort(key=lambda item: (item.planned_start_time or 0, item.task_id))
         route = [step for item in assignments if item.path is not None for step in item.path.path]
+        current_schedule = current_schedules.get(robot_id)
+        local_schedule = local_schedules.get(robot_id)
+        actions = _merge_charging_actions(
+            robot_id,
+            current_schedule,
+            local_schedule,
+            current_plan,
+            affected,
+            current_time,
+            robot_id in local_robot_ids,
+        )
+        battery_curve = _merge_battery_curve(
+            current_schedule,
+            local_schedule,
+            current_time,
+            robot_id in local_robot_ids,
+        )
         schedules.append(
             RobotTaskSequence(
                 robot_id=robot_id,
                 task_sequence=[item.task_id for item in assignments],
-                planned_start_time=min((item.planned_start_time or 0) for item in assignments),
-                planned_end_time=max((item.planned_end_time or (item.path.path[-1].t if item.path and item.path.path else 0)) for item in assignments),
+                planned_start_time=(
+                    min((item.planned_start_time or 0) for item in assignments)
+                    if assignments
+                    else min(
+                        (action.planned_start_time for action in actions),
+                        default=current_time,
+                    )
+                ),
+                planned_end_time=(
+                    max(
+                        (
+                            item.planned_end_time
+                            or (
+                                item.path.path[-1].t
+                                if item.path and item.path.path
+                                else 0
+                            )
+                        )
+                        for item in assignments
+                    )
+                    if assignments
+                    else max(
+                        (action.planned_end_time for action in actions),
+                        default=current_time,
+                    )
+                ),
+                battery_curve=battery_curve,
+                charging_actions=actions,
                 route=route,
-                status="runtime_replanned",
+                status=(
+                    "runtime_charging_continuation"
+                    if not assignments and actions
+                    else "runtime_replanned"
+                ),
             )
         )
     return schedules
+
+
+def _merge_charging_actions(
+    robot_id: str,
+    current_schedule: RobotTaskSequence | None,
+    local_schedule: RobotTaskSequence | None,
+    current_plan: SchedulePlan | None,
+    affected_task_ids: set[str],
+    current_time: int,
+    locally_replanned: bool,
+) -> list:
+    """Carry history, unaffected future actions, and new local actions."""
+
+    selected = []
+    current_actions = list(current_schedule.charging_actions) if current_schedule else []
+    current_targets = _binding_targets(current_plan, robot_id)
+    for index, action in enumerate(current_actions):
+        target = current_targets.get(index)
+        if (
+            not locally_replanned
+            or int(action.planned_end_time) <= int(current_time)
+            or target not in affected_task_ids
+        ):
+            selected.append(deepcopy(action))
+    if local_schedule is not None:
+        selected.extend(deepcopy(local_schedule.charging_actions))
+
+    deduplicated = {}
+    for action in selected:
+        position = action.charging_position
+        key = (
+            int(action.planned_start_time),
+            int(action.planned_end_time),
+            int(position.x) if position is not None else None,
+            int(position.y) if position is not None else None,
+            round(float(action.battery_before), 4),
+            round(float(action.battery_after), 4),
+        )
+        deduplicated.setdefault(key, action)
+    return sorted(
+        deduplicated.values(),
+        key=lambda action: (
+            int(action.planned_start_time),
+            int(action.planned_end_time),
+        ),
+    )
+
+
+def _merge_battery_curve(
+    current_schedule: RobotTaskSequence | None,
+    local_schedule: RobotTaskSequence | None,
+    current_time: int,
+    locally_replanned: bool,
+) -> list:
+    current_points = list(current_schedule.battery_curve) if current_schedule else []
+    if not locally_replanned:
+        return deepcopy(current_points)
+    points = [
+        deepcopy(point)
+        for point in current_points
+        if int(point.time_step) <= int(current_time)
+    ]
+    if local_schedule is not None:
+        points.extend(
+            deepcopy(point)
+            for point in local_schedule.battery_curve
+            if int(point.time_step) >= int(current_time)
+        )
+    unique = {}
+    for point in points:
+        unique[(int(point.time_step), str(point.source))] = point
+    return [unique[key] for key in sorted(unique)]
+
+
+def _binding_targets(
+    plan: SchedulePlan | None,
+    robot_id: str,
+) -> dict[int, str]:
+    if plan is None or not isinstance(plan.metrics, dict):
+        return {}
+    payload = plan.metrics.get("charging_action_task_bindings", {})
+    if not isinstance(payload, dict):
+        return {}
+    rows = payload.get(robot_id, [])
+    if not isinstance(rows, list):
+        return {}
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            result[int(row.get("action_index"))] = str(row.get("task_id"))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def _merged_charging_bindings(
+    schedules: list[RobotTaskSequence],
+    current_plan: SchedulePlan,
+    local_plan: SchedulePlan,
+    affected_task_ids: set[str],
+    current_time: int,
+) -> dict[str, list[dict[str, object]]]:
+    """Rebind merged action indices to retained or replanned task boundaries."""
+
+    local_targets = _action_target_by_key(local_plan)
+    current_targets = _action_target_by_key(current_plan)
+    result: dict[str, list[dict[str, object]]] = {}
+    assignments_by_robot = defaultdict(list)
+    for assignment in local_plan.assignments:
+        assignments_by_robot[assignment.robot_id].append(assignment.task_id)
+    for schedule in schedules:
+        fallback_tasks = assignments_by_robot.get(schedule.robot_id, [])
+        for index, action in enumerate(schedule.charging_actions):
+            key = (schedule.robot_id, _charging_action_key(action))
+            retained_target = current_targets.get(key)
+            local_target = local_targets.get(key)
+            target = None
+            if retained_target is not None and retained_target not in affected_task_ids:
+                target = retained_target
+            elif local_target is not None:
+                target = local_target
+            elif retained_target is not None:
+                target = retained_target
+            if target is None and fallback_tasks:
+                target = fallback_tasks[min(index, len(fallback_tasks) - 1)]
+            if target is None and schedule.task_sequence:
+                target = schedule.task_sequence[0]
+            if target is None:
+                continue
+            result.setdefault(schedule.robot_id, []).append(
+                {
+                    "action_index": index,
+                    "task_id": target,
+                    "binding_source": "runtime_merge",
+                }
+            )
+    return result
+
+
+def _action_target_by_key(
+    plan: SchedulePlan,
+) -> dict[tuple[str, tuple[object, ...]], str]:
+    """Resolve persistent charge bindings by physical action identity."""
+
+    result: dict[tuple[str, tuple[object, ...]], str] = {}
+    schedules = {schedule.robot_id: schedule for schedule in plan.robot_schedules}
+    for robot_id, targets in (
+        (robot_id, _binding_targets(plan, robot_id))
+        for robot_id in schedules
+    ):
+        actions = schedules[robot_id].charging_actions
+        for index, task_id in targets.items():
+            if 0 <= index < len(actions):
+                result[(robot_id, _charging_action_key(actions[index]))] = task_id
+    return result
+
+
+def _charging_action_key(action) -> tuple[object, ...]:
+    position = action.charging_position
+    return (
+        int(action.planned_start_time),
+        int(action.planned_end_time),
+        int(position.x) if position is not None else None,
+        int(position.y) if position is not None else None,
+        round(float(action.battery_before), 4),
+        round(float(action.battery_after), 4),
+    )

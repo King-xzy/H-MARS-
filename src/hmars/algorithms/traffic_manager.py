@@ -52,6 +52,33 @@ class TrafficManager:
         position_costs = self.congestion_pricing.compute_position_costs(paths)
         congestion_summary = self.congestion_pricing.summarize_congestion(position_costs)
         deadlock_summary = self.deadlock_detector.detect_deadlock_risks(paths)
+        robot_time_samples = max(
+            1,
+            sum(len(path.path) for path in paths),
+        )
+        evaluated_position_count = max(1, len(position_costs))
+        soft_exposure_rate = min(
+            1.0,
+            float(conflict_summary["soft_risk_count"])
+            / robot_time_samples,
+        )
+        predictive_deadlock_rate = min(
+            1.0,
+            float(deadlock_summary["deadlock_risk_count"])
+            / robot_time_samples,
+        )
+        hotspot_rate = min(
+            1.0,
+            float(congestion_summary["hotspot_count"])
+            / evaluated_position_count,
+        )
+        congestion_summary.update(
+            {
+                "evaluated_position_count": evaluated_position_count,
+                "hotspot_rate": round(hotspot_rate, 6),
+                "robot_time_sample_denominator": robot_time_samples,
+            }
+        )
         right_of_way_decisions = self.right_of_way.decide_all(
             conflict_summary["all_conflicts"],
             plan.assignments,
@@ -63,26 +90,53 @@ class TrafficManager:
             deadlock_summary,
             congestion_summary,
         )
-        traffic_severity_score = round(
-            float(conflict_summary["severity_score"])
-            + float(deadlock_summary["severity_score"])
-            + max(0.0, float(congestion_summary["max_cost"]) - 1.0),
+        hard_severity_score = float(
+            conflict_summary["hard_severity_score"]
+        )
+        soft_severity_score = round(
+            5.0
+            * (
+                0.4 * soft_exposure_rate
+                + 0.3 * predictive_deadlock_rate
+                + 0.3 * hotspot_rate
+            ),
             4,
         )
-        has_critical_conflict = conflict_summary["conflict_count"] >= 3 or deadlock_summary["deadlock_risk_count"] >= 3
+        traffic_severity_score = round(
+            hard_severity_score + soft_severity_score,
+            4,
+        )
+        confirmed_deadlock_count = int(
+            deadlock_summary.get("confirmed_deadlock_count", 0)
+        )
+        has_critical_conflict = (
+            int(conflict_summary["hard_conflict_count"]) > 0
+            or confirmed_deadlock_count > 0
+        )
         return {
             "conflict_summary": conflict_summary,
             "congestion_summary": congestion_summary,
             "deadlock_summary": deadlock_summary,
             "right_of_way_decisions": right_of_way_decisions,
             "traffic_actions": traffic_actions,
+            "hard_severity_score": hard_severity_score,
+            "soft_severity_score": soft_severity_score,
+            "soft_exposure_rate": round(soft_exposure_rate, 6),
+            "predictive_deadlock_rate": round(
+                predictive_deadlock_rate,
+                6,
+            ),
+            "hotspot_rate": round(hotspot_rate, 6),
+            "robot_time_sample_denominator": robot_time_samples,
             "traffic_severity_score": traffic_severity_score,
             "has_critical_conflict": has_critical_conflict,
             "recommended_next_step": self._recommended_next_step(
                 has_critical_conflict,
-                traffic_severity_score,
-                conflict_summary["conflict_count"],
-                deadlock_summary["deadlock_risk_count"],
+                conflict_summary["hard_conflict_count"],
+                confirmed_deadlock_count,
+                conflict_summary["soft_risk_count"]
+                + deadlock_summary["deadlock_risk_count"],
+                congestion_summary["hotspot_count"],
             ),
         }
 
@@ -152,7 +206,7 @@ class TrafficManager:
                     metadata={"priority_scores": decision.priority_scores},
                 )
             )
-        if deadlock_summary["deadlock_risk_count"] > 0:
+        if deadlock_summary.get("confirmed_deadlock_count", 0) > 0:
             actions.append(
                 TrafficControlAction(
                     action_id="action_deadlock_replan",
@@ -161,7 +215,32 @@ class TrafficManager:
                     conflict_id=None,
                     description="Deadlock risk detected; replan or insert waits before execution.",
                     priority="high",
-                    metadata={"deadlock_risk_count": deadlock_summary["deadlock_risk_count"]},
+                    metadata={
+                        "confirmed_deadlock_count": deadlock_summary[
+                            "confirmed_deadlock_count"
+                        ]
+                    },
+                )
+            )
+        elif deadlock_summary["deadlock_risk_count"] > 0:
+            actions.append(
+                TrafficControlAction(
+                    action_id="action_deadlock_risk_monitor",
+                    action_type="wait",
+                    robot_ids=[],
+                    conflict_id=None,
+                    description=(
+                        "Wait-proximity or local-density risk detected; "
+                        "monitor during execution without treating it as a "
+                        "confirmed deadlock."
+                    ),
+                    priority="medium",
+                    metadata={
+                        "deadlock_risk_count": deadlock_summary[
+                            "deadlock_risk_count"
+                        ],
+                        "classification": "soft_monitoring_risk",
+                    },
                 )
             )
         if congestion_summary["hotspot_count"] > 0 and conflict_summary["conflict_count"] == 0:
@@ -188,16 +267,56 @@ class TrafficManager:
         updated.metrics.update(
             {
                 "traffic_conflict_count": conflict_summary["conflict_count"],
+                "traffic_hard_conflict_count": conflict_summary[
+                    "hard_conflict_count"
+                ],
+                "traffic_soft_risk_count": conflict_summary["soft_risk_count"],
+                "traffic_soft_exposure_sample_count": conflict_summary[
+                    "soft_risk_count"
+                ],
+                "traffic_soft_exposure_rate": analysis[
+                    "soft_exposure_rate"
+                ],
                 "traffic_vertex_conflict_count": len(conflict_summary["vertex_conflicts"]),
                 "traffic_edge_conflict_count": len(conflict_summary["edge_conflicts"]),
+                "traffic_resource_capacity_conflict_count": len(
+                    conflict_summary["resource_capacity_conflicts"]
+                ),
                 "traffic_narrow_aisle_conflict_count": len(conflict_summary["narrow_aisle_conflicts"]),
-                "traffic_charger_zone_conflict_count": len(conflict_summary["charger_zone_conflicts"]),
+                "traffic_charger_zone_conflict_count": len(
+                    conflict_summary["charger_capacity_conflicts"]
+                ),
+                "traffic_charger_zone_congestion_count": len(
+                    conflict_summary["charger_zone_conflicts"]
+                ),
                 "traffic_workstation_congestion_count": len(conflict_summary["workstation_congestion"]),
-                "deadlock_risk_count": deadlock_summary["deadlock_risk_count"],
+                # Compatibility field consumed by safety scoring now carries
+                # confirmed events only.  Predictive heuristics are exposed
+                # separately and remain soft monitoring evidence.
+                "deadlock_risk_count": deadlock_summary.get(
+                    "confirmed_deadlock_count",
+                    0,
+                ),
+                "predictive_deadlock_risk_count": deadlock_summary[
+                    "deadlock_risk_count"
+                ],
+                "predictive_deadlock_risk_rate": analysis[
+                    "predictive_deadlock_rate"
+                ],
+                "confirmed_deadlock_count": deadlock_summary.get(
+                    "confirmed_deadlock_count",
+                    0,
+                ),
                 "congestion_hotspot_count": congestion_summary["hotspot_count"],
                 "congestion_summary": congestion_summary,
                 "rule_congestion_checked": True,
                 "traffic_severity_score": analysis["traffic_severity_score"],
+                "traffic_hard_severity_score": analysis[
+                    "hard_severity_score"
+                ],
+                "traffic_soft_severity_score": analysis[
+                    "soft_severity_score"
+                ],
                 "has_critical_conflict": analysis["has_critical_conflict"],
                 "recommended_next_step": analysis["recommended_next_step"],
                 "traffic_action_count": len(analysis["traffic_actions"]),
@@ -210,17 +329,38 @@ class TrafficManager:
                         "robot_ids": conflict.robot_ids,
                         "description": conflict.description,
                     }
-                    for conflict in conflict_summary["all_conflicts"][:30]
+                    for conflict in conflict_summary["all_observations"][:30]
+                ],
+                "traffic_soft_risk_details": [
+                    {
+                        "risk_id": risk.conflict_id,
+                        "risk_type": risk.conflict_type,
+                        "time_step": risk.time_step,
+                        "position": (
+                            risk.position.model_dump(mode="json")
+                            if risk.position
+                            else None
+                        ),
+                        "robot_ids": risk.robot_ids,
+                        "description": risk.description,
+                    }
+                    for risk in conflict_summary["soft_risks"][:30]
+                ],
+                "deadlock_risk_details": [
+                    *deadlock_summary.get("wait_proximity_exposures", [])[:10],
+                    *deadlock_summary.get("local_blocking_clusters", [])[:10],
                 ],
             }
         )
         for conflict in conflict_summary["all_conflicts"][:10]:
             updated.violations.append(f"traffic_conflict:{conflict.conflict_type}:{conflict.conflict_id}")
-        for risk in deadlock_summary["wait_cycles"][:5]:
-            updated.violations.append(f"deadlock_wait_risk:{risk.get('robot_id')}")
         updated.explanation = (
-            f"{updated.explanation} Traffic analysis found {conflict_summary['conflict_count']} conflicts, "
-            f"{deadlock_summary['deadlock_risk_count']} deadlock risks, "
+            f"{updated.explanation} Traffic analysis found "
+            f"{conflict_summary['hard_conflict_count']} hard conflicts, "
+            f"{conflict_summary['soft_risk_count']} soft traffic observations, "
+            f"{deadlock_summary['deadlock_risk_count']} predictive deadlock risks, "
+            f"{deadlock_summary.get('confirmed_deadlock_count', 0)} confirmed "
+            f"deadlocks, "
             f"{congestion_summary['hotspot_count']} congestion hotspots; "
             f"recommended_next_step={analysis['recommended_next_step']}."
         ).strip()
@@ -229,15 +369,18 @@ class TrafficManager:
     def _recommended_next_step(
         self,
         has_critical_conflict: bool,
-        severity: float,
-        conflict_count: int,
-        deadlock_count: int,
+        hard_conflict_count: int,
+        confirmed_deadlock_count: int,
+        soft_risk_count: int,
+        hotspot_count: int,
     ) -> str:
-        if has_critical_conflict or deadlock_count >= 3:
+        if (
+            has_critical_conflict
+            or hard_conflict_count > 0
+            or confirmed_deadlock_count > 0
+        ):
             return "replan_required"
-        if severity >= 5.0:
-            return "manual_review"
-        if conflict_count > 0:
+        if soft_risk_count > 0 or hotspot_count > 0:
             return "accept_with_wait_actions"
         return "accept_plan"
 

@@ -16,7 +16,14 @@ from typing import Any, Iterable
 
 from hmars.algorithms.reservation_table import ReservationTable
 from hmars.core.enums import RobotStatus, TaskStatus
-from hmars.core.models import Charger, Position, ScheduleAssignment, SchedulePlan, WarehouseMap
+from hmars.core.models import (
+    Charger,
+    Position,
+    RobotTaskSequence,
+    ScheduleAssignment,
+    SchedulePlan,
+    WarehouseMap,
+)
 from hmars.core.resource_capacity import resource_capacity_map
 from hmars.simulation.runtime_state import RuntimeStateStore
 
@@ -82,6 +89,7 @@ class RuntimeReservationContext:
         table = ReservationTable()
         for location, capacity in capacities.items():
             table.set_vertex_capacity(Position(x=location[0], y=location[1]), capacity)
+        table.configure_narrow_aisles(warehouse_map)
 
         calendars: dict[str, list[RobotCalendarInterval]] = defaultdict(list)
         grouped: dict[str, list[ScheduleAssignment]] = defaultdict(list)
@@ -91,7 +99,8 @@ class RuntimeReservationContext:
 
         # Every physical robot occupies its observed cell at the trigger time.
         # Retained plan suffixes then reserve paths, inter-task waits, and a
-        # bounded terminal dwell.  Candidate planners ignore only their own
+        # physical terminal occupancy through the validation horizon. Candidate
+        # planners ignore only their own
         # reservations and therefore still avoid every other robot.
         for robot_id, runtime_robot in runtime_store.robots.items():
             assignments = sorted(
@@ -119,11 +128,7 @@ class RuntimeReservationContext:
                     previous = step
                 cursor_time = future_steps[-1].t
                 cursor_position = future_steps[-1].position
-            terminal_end = (
-                horizon
-                if runtime_robot.status == RobotStatus.FAULT or runtime_robot.blocked
-                else min(horizon, cursor_time + dwell_steps)
-            )
+            terminal_end = horizon
             for time_step in range(cursor_time + 1, terminal_end + 1):
                 table.reserve_vertex(robot_id, cursor_position, time_step)
 
@@ -169,6 +174,9 @@ class RuntimeReservationContext:
             "reserved_vertex_count": len(self.reservation_table.vertex_reservations),
             "reserved_edge_count": len(self.reservation_table.edge_reservations),
             "resource_capacity_count": len(self.resource_capacities),
+            "narrow_aisle_group_count": len(
+                self.reservation_table.group_capacities
+            ),
             "terminal_dwell_steps": self.terminal_dwell_steps,
         }
 
@@ -204,6 +212,8 @@ class MergedPlanSafetyValidator:
         current_time: int,
         blocked_cells: Iterable[tuple[int, int]] = (),
         terminal_dwell_steps: int = 2,
+        movement_energy_rate_per_edge: float = 0.2,
+        idle_energy_rate_per_step: float = 0.0,
     ) -> MergedPlanSafetyResult:
         violations: list[dict[str, Any]] = []
         blocked = {(item.x, item.y) for item in warehouse_map.obstacles} | {
@@ -259,6 +269,17 @@ class MergedPlanSafetyValidator:
         for assignment in future_assignments:
             grouped[assignment.robot_id].append(assignment)
         self._validate_robot_calendars(grouped, runtime_store, current_time, violations)
+        self._validate_charging_and_energy(
+            plan,
+            grouped,
+            runtime_store,
+            warehouse_map,
+            chargers,
+            current_time,
+            max(0.0, float(movement_energy_rate_per_edge)),
+            max(0.0, float(idle_energy_rate_per_step)),
+            violations,
+        )
 
         occupancy, movements, horizon = self._build_occupancy(
             grouped,
@@ -285,6 +306,13 @@ class MergedPlanSafetyValidator:
                         resource_type=resource_types.get(position),
                     )
                 )
+
+        violations.extend(
+            _narrow_aisle_capacity_violations(
+                occupancy,
+                warehouse_map,
+            )
+        )
 
         movement_index: dict[tuple[int, str], tuple[tuple[int, int], tuple[int, int]]] = {}
         for robot_id, time_step, from_pos, to_pos in movements:
@@ -415,7 +443,6 @@ class MergedPlanSafetyValidator:
                 )
                 if (
                     first_step is not None
-                    and first_step.t == current_time
                     and (first_step.position.x, first_step.position.y)
                     != (runtime_robot.position.x, runtime_robot.position.y)
                 ):
@@ -424,7 +451,12 @@ class MergedPlanSafetyValidator:
                             "runtime_start_discontinuity",
                             task_id=first_future.task_id,
                             robot_ids=[robot_id],
-                            time_step=current_time,
+                            time_step=first_step.t,
+                            observed_time=current_time,
+                            missing_prefix_steps=max(
+                                0,
+                                int(first_step.t) - int(current_time),
+                            ),
                         )
                     )
             for previous, current in zip(ordered, ordered[1:]):
@@ -443,16 +475,209 @@ class MergedPlanSafetyValidator:
                     continue
                 previous_position = _last_position(previous)
                 current_position = _first_position(current)
-                if previous_position is not None and current_position is not None and previous_position != current_position:
+                if (
+                    previous_position is not None
+                    and current_position is not None
+                    and previous_position != current_position
+                ):
                     violations.append(
                         _violation(
                             "inter_task_position_discontinuity",
                             robot_ids=[robot_id],
                             task_ids=[previous.task_id, current.task_id],
-                            previous_end_position={"x": previous_position[0], "y": previous_position[1]},
-                            current_start_position={"x": current_position[0], "y": current_position[1]},
+                            previous_end_position={
+                                "x": previous_position[0],
+                                "y": previous_position[1],
+                            },
+                            current_start_position={
+                                "x": current_position[0],
+                                "y": current_position[1],
+                            },
                         )
                     )
+
+    @staticmethod
+    def _validate_charging_and_energy(
+        plan: SchedulePlan,
+        grouped: dict[str, list[ScheduleAssignment]],
+        runtime_store: RuntimeStateStore,
+        warehouse_map: WarehouseMap,
+        chargers: list[Charger],
+        current_time: int,
+        movement_energy_rate_per_edge: float,
+        idle_energy_rate_per_step: float,
+        violations: list[dict[str, Any]],
+    ) -> None:
+        """Fail closed when a merged suffix loses charge or cannot execute it."""
+
+        schedules = {schedule.robot_id: schedule for schedule in plan.robot_schedules}
+        expected_local = int(
+            plan.metrics.get("runtime_local_planned_charging_action_count", 0)
+            if isinstance(plan.metrics, dict)
+            else 0
+        )
+        actual_future = sum(
+            int(action.planned_end_time) > int(current_time)
+            for schedule in schedules.values()
+            for action in schedule.charging_actions
+        )
+        if expected_local > actual_future:
+            violations.append(
+                _violation(
+                    "charging_action_loss",
+                    expected_local_charging_actions=expected_local,
+                    preserved_future_charging_actions=actual_future,
+                )
+            )
+
+        charging_cells = {
+            (int(position.x), int(position.y))
+            for position in warehouse_map.charging_zones
+        } | {
+            (int(charger.position.x), int(charger.position.y))
+            for charger in chargers
+        }
+        for robot_id, assignments in grouped.items():
+            runtime_robot = runtime_store.get_robot(robot_id)
+            if runtime_robot is None:
+                continue
+            path_by_time: dict[int, tuple[int, int]] = {}
+            for assignment in assignments:
+                if assignment.path is None:
+                    continue
+                for step in assignment.path.path:
+                    if step.t <= current_time:
+                        continue
+                    key = (int(step.position.x), int(step.position.y))
+                    existing = path_by_time.get(int(step.t))
+                    if existing is not None and existing != key:
+                        continue
+                    path_by_time[int(step.t)] = key
+
+            actions = sorted(
+                (
+                    action
+                    for action in schedules.get(
+                        robot_id,
+                        RobotTaskSequence(robot_id=robot_id),
+                    ).charging_actions
+                    if int(action.planned_end_time) > int(current_time + 1)
+                ),
+                key=lambda action: (
+                    int(action.planned_start_time),
+                    int(action.planned_end_time),
+                ),
+            )
+            for action in actions:
+                if action.charging_position is None:
+                    violations.append(
+                        _violation(
+                            "charging_position_missing",
+                            robot_ids=[robot_id],
+                        )
+                    )
+                    continue
+                location = (
+                    int(action.charging_position.x),
+                    int(action.charging_position.y),
+                )
+                if location not in charging_cells:
+                    violations.append(
+                        _violation(
+                            "charging_resource_missing",
+                            robot_ids=[robot_id],
+                            location={"x": location[0], "y": location[1]},
+                        )
+                    )
+                missing_times = [
+                    time_step
+                    for time_step in range(
+                        max(current_time + 1, int(action.planned_start_time)),
+                        int(action.planned_end_time),
+                    )
+                    if path_by_time.get(time_step) != location
+                ]
+                if missing_times:
+                    violations.append(
+                        _violation(
+                            "charging_path_not_preserved",
+                            robot_ids=[robot_id],
+                            location={"x": location[0], "y": location[1]},
+                            first_missing_time=missing_times[0],
+                            missing_sample_count=len(missing_times),
+                        )
+                    )
+
+            battery = float(runtime_robot.battery)
+            previous_position = (
+                int(runtime_robot.position.x),
+                int(runtime_robot.position.y),
+            )
+            all_times = sorted(path_by_time)
+            actions_by_time = {
+                time_step: action
+                for action in actions
+                for time_step in range(
+                    max(current_time + 1, int(action.planned_start_time)),
+                    int(action.planned_end_time),
+                )
+            }
+            checked_charge_starts: set[int] = set()
+            for time_step in all_times:
+                position = path_by_time[time_step]
+                distance = abs(position[0] - previous_position[0]) + abs(
+                    position[1] - previous_position[1]
+                )
+                battery -= distance * movement_energy_rate_per_edge
+                action = actions_by_time.get(time_step)
+                if action is not None:
+                    action_start = int(action.planned_start_time)
+                    if action_start not in checked_charge_starts:
+                        checked_charge_starts.add(action_start)
+                        if (
+                            action_start >= int(current_time)
+                            and abs(battery - float(action.battery_before)) > 0.25
+                        ):
+                            violations.append(
+                                _violation(
+                                    "charging_battery_before_mismatch",
+                                    robot_ids=[robot_id],
+                                    time_step=time_step,
+                                    observed_battery_before=round(battery, 4),
+                                    declared_battery_before=round(
+                                        float(action.battery_before),
+                                        4,
+                                    ),
+                                )
+                            )
+                    duration = max(
+                        1,
+                        int(action.planned_end_time)
+                        - int(action.planned_start_time),
+                    )
+                    battery = min(
+                        100.0,
+                        battery
+                        + max(
+                            0.0,
+                            float(action.battery_after)
+                            - float(action.battery_before),
+                        )
+                        / duration,
+                    )
+                elif distance == 0:
+                    battery -= idle_energy_rate_per_step
+                if battery < -1e-6:
+                    violations.append(
+                        _violation(
+                            "energy_execution_infeasible",
+                            robot_ids=[robot_id],
+                            time_step=time_step,
+                            predicted_battery=round(battery, 4),
+                        )
+                    )
+                    break
+                previous_position = position
 
     @staticmethod
     def _build_occupancy(
@@ -496,11 +721,7 @@ class MergedPlanSafetyValidator:
             if timeline:
                 final_time = max(timeline)
                 final_position = timeline[final_time]
-                terminal_end = (
-                    horizon
-                    if runtime_robot.status == RobotStatus.FAULT or runtime_robot.blocked
-                    else final_time + terminal_dwell_steps
-                )
+                terminal_end = horizon
                 for time_step in range(final_time + 1, terminal_end + 1):
                     timeline[time_step] = final_position
                 ordered_times = sorted(timeline)
@@ -529,6 +750,94 @@ def _resource_capacity_map(
     chargers: list[Charger],
 ) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], str]]:
     return resource_capacity_map(warehouse_map, chargers)
+
+
+def _narrow_aisle_capacity_violations(
+    occupancy: dict[tuple[tuple[int, int], int], list[str]],
+    warehouse_map: WarehouseMap,
+) -> list[dict[str, Any]]:
+    """Return interval-level logical aisle capacity violations."""
+
+    raw_capacities = warehouse_map.metadata.get(
+        "narrow_aisle_capacities",
+        {},
+    )
+    if not isinstance(raw_capacities, dict):
+        raw_capacities = {}
+    violations: list[dict[str, Any]] = []
+    for aisle_index, positions in enumerate(warehouse_map.narrow_aisles):
+        cells = {(int(position.x), int(position.y)) for position in positions}
+        raw_capacity = raw_capacities.get(
+            str(aisle_index),
+            raw_capacities.get(
+                f"aisle_{aisle_index}",
+                raw_capacities.get("default", 1),
+            ),
+        )
+        try:
+            capacity = max(1, int(raw_capacity))
+        except (TypeError, ValueError):
+            capacity = 1
+
+        by_time: dict[int, dict[str, Any]] = {}
+        for (position, time_step), robot_ids in occupancy.items():
+            if position not in cells:
+                continue
+            sample = by_time.setdefault(
+                int(time_step),
+                {"robot_ids": set(), "positions": set()},
+            )
+            sample["robot_ids"].update(robot_ids)
+            sample["positions"].add(position)
+
+        overflow = {
+            time_step: sample
+            for time_step, sample in by_time.items()
+            if len(sample["robot_ids"]) > capacity
+        }
+        grouped: dict[tuple[str, ...], list[int]] = defaultdict(list)
+        for time_step, sample in overflow.items():
+            grouped[tuple(sorted(sample["robot_ids"]))].append(time_step)
+
+        for robot_ids, raw_times in sorted(grouped.items()):
+            times = sorted(raw_times)
+            if not times:
+                continue
+            start = previous = times[0]
+            for index in range(1, len(times) + 1):
+                current = times[index] if index < len(times) else None
+                if current is not None and current == previous + 1:
+                    previous = current
+                    continue
+                interval_times = range(start, previous + 1)
+                occupied_positions = sorted(
+                    {
+                        position
+                        for time_step in interval_times
+                        for position in overflow[time_step]["positions"]
+                    }
+                )
+                violations.append(
+                    _violation(
+                        "narrow_aisle_capacity_conflict",
+                        time_step=start,
+                        robot_ids=list(robot_ids),
+                        aisle_id=f"narrow_aisle_{aisle_index}",
+                        aisle_index=aisle_index,
+                        capacity=capacity,
+                        observed_occupancy=len(robot_ids),
+                        start_time=start,
+                        end_time=previous,
+                        sample_count=previous - start + 1,
+                        occupied_positions=[
+                            {"x": position[0], "y": position[1]}
+                            for position in occupied_positions
+                        ],
+                    )
+                )
+                if current is not None:
+                    start = previous = current
+    return violations
 
 
 def _runtime_task_completed(runtime_store: RuntimeStateStore, task_id: str) -> bool:

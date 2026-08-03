@@ -171,6 +171,8 @@ _FIELD_LABELS = {
     "completion_rate": "任务完成率",
     "runtime_collision_events": "运行时真实碰撞事件",
     "edge_swap_events": "边交换冲突事件",
+    "runtime_narrow_aisle_capacity_events": "运行时窄巷容量违规事件",
+    "narrow_aisle_capacity_samples": "窄巷容量违规采样数",
     "shared_resource_waits": "共享资源等待",
     "congestion_exposure_samples": "拥堵暴露样本",
     "proximity_warnings": "近距离告警",

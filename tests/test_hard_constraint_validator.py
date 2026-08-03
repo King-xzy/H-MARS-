@@ -122,6 +122,69 @@ def test_hard_validator_accepts_recomputed_safe_plan() -> None:
     )
 
 
+def test_derived_replan_recommendation_is_not_an_independent_hard_fact() -> None:
+    task = _task("task-1")
+    robot = _robot("robot-1")
+    plan = SchedulePlan(
+        plan_id="derived-replan",
+        strategy_name="test",
+        assignments=[_assignment(task.task_id, robot.robot_id)],
+        metrics={"recommended_next_step": "replan_required"},
+    )
+
+    result = HardConstraintValidator().validate(
+        plan,
+        _context(tasks=[task], robots=[robot]),
+    )
+
+    assert result.feasible is True
+    assert "critical_replan_required" not in {
+        item.code for item in result.hard_violations
+    }
+
+
+def test_hard_validator_recomputes_logical_narrow_aisle_capacity() -> None:
+    tasks = [_task("task-1", 0), _task("task-2", 1)]
+    robots = [_robot("robot-1", 0), _robot("robot-2", 1)]
+    plan = SchedulePlan(
+        plan_id="narrow-group-overflow",
+        strategy_name="test",
+        assignments=[
+            _assignment("task-1", "robot-1", y=0),
+            _assignment("task-2", "robot-2", y=1),
+        ],
+    )
+    context = _context(tasks=tasks, robots=robots)
+    context["warehouse_map"] = WarehouseMap(
+        width=10,
+        height=10,
+        obstacles=[],
+        narrow_aisles=[
+            [
+                Position(x=1, y=0),
+                Position(x=2, y=0),
+                Position(x=1, y=1),
+                Position(x=2, y=1),
+            ]
+        ],
+        workstations=[],
+        delivery_points=[],
+        charging_zones=[],
+        congestion_zones=[],
+    )
+
+    result = HardConstraintValidator().validate(plan, context)
+    narrow = [
+        item
+        for item in result.hard_violations
+        if item.code == "narrow_aisle_capacity_conflict"
+    ]
+
+    assert result.feasible is False
+    assert len(narrow) == 1
+    assert narrow[0].evidence["sample_count"] == 2
+
+
 def test_hard_validator_recomputes_coverage_duplicates_and_time_space() -> None:
     tasks = [_task("task-1", 0), _task("task-2", 1), _task("task-3", 2)]
     robots = [_robot("robot-1", 0), _robot("robot-2", 1)]

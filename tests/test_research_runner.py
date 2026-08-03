@@ -21,6 +21,7 @@ from scripts.research.run_campaign import (
     UnsupportedTreatmentError,
     _apply_replanning_pairing_integrity,
     _dynamic_event_evidence,
+    _validate_debate_treatment_contract,
     analysis_treatment_id,
     build_production_experiment_treatment,
     build_plan_fingerprint,
@@ -99,7 +100,7 @@ class FakeExecutor:
                     asdict(GameScoringConfig())
                 ),
                 "game_scoring_evidence_schema_version": (
-                    "game_scoring_evidence_v1"
+                    "game_scoring_evidence_v2"
                 ),
                 "game_scoring_evidence_schema_hash": "schema-hash",
                 "hard_constraint_feasible": True,
@@ -113,7 +114,11 @@ class FakeExecutor:
                         "raw_value": {
                             "evaluated": 1,
                             "on_time": 1,
-                            "average_delay": 0.0,
+                            "average_lateness": 0.0,
+                            "average_lateness_all_tasks": 0.0,
+                            "average_lateness_late_tasks": 0.0,
+                            "on_time_rate": 1.0,
+                            "deadline_utility": 1.0,
                         },
                         "normalized_value": 1.0,
                     }
@@ -182,7 +187,13 @@ class FakeExecutor:
                     "late_task_count": 0,
                     "total_lateness": 0,
                     "average_lateness": 0,
+                    "average_lateness_all_tasks": 0,
+                    "average_lateness_late_tasks": 0,
                     "max_lateness": 0,
+                    "deadline_evaluated_task_count": 1,
+                    "on_time_rate": 1.0,
+                    "execution_on_time_rate": 1.0,
+                    "deadline_utility": 1.0,
                     "deadline_satisfaction_normalized": 1.0,
                 },
                 "energy_metrics": {
@@ -319,6 +330,67 @@ def test_component_ablations_have_unique_analysis_identity_and_g5_is_alias(
             "reason": aliases[0]["reason"],
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("treatment_id", "round_count", "pre_judge_status"),
+    (
+        ("G0", 0, "disabled_by_debate_treatment"),
+        ("G1", 1, "majority_vote_complete"),
+        ("G2", 1, "utility_aggregation_complete"),
+        ("G3", 2, "challenge_response_complete"),
+        ("G4", 3, "compromise_proposed_not_executed"),
+    ),
+)
+def test_debate_treatment_contract_accepts_only_declared_mechanism(
+    treatment_id: str,
+    round_count: int,
+    pre_judge_status: str,
+) -> None:
+    debate = {
+        "status": "judge_resolved",
+        "pre_judge_status": pre_judge_status,
+        "round_count": round_count,
+        "round_message_counts": {
+            "0": 0 if treatment_id == "G0" else 6,
+            "1": 0 if round_count < 2 else 4,
+            "2": 0,
+        },
+        "conflict_count": 2 if treatment_id in {"G3", "G4"} else 0,
+        "response_count": 2 if treatment_id in {"G3", "G4"} else 0,
+        "compromise_status": (
+            "proposed_not_executed" if treatment_id == "G4" else None
+        ),
+        "judge_consumed_debate": False,
+    }
+    failures: list[str] = []
+
+    _validate_debate_treatment_contract(treatment_id, debate, failures)
+
+    assert failures == []
+
+
+def test_debate_treatment_contract_rejects_label_only_rounds() -> None:
+    failures: list[str] = []
+    _validate_debate_treatment_contract(
+        "G3",
+        {
+            "status": "awaiting_judge_round_3",
+            "pre_judge_status": "utility_aggregation_complete",
+            "round_count": 1,
+            "round_message_counts": {"0": 6, "1": 0, "2": 0},
+            "conflict_count": 3,
+            "response_count": 0,
+        },
+        failures,
+    )
+
+    assert any(item.startswith("debate_not_judge_resolved") for item in failures)
+    assert any(item.startswith("debate_round_count_mismatch") for item in failures)
+    assert any(
+        item.startswith("debate_challenge_response_mismatch")
+        for item in failures
+    )
 
 
 def test_capability_registry_refuses_missing_and_historical_treatments() -> None:
@@ -550,6 +622,41 @@ def test_missing_required_runtime_metric_is_invalid_not_zero(
     ) in summary["integrity_failures"]
 
 
+def test_planning_deadline_uses_v2_average_lateness_contract(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    deadline = scheduling["best_plan"]["metrics"]["game_objective_details"][
+        "deadline_satisfaction"
+    ]["raw_value"]
+    deadline["average_lateness"] = 2.5
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["valid_completed_case"] is True
+    assert summary["planning_average_lateness"] == 2.5
+
+
+def test_legacy_planning_average_delay_does_not_mask_missing_v2_metric(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    deadline = scheduling["best_plan"]["metrics"]["game_objective_details"][
+        "deadline_satisfaction"
+    ]["raw_value"]
+    del deadline["average_lateness"]
+    deadline["average_delay"] = 0.0
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["valid_completed_case"] is False
+    assert summary["planning_average_lateness"] is None
+    assert (
+        "missing_runtime_metric:planning.deadline.average_lateness"
+        in summary["integrity_failures"]
+    )
+
+
 def test_replan_success_requires_execution_apply_and_contiguous_plan_chain(
     tmp_path: Path,
 ) -> None:
@@ -669,6 +776,46 @@ def test_plan_fingerprint_ignores_plan_id_but_detects_assignment_change() -> Non
     }
     assert build_plan_fingerprint(base) == build_plan_fingerprint(renamed)
     assert build_plan_fingerprint(base) != build_plan_fingerprint(changed)
+
+
+def test_plan_fingerprint_detects_task_sequence_charging_and_route_changes() -> None:
+    base = {
+        "plan_id": "p1",
+        "assignments": [{"task_id": "t1", "robot_id": "r1"}],
+        "robot_schedules": [
+            {
+                "robot_id": "r1",
+                "task_sequence": ["t1"],
+                "charging_actions": [],
+                "battery_curve": [
+                    {"time_step": 0, "battery": 80, "source": "predicted"}
+                ],
+                "route": [
+                    {"t": 0, "position": {"x": 0, "y": 0}},
+                    {"t": 1, "position": {"x": 1, "y": 0}},
+                ],
+            }
+        ],
+    }
+    reordered = deepcopy(base)
+    reordered["robot_schedules"][0]["task_sequence"] = ["t2", "t1"]
+    charged = deepcopy(base)
+    charged["robot_schedules"][0]["charging_actions"] = [
+        {
+            "planned_start_time": 2,
+            "planned_end_time": 4,
+            "battery_before": 40,
+            "battery_after": 80,
+            "charging_position": {"x": 2, "y": 0},
+        }
+    ]
+    rerouted = deepcopy(base)
+    rerouted["robot_schedules"][0]["route"][1]["position"]["y"] = 1
+
+    original = build_plan_fingerprint(base)
+    assert original != build_plan_fingerprint(reordered)
+    assert original != build_plan_fingerprint(charged)
+    assert original != build_plan_fingerprint(rerouted)
 
 
 def test_isolated_output_root_restores_process_environment(tmp_path: Path) -> None:
@@ -791,6 +938,57 @@ def test_real_execution_mode_label_is_not_rewritten(
 
     assert calls[0]["llm_execution_mode"] == run_mode
     assert result["effective_llm_mode"] == run_mode
+
+
+@pytest.mark.parametrize(
+    ("treatment_id", "family"),
+    (("A2", "algorithm"), ("M0", "collaboration")),
+)
+def test_algorithm_controls_explicitly_enable_strict_real_cp_sat(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    treatment_id: str,
+    family: str,
+) -> None:
+    observed_profiles: list[dict[str, Any]] = []
+
+    class FakeToolChainRunner:
+        def __init__(self, registry):
+            self.registry = registry
+
+        def run_full_scheduling_chain(self, **kwargs):
+            observed_profiles.append(dict(kwargs["optimization_profile"]))
+            return {"success": True, "best_plan": {"plan_id": "observed"}}
+
+    monkeypatch.setattr(
+        "hmars.mcp_tools.tool_chain.ToolChainRunner",
+        FakeToolChainRunner,
+    )
+    monkeypatch.setattr(
+        "hmars.mcp_tools.tool_registry.create_default_registry",
+        lambda _data_dir: object(),
+    )
+
+    result = ProductionCaseExecutor().run_scheduling(
+        {
+            "parameters": {
+                "dataset_path": str(tmp_path),
+                "treatment_id": treatment_id,
+                "treatment_family": family,
+                "run_mode": "deterministic",
+            }
+        },
+        tmp_path / treatment_id,
+        f"case-{treatment_id}",
+    )
+
+    assert result["success"] is True
+    assert observed_profiles[0]["enable_ortools"] is True
+    assert observed_profiles[0]["strict_solver"] is True
+    if treatment_id == "A2":
+        assert observed_profiles[0]["strategies"] == ["ortools_cp_sat"]
+    else:
+        assert "ortools_cp_sat" in observed_profiles[0]["strategies"]
 
 
 def test_replanning_pairing_rejects_a_treatment_specific_initial_plan() -> None:

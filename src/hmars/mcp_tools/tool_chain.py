@@ -139,6 +139,10 @@ class ToolChainRunner:
                 "warehouse_map": state["warehouse_map"],
                 "planner_name": profile.get("planner_name", "prioritized_mapf"),
                 "max_time": profile.get("mapf_max_time", 200),
+                "movement_energy_rate_per_edge": profile.get(
+                    "movement_energy_rate_per_edge",
+                    0.2,
+                ),
                 "save_result": save_artifacts,
             },
         )
@@ -357,6 +361,10 @@ class ToolChainRunner:
                     "warehouse_map": state["warehouse_map"],
                     "planner_name": profile.get("planner_name", "prioritized_mapf"),
                     "max_time": profile.get("mapf_max_time", 200),
+                    "movement_energy_rate_per_edge": profile.get(
+                        "movement_energy_rate_per_edge",
+                        0.2,
+                    ),
                     "save_result": save_artifacts,
                 },
             )

@@ -46,6 +46,7 @@ class CBSPlanner:
         robots_by_id = {robot.robot_id: robot for robot in robots}
         tasks_by_id = {task.task_id: task for task in tasks}
         initial_constraints = ReservationTable()
+        initial_constraints.configure_narrow_aisles(self.warehouse_map)
         initial_paths = self._plan_all_independent(plan.assignments, robots_by_id, tasks_by_id, initial_constraints)
         if not initial_paths:
             return self._fallback(plan, robots, tasks, 0, "CBS could not build any initial paths")
@@ -65,10 +66,18 @@ class CBSPlanner:
         while queue and iterations < self.max_iterations:
             iterations += 1
             node = heapq.heappop(queue)
-            conflict = detect_first_conflict(list(node.paths.values()))
+            conflict = detect_first_conflict(
+                list(node.paths.values()),
+                self.warehouse_map,
+            )
             if conflict is None:
                 return self._write_paths_to_plan(plan, node.paths, iterations, fallback_used=False)
-            for robot_id in conflict.robot_ids[:2]:
+            branch_robot_ids = (
+                conflict.robot_ids
+                if conflict.conflict_type == "narrow_aisle_capacity"
+                else conflict.robot_ids[:2]
+            )
+            for robot_id in branch_robot_ids:
                 child_constraints = node.constraints.clone()
                 if conflict.conflict_type == "edge":
                     payload = conflict.description.split("|")
@@ -81,6 +90,16 @@ class CBSPlanner:
                         )
                     elif conflict.position is not None:
                         child_constraints.add_vertex_constraint(robot_id, conflict.position, conflict.time_step)
+                elif conflict.conflict_type == "narrow_aisle_capacity":
+                    aisle_index = _narrow_aisle_index(conflict)
+                    if aisle_index is None:
+                        continue
+                    for position in self.warehouse_map.narrow_aisles[aisle_index]:
+                        child_constraints.add_vertex_constraint(
+                            robot_id,
+                            position,
+                            conflict.time_step,
+                        )
                 elif conflict.position is not None:
                     child_constraints.add_vertex_constraint(robot_id, conflict.position, conflict.time_step)
 
@@ -154,7 +173,13 @@ class CBSPlanner:
             {
                 "planner_name": "cbs",
                 "cbs_iterations": iterations,
-                "conflict_count": count_conflicts(path_values),
+                "conflict_count": count_conflicts(
+                    path_values,
+                    self.warehouse_map,
+                ),
+                "narrow_aisle_group_count": len(
+                    self.warehouse_map.narrow_aisles
+                ),
                 "fallback_used": fallback_used,
                 "path_planned_count": len(path_values),
                 "path_failed_count": len(planned_plan.assignments) - len(path_values),
@@ -173,7 +198,13 @@ class CBSPlanner:
             {
                 "planner_name": "cbs",
                 "cbs_iterations": iterations,
-                "conflict_count": count_conflicts([a.path for a in fallback.assignments if a.path is not None]),
+                "conflict_count": count_conflicts(
+                    [a.path for a in fallback.assignments if a.path is not None],
+                    self.warehouse_map,
+                ),
+                "narrow_aisle_group_count": len(
+                    self.warehouse_map.narrow_aisles
+                ),
                 "fallback_used": True,
                 "fallback_reason": reason,
             }
@@ -183,8 +214,11 @@ class CBSPlanner:
         return fallback
 
 
-def detect_first_conflict(paths: list[RobotPath]) -> Conflict | None:
-    """Return the first vertex or edge conflict among paths."""
+def detect_first_conflict(
+    paths: list[RobotPath],
+    warehouse_map: WarehouseMap | None = None,
+) -> Conflict | None:
+    """Return the first vertex, edge, or logical aisle conflict."""
 
     horizon = max((path.path[-1].t for path in paths if path.path), default=-1)
     for time_step in range(horizon + 1):
@@ -219,10 +253,20 @@ def detect_first_conflict(paths: list[RobotPath]) -> Conflict | None:
                         description=f"{edge[0][0]}|{edge[0][1]}|{edge[1][0]}|{edge[1][1]}",
                     )
                 edges[edge] = robot_path.robot_id
+        narrow_conflict = _detect_narrow_aisle_conflict_at(
+            paths,
+            time_step,
+            warehouse_map,
+        )
+        if narrow_conflict is not None:
+            return narrow_conflict
     return None
 
 
-def count_conflicts(paths: list[RobotPath]) -> int:
+def count_conflicts(
+    paths: list[RobotPath],
+    warehouse_map: WarehouseMap | None = None,
+) -> int:
     """Count conflicts by repeatedly scanning time steps."""
 
     count = 0
@@ -244,6 +288,12 @@ def count_conflicts(paths: list[RobotPath]) -> int:
                 if (key, position_to_tuple(previous)) in edges:
                     count += 1
                 edges[edge] = robot_path.robot_id
+        if _detect_narrow_aisle_conflict_at(
+            paths,
+            time_step,
+            warehouse_map,
+        ) is not None:
+            count += 1
     return count
 
 
@@ -261,4 +311,73 @@ def _position_at(robot_path: RobotPath, time_step: int) -> Position | None:
             return step.position
     if time_step > robot_path.path[-1].t:
         return robot_path.path[-1].position
+    return None
+
+
+def _detect_narrow_aisle_conflict_at(
+    paths: list[RobotPath],
+    time_step: int,
+    warehouse_map: WarehouseMap | None,
+) -> Conflict | None:
+    if warehouse_map is None:
+        return None
+    positions = {
+        path.robot_id: current
+        for path in paths
+        if (current := _position_at(path, time_step)) is not None
+    }
+    raw_capacities = warehouse_map.metadata.get(
+        "narrow_aisle_capacities",
+        {},
+    )
+    if not isinstance(raw_capacities, dict):
+        raw_capacities = {}
+    for aisle_index, aisle in enumerate(warehouse_map.narrow_aisles):
+        cells = {position_to_tuple(position) for position in aisle}
+        occupants = sorted(
+            robot_id
+            for robot_id, position in positions.items()
+            if position_to_tuple(position) in cells
+        )
+        raw_capacity = raw_capacities.get(
+            str(aisle_index),
+            raw_capacities.get(
+                f"aisle_{aisle_index}",
+                raw_capacities.get("default", 1),
+            ),
+        )
+        try:
+            capacity = max(1, int(raw_capacity))
+        except (TypeError, ValueError):
+            capacity = 1
+        if len(occupants) <= capacity:
+            continue
+        minimal_conflict = occupants[: capacity + 1]
+        representative = positions[minimal_conflict[0]]
+        return Conflict(
+            conflict_id=(
+                f"conflict_narrow_aisle_{aisle_index}_{time_step}_"
+                + "_".join(minimal_conflict)
+            ),
+            conflict_type="narrow_aisle_capacity",
+            robot_ids=minimal_conflict,
+            time_step=time_step,
+            position=representative,
+            description=(
+                f"narrow_aisle_index={aisle_index};capacity={capacity};"
+                f"occupancy={len(occupants)}"
+            ),
+        )
+    return None
+
+
+def _narrow_aisle_index(conflict: Conflict) -> int | None:
+    prefix = "narrow_aisle_index="
+    for part in str(conflict.description).split(";"):
+        if not part.startswith(prefix):
+            continue
+        try:
+            return int(part[len(prefix) :])
+        except (TypeError, ValueError):
+            return None
     return None

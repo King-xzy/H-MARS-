@@ -223,8 +223,14 @@ class RuntimeStateStore:
             for item in plan.assignments
             if item.task_id in scoped_tasks
         }
+        previous_scoped_robots = {
+            robot.robot_id
+            for robot in self.robots.values()
+            if robot.current_task_id in scoped_tasks
+        }
+        reset_robot_ids = scoped_robots | previous_scoped_robots
         for robot in self.robots.values():
-            if robot.status != RobotStatus.FAULT and robot.robot_id in scoped_robots:
+            if robot.status != RobotStatus.FAULT and robot.robot_id in reset_robot_ids:
                 robot.current_task_id = None
                 robot.current_path_index = 0
                 robot.blocked = False
@@ -251,15 +257,29 @@ class RuntimeStateStore:
             robot.status = RobotStatus.BUSY
         self.current_time = time_step
         self.active_plan = deepcopy(plan)
-        for robot_id in scoped_robots:
+        for robot_id in reset_robot_ids:
             self.reservations.pop(robot_id, None)
-        self.reservations.update(
-            {
-                assignment.robot_id: [step.model_dump(mode="json") for step in assignment.path.path]
-                for assignment in plan.assignments
-                if assignment.path is not None and assignment.task_id in scoped_tasks
-            }
-        )
+        replacement_reservations: dict[str, list[dict]] = {}
+        for assignment in sorted(
+            plan.assignments,
+            key=lambda item: (
+                item.planned_start_time or time_step,
+                item.robot_id,
+                item.task_id,
+            ),
+        ):
+            if assignment.path is None or assignment.task_id not in scoped_tasks:
+                continue
+            bucket = replacement_reservations.setdefault(
+                assignment.robot_id,
+                [],
+            )
+            for step in assignment.path.path:
+                payload = step.model_dump(mode="json")
+                if bucket and bucket[-1] == payload:
+                    continue
+                bucket.append(payload)
+        self.reservations.update(replacement_reservations)
 
     def get_robot(self, robot_id: str) -> RuntimeRobotState | None:
         """Get robot state."""
@@ -292,15 +312,11 @@ class RuntimeStateStore:
 
         occupancy: dict[tuple[int, int], list[str]] = {}
         for robot in self.robots.values():
-            release_time = (
-                robot.metadata.get("terminal_resource_release_time")
-                if isinstance(robot.metadata, dict)
-                else None
-            )
+            metadata = robot.metadata if isinstance(robot.metadata, dict) else {}
             if (
-                release_time is not None
-                and not robot.current_task_id
-                and time_step > int(release_time)
+                metadata.get("occupancy_released") is True
+                and metadata.get("lifecycle_state")
+                in {"off_map", "parked_outside_shared_space"}
             ):
                 continue
             key = (robot.position.x, robot.position.y)

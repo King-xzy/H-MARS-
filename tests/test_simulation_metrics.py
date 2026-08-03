@@ -120,17 +120,27 @@ def test_simulation_metrics_use_one_execution_quality_contract() -> None:
         "average_lateness_all_tasks": 1.0,
         "average_lateness_late_tasks": 1.0,
         "max_lateness": 1,
+        "deadline_evaluated_task_count": 1,
+        "on_time_rate": 0.0,
+        "execution_on_time_rate": 0.0,
+        "deadline_utility": 0.6667,
         "deadline_satisfaction_normalized": 0.0,
     }
+    assert metrics["execution_on_time_rate"] == 0.0
+    assert metrics["deadline_utility"] == 0.6667
+    assert metrics["average_lateness_all_tasks"] == 1.0
+    assert metrics["average_lateness_late_tasks"] == 1.0
     assert metrics["energy_metrics"] == {
         "minimum_battery": 5.0,
         "robots_below_warning_threshold": 2,
         "robots_below_critical_threshold": 1,
         "energy_failure_count": 1,
         "charging_action_count": 1,
-        "planned_charging_action_count": 0,
-        "executed_charging_action_count": 0,
-        "unserved_charging_request_count": 0,
+            "planned_charging_action_count": 0,
+            "executed_charging_action_count": 0,
+            "charging_energy_shortfall_count": 0,
+            "charging_energy_shortfall_total": 0,
+            "unserved_charging_request_count": 0,
         "warning_threshold": 30.0,
         "critical_threshold": 10.0,
     }

@@ -204,6 +204,10 @@ def test_pickups_inventory_facilities_and_capacities_are_consistent(tmp_path: Pa
         runtime_capacities = map_data["metadata"]["resource_capacities"][group_name]
         assert all(capacities[f"{point['x']},{point['y']}"] > 0 for point in group)
         assert runtime_capacities == capacities
+    assert map_data["metadata"]["narrow_aisle_capacities"] == {
+        str(index): 1
+        for index, _ in enumerate(map_data["narrow_aisles"])
+    }
     for order in orders:
         shelf = shelves[order["shelf_id"]]
         assert (order["pickup_x"], order["pickup_y"]) == (shelf["x"], shelf["y"])

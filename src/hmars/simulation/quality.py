@@ -22,6 +22,7 @@ class SimulationQualityReport:
     replan_success: float
     runtime_collision_events: int = 0
     edge_swap_events: int = 0
+    runtime_narrow_aisle_capacity_events: int = 0
     shared_resource_waits: int = 0
     congestion_exposure_samples: int = 0
     proximity_warnings: int = 0
@@ -41,6 +42,8 @@ class SimulationQualityGate:
             reasons.append("runtime_collision_detected")
         if report.edge_swap_events > 0:
             reasons.append("runtime_edge_swap_detected")
+        if report.runtime_narrow_aisle_capacity_events > 0:
+            reasons.append("runtime_narrow_aisle_capacity_detected")
         if report.energy_failure > 0:
             reasons.append("runtime_energy_failure")
         if report.replan_success < 0.50:
@@ -82,6 +85,9 @@ def build_simulation_quality_report(
     energy_metrics = metrics.get("energy_metrics", {}) if isinstance(metrics.get("energy_metrics"), dict) else {}
     runtime_collisions = int(conflicts.get("runtime_collision_events", 0) or 0)
     edge_swaps = int(conflicts.get("edge_swap_events", 0) or 0)
+    narrow_aisle_events = int(
+        conflicts.get("runtime_narrow_aisle_capacity_events", 0) or 0
+    )
     compatibility_collision_count = runtime_collisions + edge_swaps
     actual_completion = float(
         task_metrics.get(
@@ -115,6 +121,7 @@ def build_simulation_quality_report(
         ),
         runtime_collision_events=runtime_collisions,
         edge_swap_events=edge_swaps,
+        runtime_narrow_aisle_capacity_events=narrow_aisle_events,
         shared_resource_waits=int(conflicts.get("shared_resource_waits", 0) or 0),
         congestion_exposure_samples=int(conflicts.get("congestion_exposure_samples", 0) or 0),
         proximity_warnings=int(conflicts.get("proximity_warnings", 0) or 0),

@@ -17,26 +17,54 @@ class DeadlockDetector:
         self.warehouse_map = warehouse_map
 
     def detect_wait_cycles(self, paths: list[RobotPath]) -> list[dict[str, object]]:
-        """Detect robots waiting near other robots for consecutive time steps."""
+        """Detect consecutive wait-proximity exposures.
+
+        A wait near another robot is not, by itself, a graph cycle or a
+        confirmed deadlock.  This compatibility method therefore returns
+        explicitly labelled soft observations and does not join unrelated
+        waits that occur at distant times in a long schedule.
+        """
 
         risks: list[dict[str, object]] = []
         for path in paths:
-            waits = []
+            interval: list[tuple[int, Position, list[str]]] = []
+
+            def flush_interval() -> None:
+                if len(interval) < 2:
+                    interval.clear()
+                    return
+                risks.append(
+                    {
+                        "risk_type": "wait_proximity_exposure",
+                        "classification": "soft_monitoring_risk",
+                        "robot_id": path.robot_id,
+                        "time_steps": [time for time, _, _ in interval],
+                        "nearby_robot_ids": sorted(
+                            {
+                                robot
+                                for _, _, robots in interval
+                                for robot in robots
+                            }
+                        ),
+                        "description": (
+                            f"Robot {path.robot_id} waits near other robots "
+                            f"for {len(interval)} consecutive steps; this is "
+                            "a monitoring risk, not a confirmed deadlock."
+                        ),
+                    }
+                )
+                interval.clear()
+
             for previous, current in zip(path.path, path.path[1:]):
                 if previous.position == current.position:
                     nearby = self._nearby_robots(paths, path.robot_id, current.position, current.t)
                     if nearby:
-                        waits.append((current.t, current.position, nearby))
-            if len(waits) >= 2:
-                risks.append(
-                    {
-                        "risk_type": "wait_cycle",
-                        "robot_id": path.robot_id,
-                        "time_steps": [time for time, _, _ in waits],
-                        "nearby_robot_ids": sorted({robot for _, _, robots in waits for robot in robots}),
-                        "description": f"Robot {path.robot_id} waits near other robots for {len(waits)} steps.",
-                    }
-                )
+                        if interval and current.t != interval[-1][0] + 1:
+                            flush_interval()
+                        interval.append((current.t, current.position, nearby))
+                        continue
+                flush_interval()
+            flush_interval()
         return risks
 
     def detect_opposite_direction_in_aisle(self, paths: list[RobotPath]) -> list[dict[str, object]]:
@@ -109,13 +137,22 @@ class DeadlockDetector:
         wait_cycles = self.detect_wait_cycles(paths)
         opposite = self.detect_opposite_direction_in_aisle(paths)
         clusters = self.detect_local_blocking_clusters(paths)
-        risk_count = len(wait_cycles) + len(opposite) + len(clusters)
-        severity = len(wait_cycles) * 1.5 + len(opposite) * 2.0 + len(clusters) * 1.2
+        # ``opposite`` duplicates exact edge swaps already detected by the
+        # hard conflict detector.  Wait proximity and local density are
+        # predictive observations only; this detector has no wait-for graph or
+        # no-progress proof from which to assert a confirmed deadlock.
+        risk_count = len(wait_cycles) + len(clusters)
+        severity = len(wait_cycles) * 0.5 + len(clusters) * 0.25
         return {
             "wait_cycles": wait_cycles,
+            "wait_proximity_exposures": wait_cycles,
             "opposite_direction_risks": opposite,
             "local_blocking_clusters": clusters,
             "deadlock_risk_count": risk_count,
+            "confirmed_deadlocks": [],
+            "confirmed_deadlock_count": 0,
+            "duplicate_edge_swap_observation_count": len(opposite),
+            "risk_classification": "soft_monitoring_risk",
             "severity_score": round(severity, 4),
         }
 

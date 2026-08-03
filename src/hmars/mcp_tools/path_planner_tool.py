@@ -32,6 +32,14 @@ class PathPlannerTool(BaseTool):
             planner_name=str(payload.get("planner_name", "prioritized_mapf")),
             max_time=max(1, int(payload.get("max_time", 200))),
             allow_wait=bool(payload.get("allow_wait", True)),
+            movement_energy_rate_per_edge=max(
+                0.0,
+                float(payload.get("movement_energy_rate_per_edge", 0.2)),
+            ),
+            terminal_dwell_steps=max(
+                0,
+                int(payload.get("terminal_dwell_steps", 2)),
+            ),
         )
         service = PathPlanningService(config)
         path_plans = []

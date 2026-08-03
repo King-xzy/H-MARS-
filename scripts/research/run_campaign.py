@@ -962,6 +962,11 @@ class ProductionCaseExecutor:
                     "run_id": run_id,
                     "optimization_round": 0,
                     "strategies": requested_strategies,
+                    # Formal algorithm and M0 controls require the real CP-SAT
+                    # candidate.  This explicit research payload deliberately
+                    # overrides the interactive production default, where
+                    # OR-Tools may remain disabled for lightweight runs.
+                    "enable_ortools": True,
                     "evaluate_all_candidates": True,
                     "strict_solver": True,
                     "freeze_evaluation_weights": True,
@@ -1694,6 +1699,45 @@ def build_result_summary(
         if isinstance(workflow.get("a2a_debate"), Mapping)
         else {}
     )
+    optimization_trace = (
+        dict(workflow.get("optimization_trace", {}))
+        if isinstance(workflow.get("optimization_trace"), Mapping)
+        else {}
+    )
+    optimization_rounds = (
+        list(optimization_trace.get("rounds", []))
+        if isinstance(optimization_trace.get("rounds"), list)
+        else []
+    )
+    accepted_parameter_directive_count = sum(
+        len(item.get("accepted_parameter_directives", []))
+        for item in optimization_rounds
+        if isinstance(item, Mapping)
+        and isinstance(item.get("accepted_parameter_directives"), list)
+    )
+    accepted_structural_action_count = sum(
+        len(item.get("accepted_structural_actions", []))
+        for item in optimization_rounds
+        if isinstance(item, Mapping)
+        and isinstance(item.get("accepted_structural_actions"), list)
+    )
+    applied_structural_action_count = sum(
+        int(
+            (
+                item.get("structural_action_report", {})
+                if isinstance(item.get("structural_action_report"), Mapping)
+                else {}
+            ).get("accepted_action_count", 0)
+            or 0
+        )
+        for item in optimization_rounds
+        if isinstance(item, Mapping)
+    )
+    contribution_report = (
+        dict(workflow.get("agent_contribution_report", {}))
+        if isinstance(workflow.get("agent_contribution_report"), Mapping)
+        else {}
+    )
     llm = _llm_evidence(
         workflow,
         str(parameters.get("run_mode")),
@@ -1748,6 +1792,11 @@ def build_result_summary(
                 "debate_treatment_mismatch:"
                 f"{parameters.get('treatment_id')}->{observed_debate_treatment or 'missing'}"
             )
+        _validate_debate_treatment_contract(
+            str(parameters.get("treatment_id")),
+            debate,
+            integrity_failures,
+        )
     if str(parameters.get("treatment_id")) == "M1":
         enabled_roles = set(
             configured_treatment.get("enabled_agent_roles", ())
@@ -1923,8 +1972,32 @@ def build_result_summary(
         ),
         "planning_average_lateness": _required_number(
             planning_deadline,
-            "average_delay",
-            "planning.deadline.average_delay",
+            "average_lateness",
+            "planning.deadline.average_lateness",
+            integrity_failures,
+        ),
+        "planning_average_lateness_all_tasks": _required_number(
+            planning_deadline,
+            "average_lateness_all_tasks",
+            "planning.deadline.average_lateness_all_tasks",
+            integrity_failures,
+        ),
+        "planning_average_lateness_late_tasks": _required_number(
+            planning_deadline,
+            "average_lateness_late_tasks",
+            "planning.deadline.average_lateness_late_tasks",
+            integrity_failures,
+        ),
+        "planning_on_time_rate": _required_number(
+            planning_deadline,
+            "on_time_rate",
+            "planning.deadline.on_time_rate",
+            integrity_failures,
+        ),
+        "planning_deadline_utility": _required_number(
+            planning_deadline,
+            "deadline_utility",
+            "planning.deadline.deadline_utility",
             integrity_failures,
         ),
         "planning_deadline_satisfaction_normalized": _required_number(
@@ -2012,7 +2085,12 @@ def build_result_summary(
         "late_task_count",
         "total_lateness",
         "average_lateness",
+        "average_lateness_all_tasks",
+        "average_lateness_late_tasks",
         "max_lateness",
+        "deadline_evaluated_task_count",
+        "on_time_rate",
+        "deadline_utility",
         "deadline_satisfaction_normalized",
     )
     required_energy_names = (
@@ -2226,6 +2304,7 @@ def build_result_summary(
         "observed_debate_treatment_id": debate.get("treatment_id"),
         "debate_round_count": debate.get("round_count"),
         "debate_status": debate.get("status"),
+        "debate_pre_judge_status": debate.get("pre_judge_status"),
         "debate_vote_count_by_candidate": debate.get(
             "vote_count_by_candidate", {}
         ),
@@ -2289,6 +2368,56 @@ def build_result_summary(
         "actual_strategy": actual_strategy,
         "actual_strategy_by_wave": actual_by_wave,
         "strategy_fallback": fallback,
+        "initial_best_plan_id": _nested(
+            workflow,
+            "initial_best_plan",
+            "plan_id",
+        )
+        or planning_plan_id,
+        "judge_selected_candidate_id": workflow.get(
+            "judge_selected_candidate_id"
+        ),
+        "adopted_optimized_plan_id": workflow.get(
+            "adopted_optimized_plan_id"
+        ),
+        "workflow_final_executed_plan_id": workflow.get(
+            "final_executed_plan_id"
+        ),
+        "optimization_completed_rounds": optimization_trace.get(
+            "completed_optimization_rounds",
+            0,
+        ),
+        "optimization_accepted_parameter_directive_count": (
+            accepted_parameter_directive_count
+        ),
+        "optimization_accepted_structural_action_count": (
+            accepted_structural_action_count
+        ),
+        "optimization_applied_structural_action_count": (
+            applied_structural_action_count
+        ),
+        "optimization_changed_by_agent_guidance": optimization_trace.get(
+            "changed_by_agent_guidance",
+            False,
+        ),
+        "optimization_changed_by_llm_guidance": optimization_trace.get(
+            "changed_by_llm_guidance",
+            False,
+        ),
+        "optimization_changed_by_algorithmic_guidance": (
+            optimization_trace.get(
+                "changed_by_algorithmic_guidance",
+                False,
+            )
+        ),
+        "plan_structurally_changed": contribution_report.get(
+            "plan_structurally_changed",
+            False,
+        ),
+        "agent_effective_count": contribution_report.get(
+            "effective_agent_count",
+            0,
+        ),
         "planning_plan_id": planning_plan_id,
         "planning_plan_fingerprint": planning_fingerprint,
         "plan_id": planning_plan_id,
@@ -2753,9 +2882,55 @@ def build_plan_fingerprint(plan: Mapping[str, Any]) -> str | None:
                 "wave_id": item.get("wave_id"),
                 "assigned_robot": item.get("assigned_robot"),
                 "status": item.get("status"),
+                "release_time": item.get("release_time"),
+                "deadline": item.get("deadline"),
+                "planned_start_time": item.get("planned_start_time"),
+                "planned_end_time": item.get("planned_end_time"),
             }
         )
-    if not assignments and not task_records:
+    robot_schedules = []
+    for item in plan.get("robot_schedules", []):
+        if not isinstance(item, Mapping):
+            continue
+        charging_actions = []
+        for action in item.get("charging_actions") or []:
+            if not isinstance(action, Mapping):
+                continue
+            charging_actions.append(
+                {
+                    "planned_start_time": action.get("planned_start_time"),
+                    "planned_end_time": action.get("planned_end_time"),
+                    "battery_before": action.get("battery_before"),
+                    "battery_after": action.get("battery_after"),
+                    "charging_position": _canonical_path(
+                        action.get("charging_position")
+                    ),
+                }
+            )
+        battery_curve = []
+        for point in item.get("battery_curve") or []:
+            if not isinstance(point, Mapping):
+                continue
+            battery_curve.append(
+                {
+                    "time_step": point.get("time_step"),
+                    "battery": point.get("battery"),
+                    "source": point.get("source"),
+                }
+            )
+        robot_schedules.append(
+            {
+                "robot_id": item.get("robot_id"),
+                "task_sequence": list(item.get("task_sequence") or []),
+                "planned_start_time": item.get("planned_start_time"),
+                "planned_end_time": item.get("planned_end_time"),
+                "charging_actions": charging_actions,
+                "battery_curve": battery_curve,
+                "route": _canonical_path(item.get("route", [])),
+                "status": item.get("status"),
+            }
+        )
+    if not assignments and not task_records and not robot_schedules:
         return None
     return hash_json(
         {
@@ -2769,6 +2944,10 @@ def build_plan_fingerprint(plan: Mapping[str, Any]) -> str | None:
             "task_records": sorted(
                 task_records,
                 key=lambda item: str(item["task_id"]),
+            ),
+            "robot_schedules": sorted(
+                robot_schedules,
+                key=lambda item: str(item["robot_id"]),
             ),
         }
     )
@@ -3039,6 +3218,58 @@ def _required_text(
         failures.append(f"missing_runtime_metric:{evidence_path}")
         return None
     return str(value)
+
+
+def _validate_debate_treatment_contract(
+    treatment_id: str,
+    debate: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    """Fail closed when a G-treatment label lacks its declared mechanism."""
+
+    expected = {
+        "G0": (0, "disabled_by_debate_treatment"),
+        "G1": (1, "majority_vote_complete"),
+        "G2": (1, "utility_aggregation_complete"),
+        "G3": (2, "challenge_response_complete"),
+        "G4": (3, "compromise_proposed_not_executed"),
+    }.get(treatment_id)
+    if expected is None:
+        return
+    expected_rounds, expected_pre_judge = expected
+    if debate.get("status") != "judge_resolved":
+        failures.append(
+            f"debate_not_judge_resolved:{treatment_id}:"
+            f"{debate.get('status') or 'missing'}"
+        )
+    if debate.get("pre_judge_status") != expected_pre_judge:
+        failures.append(
+            f"debate_pre_judge_status_mismatch:{treatment_id}:"
+            f"{debate.get('pre_judge_status') or 'missing'}"
+        )
+    if _integer_or_none(debate.get("round_count")) != expected_rounds:
+        failures.append(
+            f"debate_round_count_mismatch:{treatment_id}:"
+            f"{debate.get('round_count')}"
+        )
+    round_counts = debate.get("round_message_counts")
+    if not isinstance(round_counts, Mapping):
+        failures.append(f"missing_debate_round_message_counts:{treatment_id}")
+    elif treatment_id != "G0" and int(round_counts.get("0", 0) or 0) <= 0:
+        failures.append(f"missing_debate_round0_evaluations:{treatment_id}")
+    if treatment_id in {"G3", "G4"}:
+        conflicts = _integer_or_none(debate.get("conflict_count"))
+        responses = _integer_or_none(debate.get("response_count"))
+        if conflicts is None or responses is None or conflicts != responses:
+            failures.append(
+                f"debate_challenge_response_mismatch:{treatment_id}:"
+                f"{conflicts}->{responses}"
+            )
+    if treatment_id == "G4":
+        if debate.get("compromise_status") != "proposed_not_executed":
+            failures.append("G4_compromise_status_mismatch")
+        if debate.get("judge_consumed_debate") is not False:
+            failures.append("G4_unexpected_judge_debate_consumption")
 
 
 def _planning_minimum_battery(plan: Mapping[str, Any]) -> float | None:

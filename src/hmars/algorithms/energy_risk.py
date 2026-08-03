@@ -8,7 +8,7 @@ from statistics import mean
 from typing import Any
 
 from hmars.algorithms.battery_model import BatteryModel
-from hmars.core.models import Robot, SchedulePlan, Task
+from hmars.core.models import Robot, RobotPath, ScheduleAssignment, SchedulePlan, Task
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,23 @@ class EnergyRiskAnalyzer:
         details: list[dict[str, Any]] = []
         warnings: list[str] = []
         schedules = {schedule.robot_id: schedule for schedule in plan.robot_schedules}
+        charging_approach_infeasible_actions = [
+            {
+                "robot_id": schedule.robot_id,
+                "action_index": action_index,
+                "planned_start_time": int(action.planned_start_time),
+                "planned_end_time": int(action.planned_end_time),
+                "arrival_battery_before": round(float(action.battery_before), 4),
+                "charging_position": (
+                    action.charging_position.model_dump(mode="json")
+                    if action.charging_position is not None
+                    else None
+                ),
+            }
+            for schedule in plan.robot_schedules
+            for action_index, action in enumerate(schedule.charging_actions)
+            if float(action.battery_before) < 0.0
+        ]
         assignments_by_robot: dict[str, list[Any]] = {}
         for assignment in plan.assignments:
             assignments_by_robot.setdefault(assignment.robot_id, []).append(assignment)
@@ -63,23 +80,40 @@ class EnergyRiskAnalyzer:
                 robot_assignments,
                 key=lambda item: (item.planned_start_time or 0, item.task_id),
             ):
+                applied_actions = []
                 while (
                     action_index < len(charging_actions)
                     and charging_actions[action_index].planned_end_time
-                    <= (assignment.planned_start_time or 0)
+                    <= (assignment.planned_end_time or assignment.planned_start_time or 0)
                 ):
                     action = charging_actions[action_index]
-                    robot.battery = action.battery_after
-                    if action.charging_position is not None:
-                        robot.position = deepcopy(action.charging_position)
+                    # A robot that depletes before reaching the charger cannot
+                    # receive the paper charge.  Keep the invalid action in
+                    # evidence and continue from the physical pre-charge state.
+                    if float(action.battery_before) >= 0.0:
+                        robot.battery = action.battery_after
+                        if action.charging_position is not None:
+                            robot.position = deepcopy(action.charging_position)
+                        applied_actions.append(action)
                     action_index += 1
                 task = tasks_by_id.get(assignment.task_id)
                 if task is None:
                     warnings.append(f"missing_task:{assignment.task_id}")
                     continue
-                result = self.battery_model.estimate_consumption(robot, task, assignment)
+                analysis_assignment = assignment
+                if applied_actions:
+                    analysis_assignment = _assignment_after_charge(
+                        assignment,
+                        max(action.planned_end_time for action in applied_actions),
+                    )
+                result = self.battery_model.estimate_consumption(
+                    robot,
+                    task,
+                    analysis_assignment,
+                )
                 detail = asdict(result)
                 detail["battery_before"] = round(robot.battery, 4)
+                detail["applied_planned_charging_actions"] = len(applied_actions)
                 detail["sequence_index"] = len(details)
                 details.append(detail)
                 robot.battery = result.remaining_battery
@@ -115,4 +149,41 @@ class EnergyRiskAnalyzer:
             4,
         )
         data["warnings"] = warnings
+        data["charging_approach_infeasible_actions"] = (
+            charging_approach_infeasible_actions
+        )
         return data
+
+
+def _assignment_after_charge(
+    assignment: ScheduleAssignment,
+    charge_end_time: int,
+) -> ScheduleAssignment:
+    """Return the task-execution suffix after an embedded charging prefix."""
+
+    if assignment.path is None:
+        return assignment
+    suffix = [
+        deepcopy(step)
+        for step in assignment.path.path
+        if int(step.t) >= int(charge_end_time)
+    ]
+    if not suffix:
+        return assignment
+    distance = sum(
+        abs(int(current.position.x) - int(previous.position.x))
+        + abs(int(current.position.y) - int(previous.position.y))
+        for previous, current in zip(suffix, suffix[1:])
+    )
+    return assignment.model_copy(
+        update={
+            "path": RobotPath(
+                robot_id=assignment.robot_id,
+                path=suffix,
+                distance=float(distance),
+                estimated_time=max(0, suffix[-1].t - suffix[0].t),
+                congestion_risk=assignment.path.congestion_risk,
+            )
+        },
+        deep=True,
+    )

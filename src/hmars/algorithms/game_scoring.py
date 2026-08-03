@@ -211,6 +211,12 @@ class GameScoring:
         """Return a copy of plan with game score metrics and explanation appended."""
 
         updated = deepcopy(plan)
+        deadline_evidence = dict(
+            score.objective_details.get("deadline_satisfaction", {}).get(
+                "raw_value",
+                {},
+            )
+        )
         canonical_score = self._canonical_score(score.objective_details)
         observed_weights = asdict(self.config)
         evaluation_weight_hash = _hash_json(observed_weights)
@@ -243,6 +249,22 @@ class GameScoring:
                 "final_score": score.total_score,
                 "order_fulfillment_score": score.order_fulfillment_score,
                 "deadline_satisfaction_score": score.deadline_satisfaction_score,
+                # Explicit names distinguish the continuous planning utility
+                # from the binary execution on-time rate.
+                "deadline_utility": score.deadline_satisfaction_score,
+                "planning_deadline_utility": score.deadline_satisfaction_score,
+                "planning_on_time_rate": deadline_evidence.get(
+                    "on_time_rate",
+                    0.0,
+                ),
+                "planning_average_lateness_all_tasks": deadline_evidence.get(
+                    "average_lateness_all_tasks",
+                    0.0,
+                ),
+                "planning_average_lateness_late_tasks": deadline_evidence.get(
+                    "average_lateness_late_tasks",
+                    0.0,
+                ),
                 "path_efficiency_score": score.path_efficiency_score,
                 "traffic_safety_score": score.traffic_safety_score,
                 "energy_safety_score": score.energy_safety_score,
@@ -412,6 +434,13 @@ class GameScoring:
             item["sources"].append("plan.task_records")
 
         assigned_task_ids: set[str] = set()
+        service_end_times = (
+            plan.metrics.get("task_service_end_times", {})
+            if isinstance(plan.metrics, dict)
+            else {}
+        )
+        if not isinstance(service_end_times, dict):
+            service_end_times = {}
         for assignment in plan.assignments:
             task_id = str(assignment.task_id)
             assigned_task_ids.add(task_id)
@@ -427,7 +456,11 @@ class GameScoring:
                 },
             )
             item["assigned"] = True
-            if assignment.planned_end_time is not None:
+            service_end = service_end_times.get(assignment.task_id)
+            if service_end is not None:
+                item["planned_end_time"] = float(service_end)
+                item["sources"].append("plan.metrics.task_service_end_times")
+            elif assignment.planned_end_time is not None:
                 item["planned_end_time"] = float(assignment.planned_end_time)
             item["sources"].append("plan.assignments")
 
@@ -539,6 +572,10 @@ class GameScoring:
 
         unnamed_missing = max(0, total - len(task_evidence))
         missing = max(0, total - evaluated)
+        on_time_rate = on_time / max(total, 1)
+        deadline_utility = satisfaction_sum / max(total, 1)
+        average_lateness_all_tasks = total_lateness / max(total, 1)
+        average_lateness_late_tasks = total_lateness / max(late, 1)
         return {
             "total": total,
             "evaluated": evaluated,
@@ -548,10 +585,22 @@ class GameScoring:
             "unnamed_missing_task_details": unnamed_missing,
             "missing_task_ids": missing_task_ids,
             "total_lateness": round(total_lateness, 4),
+            # ``average_lateness`` is retained as the historical all-task
+            # planning mean.  The explicit aliases prevent consumers from
+            # comparing it with the legacy late-only simulation field.
             "average_lateness": round(total_lateness / max(evaluated, 1), 4),
-            "average_lateness_late_tasks": round(total_lateness / max(late, 1), 4),
+            "average_lateness_all_tasks": round(
+                average_lateness_all_tasks,
+                4,
+            ),
+            "average_lateness_late_tasks": round(
+                average_lateness_late_tasks,
+                4,
+            ),
             "max_lateness": round(max_lateness, 4),
             "satisfaction_sum": round(satisfaction_sum, 6),
+            "on_time_rate": round(on_time_rate, 4),
+            "deadline_utility": round(deadline_utility, 4),
             "score_denominator": total,
             "score_formula": (
                 "sum(on_time=1, late=max(0,1-lateness/(deadline-release_time)), "

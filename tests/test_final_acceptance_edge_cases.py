@@ -15,6 +15,7 @@ def _resolve(
     unassigned_tasks: int = 0,
     runtime_collision_events: int = 0,
     edge_swap_events: int = 0,
+    runtime_narrow_aisle_capacity_events: int = 0,
     robots_below_warning_threshold: int = 0,
     energy_failure_count: int = 0,
     initial_judge_risks: list[str] | None = None,
@@ -34,6 +35,9 @@ def _resolve(
         runtime_conflicts={
             "runtime_collision_events": runtime_collision_events,
             "edge_swap_events": edge_swap_events,
+            "runtime_narrow_aisle_capacity_events": (
+                runtime_narrow_aisle_capacity_events
+            ),
             "shared_resource_waits": 0,
             "proximity_warnings": 0,
         },
@@ -137,6 +141,20 @@ def test_unassigned_task_cannot_be_hidden_by_completed_simulated_subset() -> Non
     assert result["execution_quality"] == "rejected"
     assert result["final_status"] == "rejected"
     assert "unassigned_tasks:1" in result["remaining_risks"]
+
+
+def test_logical_narrow_aisle_capacity_event_rejects_final_acceptance() -> None:
+    result = _resolve(runtime_narrow_aisle_capacity_events=1)
+
+    assert result["execution_quality"] == "rejected"
+    assert result["final_status"] == "rejected"
+    assert (
+        "runtime_narrow_aisle_capacity_events:1"
+        in result["remaining_risks"]
+    )
+    assert result["execution_quality_detail"]["thresholds"][
+        "runtime_narrow_aisle_capacity_events"
+    ] == 0
 
 
 def test_late_task_field_does_not_keep_resolved_unassigned_risk_open() -> None:

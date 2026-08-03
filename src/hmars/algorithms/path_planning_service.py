@@ -29,6 +29,8 @@ class PathPlanningConfig:
     cbs_max_iterations: int = 100
     rhcr_window_size: int = 10
     rhcr_replan_interval: int = 5
+    movement_energy_rate_per_edge: float = 0.2
+    terminal_dwell_steps: int = 2
 
 
 class PathPlanningService:
@@ -56,6 +58,10 @@ class PathPlanningService:
                 warehouse_map,
                 max_time=self.config.max_time,
                 allow_wait=self.config.allow_wait,
+                movement_energy_rate_per_edge=(
+                    self.config.movement_energy_rate_per_edge
+                ),
+                terminal_dwell_steps=self.config.terminal_dwell_steps,
             ).plan_for_assignments(schedule_plan, robots, tasks)
         if planner_name == "cbs":
             return CBSPlanner(

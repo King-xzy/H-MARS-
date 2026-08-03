@@ -7,7 +7,18 @@ from copy import deepcopy
 from hmars.algorithms.reservation_table import ReservationTable
 from hmars.algorithms.time_expanded_astar import TimeExpandedAStarPlanner
 from hmars.core.exceptions import PathPlanningError
-from hmars.core.models import Robot, ScheduleAssignment, SchedulePlan, Task, WarehouseMap
+from hmars.core.models import (
+    ChargingAction,
+    PathStep,
+    Position,
+    Robot,
+    RobotPath,
+    ScheduleAssignment,
+    SchedulePlan,
+    Task,
+    WarehouseMap,
+)
+from hmars.core.resource_capacity import resource_capacity_map
 
 
 class PrioritizedMAPFPlanner:
@@ -21,6 +32,8 @@ class PrioritizedMAPFPlanner:
         reservation_table: ReservationTable | None = None,
         robot_available_time: dict[str, int] | None = None,
         start_time_floor: int = 0,
+        movement_energy_rate_per_edge: float = 0.2,
+        terminal_dwell_steps: int = 2,
     ):
         """Create a prioritized MAPF planner."""
 
@@ -30,6 +43,11 @@ class PrioritizedMAPFPlanner:
         self.initial_reservation_table = reservation_table.clone() if reservation_table is not None else None
         self.initial_robot_available_time = dict(robot_available_time or {})
         self.start_time_floor = max(0, int(start_time_floor))
+        self.movement_energy_rate_per_edge = max(
+            0.0,
+            float(movement_energy_rate_per_edge),
+        )
+        self.terminal_dwell_steps = max(0, int(terminal_dwell_steps))
 
     def plan_for_assignments(
         self,
@@ -42,6 +60,11 @@ class PrioritizedMAPFPlanner:
         planned_plan = deepcopy(plan)
         robots_by_id = {robot.robot_id: deepcopy(robot) for robot in robots}
         tasks_by_id = {task.task_id: task for task in tasks}
+        terminal_parking_positions = _terminal_parking_positions(
+            self.warehouse_map,
+            robots,
+            tasks,
+        )
         robot_available_time = {
             robot.robot_id: max(
                 self.start_time_floor,
@@ -54,11 +77,60 @@ class PrioritizedMAPFPlanner:
             if self.initial_reservation_table is not None
             else ReservationTable()
         )
+        capacities, _ = resource_capacity_map(
+            self.warehouse_map,
+            defaults={"charging_zone": 1},
+        )
+        for (x, y), capacity in capacities.items():
+            reservation_table.set_vertex_capacity(
+                Position(x=x, y=y),
+                capacity,
+            )
+        reservation_table.configure_narrow_aisles(self.warehouse_map)
+        stationary_horizon = self._stationary_reservation_horizon(
+            planned_plan,
+            robots,
+        )
+        original_start_times = {
+            assignment.task_id: int(assignment.planned_start_time or 0)
+            for assignment in planned_plan.assignments
+        }
+        next_start_by_task, first_start_by_robot = self._task_time_boundaries(
+            planned_plan,
+            original_start_times,
+        )
+        stationary_holds: dict[str, tuple[Position, int, int]] = {}
+        released_base_future: set[str] = set()
+        for robot in robots:
+            hold_start = robot_available_time[robot.robot_id]
+            hold_position = deepcopy(robot.position)
+            hold_end = first_start_by_robot.get(
+                robot.robot_id,
+                stationary_horizon,
+            )
+            reservation_table.reserve_stationary_interval(
+                robot.robot_id,
+                hold_position,
+                hold_start,
+                hold_end,
+            )
+            stationary_holds[robot.robot_id] = (
+                hold_position,
+                hold_start,
+                hold_end,
+            )
         planned_count = 0
         failed_count = 0
         total_distance = 0.0
         max_path_time = 0
+        task_service_start_times: dict[str, int] = {}
+        task_service_end_times: dict[str, int] = {}
+        post_service_egress_count = 0
+        post_service_egress_distance = 0
 
+        charging_by_task, orphaned_charging_count, charging_bindings = self._bind_charging_actions(
+            planned_plan
+        )
         ordered_assignments = self.get_planning_order(planned_plan.assignments, tasks_by_id)
         assignments_by_id = {assignment.task_id: assignment for assignment in planned_plan.assignments}
         for ordered_assignment in ordered_assignments:
@@ -69,37 +141,186 @@ class PrioritizedMAPFPlanner:
                 planned_plan.violations.append(f"path_planning_missing_entity:{assignment.task_id}:{assignment.robot_id}")
                 failed_count += 1
                 continue
-            planner = TimeExpandedAStarPlanner(
-                self.warehouse_map,
-                reservation_table=reservation_table,
-                max_time=self.max_time,
-                allow_wait=self.allow_wait,
-            )
-            start_time = max(
-                robot_available_time.get(robot.robot_id, 0),
-                assignment.planned_start_time or 0,
-            )
             try:
-                robot_path = planner.plan_task_path(robot, task, start_time=start_time)
+                prefix_steps: list[PathStep] = []
+                for action in charging_by_task.get(assignment.task_id, []):
+                    if robot.robot_id not in released_base_future:
+                        reservation_table.release_robot_future(
+                            robot.robot_id,
+                            robot_available_time.get(robot.robot_id, self.start_time_floor),
+                        )
+                        released_base_future.add(robot.robot_id)
+                    self._release_stationary_hold(
+                        reservation_table,
+                        stationary_holds,
+                        robot.robot_id,
+                    )
+                    action_prefix = self._plan_charging_prefix(
+                        robot=robot,
+                        action=action,
+                        reservation_table=reservation_table,
+                        available_time=robot_available_time.get(robot.robot_id, 0),
+                        planned_plan=planned_plan,
+                    )
+                    prefix_steps = _merge_steps(prefix_steps, action_prefix)
+                    robot.position = deepcopy(action.charging_position)
+                    robot_available_time[robot.robot_id] = action.planned_end_time
+
+                planner = TimeExpandedAStarPlanner(
+                    self.warehouse_map,
+                    reservation_table=reservation_table,
+                    max_time=self.max_time,
+                    allow_wait=self.allow_wait,
+                )
+                start_time = max(
+                    robot_available_time.get(robot.robot_id, 0),
+                    original_start_times.get(assignment.task_id, 0),
+                )
+                if robot.robot_id not in released_base_future:
+                    # A runtime reservation context contains the robot's old
+                    # retained terminal suffix.  The new physical trajectory
+                    # replaces that suffix only from its actual departure;
+                    # pre-departure occupancy remains authoritative.
+                    reservation_table.release_robot_future(
+                        robot.robot_id,
+                        start_time,
+                    )
+                    released_base_future.add(robot.robot_id)
+                if prefix_steps:
+                    gap_start = prefix_steps[-1].t + 1
+                    for time_step in range(gap_start, start_time + 1):
+                        step = PathStep(
+                            t=time_step,
+                            position=deepcopy(robot.position),
+                        )
+                        prefix_steps.append(step)
+                        reservation_table.reserve_vertex(
+                            robot.robot_id,
+                            step.position,
+                            step.t,
+                        )
+                self._release_stationary_hold(
+                    reservation_table,
+                    stationary_holds,
+                    robot.robot_id,
+                    release_from=start_time,
+                )
+                next_start = next_start_by_task.get(assignment.task_id)
+                task_path = planner.plan_task_path(
+                    robot,
+                    task,
+                    start_time=start_time,
+                    goal_hold_until=(
+                        max(start_time, int(next_start))
+                        if next_start is not None
+                        else None
+                    ),
+                    goal_hold_steps=0,
+                )
+                service_end_time = (
+                    task_path.path[-1].t if task_path.path else start_time
+                )
+                physical_path = task_path
+                if next_start is None:
+                    home_position = terminal_parking_positions.get(robot.robot_id)
+                    if (
+                        home_position is not None
+                        and home_position != task.delivery_location
+                    ):
+                        egress_planner = TimeExpandedAStarPlanner(
+                            self.warehouse_map,
+                            reservation_table=reservation_table,
+                            max_time=self.max_time,
+                            allow_wait=self.allow_wait,
+                        )
+                        egress_steps = egress_planner.plan_positions(
+                            robot.robot_id,
+                            task.delivery_location,
+                            home_position,
+                            start_time=service_end_time,
+                            goal_hold_until=stationary_horizon,
+                        )
+                        physical_path = RobotPath(
+                            robot_id=robot.robot_id,
+                            path=_merge_steps(task_path.path, egress_steps),
+                            distance=float(
+                                _movement_distance(
+                                    _merge_steps(task_path.path, egress_steps)
+                                )
+                            ),
+                            estimated_time=(
+                                egress_steps[-1].t - task_path.path[0].t
+                                if egress_steps and task_path.path
+                                else 0
+                            ),
+                            congestion_risk=task_path.congestion_risk,
+                        )
+                        post_service_egress_count += 1
+                        post_service_egress_distance += _movement_distance(
+                            egress_steps
+                        )
             except PathPlanningError as exc:
+                self._set_stationary_hold(
+                    reservation_table,
+                    stationary_holds,
+                    assignment.robot_id,
+                    robot.position,
+                    robot_available_time.get(robot.robot_id, self.start_time_floor),
+                    stationary_horizon,
+                )
                 planned_plan.violations.append(f"path_planning_failed:{assignment.task_id}:{assignment.robot_id}:{exc}")
                 failed_count += 1
                 continue
+            combined_steps = _merge_steps(prefix_steps, physical_path.path)
+            robot_path = RobotPath(
+                robot_id=robot.robot_id,
+                path=combined_steps,
+                distance=float(_movement_distance(combined_steps)),
+                estimated_time=(
+                    combined_steps[-1].t - combined_steps[0].t
+                    if combined_steps
+                    else 0
+                ),
+                congestion_risk=task_path.congestion_risk,
+            )
             assignment.path = robot_path
-            assignment.planned_start_time = robot_path.path[0].t if robot_path.path else start_time
-            assignment.planned_end_time = robot_path.path[-1].t if robot_path.path else start_time
+            task_service_start_times[assignment.task_id] = (
+                task_path.path[0].t if task_path.path else start_time
+            )
+            task_service_end_times[assignment.task_id] = service_end_time
+            assignment.planned_start_time = (
+                robot_path.path[0].t if robot_path.path else start_time
+            )
+            assignment.planned_end_time = (
+                robot_path.path[-1].t if robot_path.path else start_time
+            )
             reservation_table.reserve_path(robot_path)
-            robot.position = deepcopy(task.delivery_location)
+            robot.position = deepcopy(robot_path.path[-1].position)
             # The final path step belongs to the finishing assignment.  Starting
             # the next task at the same timestamp creates two executable
             # assignments for one robot and lets the execution loop overwrite
             # state according to list order.  The one-tick hand-off keeps the
             # robot calendar unambiguous while preserving spatial continuity.
             robot_available_time[robot.robot_id] = assignment.planned_end_time + 1
+            next_start = next_start_by_task.get(assignment.task_id)
+            hold_end = (
+                max(robot_available_time[robot.robot_id], int(next_start))
+                if next_start is not None
+                else stationary_horizon
+            )
+            self._set_stationary_hold(
+                reservation_table,
+                stationary_holds,
+                robot.robot_id,
+                robot.position,
+                robot_available_time[robot.robot_id],
+                hold_end,
+            )
             planned_count += 1
             total_distance += robot_path.distance
             max_path_time = max(max_path_time, robot_path.estimated_time)
 
+        planned_plan.metrics["task_service_end_times"] = task_service_end_times
         self._synchronize_global_schedule(planned_plan)
 
         planned_plan.metrics.update(
@@ -109,6 +330,29 @@ class PrioritizedMAPFPlanner:
                 "path_failed_count": failed_count,
                 "total_path_distance": round(total_distance, 4),
                 "max_path_time": max_path_time,
+                "charging_actions_bound_to_assignments": sum(
+                    len(actions) for actions in charging_by_task.values()
+                ),
+                "orphaned_charging_actions_removed": orphaned_charging_count,
+                "charging_action_task_bindings": charging_bindings,
+                "shared_resource_capacity_count": len(capacities),
+                "stationary_reservation_horizon": stationary_horizon,
+                "initial_stationary_hold_count": len(robots),
+                "stationary_hold_semantics": (
+                    "physical_occupancy_until_next_movement_or_planning_horizon"
+                ),
+                "movement_energy_rate_per_edge": self.movement_energy_rate_per_edge,
+                "task_service_start_times": task_service_start_times,
+                "task_service_end_times": task_service_end_times,
+                "post_service_egress_count": post_service_egress_count,
+                "post_service_egress_distance": post_service_egress_distance,
+                "post_service_egress_semantics": (
+                    "delivery_completion_then_physical_egress_to_reserved_parking"
+                ),
+                "terminal_parking_positions": {
+                    robot_id: position.model_dump(mode="json")
+                    for robot_id, position in terminal_parking_positions.items()
+                },
             }
         )
         planned_plan.explanation = (
@@ -117,12 +361,380 @@ class PrioritizedMAPFPlanner:
         ).strip()
         return planned_plan
 
+    @staticmethod
+    def _bind_charging_actions(
+        plan: SchedulePlan,
+    ) -> tuple[
+        dict[str, list[ChargingAction]],
+        int,
+        dict[str, list[dict[str, object]]],
+    ]:
+        """Bind each planned charge to the next task on the same robot.
+
+        A charging action without a following task is not part of an
+        executable transport schedule and is removed rather than left as an
+        unreachable paper action.
+        """
+
+        assignments_by_robot: dict[str, list[ScheduleAssignment]] = {}
+        for assignment in plan.assignments:
+            assignments_by_robot.setdefault(assignment.robot_id, []).append(
+                assignment
+            )
+        by_task: dict[str, list[ChargingAction]] = {}
+        bindings: dict[str, list[dict[str, object]]] = {}
+        prior_bindings = (
+            plan.metrics.get("charging_action_task_bindings", {})
+            if isinstance(plan.metrics, dict)
+            else {}
+        )
+        if not isinstance(prior_bindings, dict):
+            prior_bindings = {}
+        orphaned = 0
+        for schedule in plan.robot_schedules:
+            assignments = sorted(
+                assignments_by_robot.get(schedule.robot_id, []),
+                key=lambda item: (item.planned_start_time or 0, item.task_id),
+            )
+            retained: list[ChargingAction] = []
+            actions = sorted(
+                schedule.charging_actions,
+                key=lambda item: (
+                    item.planned_start_time,
+                    item.planned_end_time,
+                ),
+            )
+            robot_prior = prior_bindings.get(schedule.robot_id, [])
+            if not isinstance(robot_prior, list):
+                robot_prior = []
+            assignments_by_id = {
+                assignment.task_id: assignment for assignment in assignments
+            }
+            sequence = [
+                task_id
+                for task_id in schedule.task_sequence
+                if task_id in assignments_by_id
+            ]
+            for action_index, action in enumerate(actions):
+                prior_task_id = next(
+                    (
+                        str(item.get("task_id"))
+                        for item in robot_prior
+                        if isinstance(item, dict)
+                        and int(item.get("action_index", -1)) == action_index
+                        and str(item.get("task_id", "")) in assignments_by_id
+                    ),
+                    None,
+                )
+                target = assignments_by_id.get(prior_task_id or "")
+                if target is None:
+                    target = next(
+                        (
+                            assignment
+                            for assignment in assignments
+                            if assignment.planned_start_time is not None
+                            and int(assignment.planned_start_time)
+                            >= int(action.planned_end_time)
+                        ),
+                        None,
+                    )
+                if target is None and sequence:
+                    fallback_index = min(action_index, len(sequence) - 1)
+                    target = assignments_by_id.get(sequence[fallback_index])
+                if target is None:
+                    orphaned += 1
+                    continue
+                by_task.setdefault(target.task_id, []).append(action)
+                retained.append(action)
+                bindings.setdefault(schedule.robot_id, []).append(
+                    {
+                        "action_index": len(retained) - 1,
+                        "task_id": target.task_id,
+                        "binding_source": (
+                            "preserved_mapping"
+                            if prior_task_id == target.task_id
+                            else "planned_time_boundary"
+                            if target.planned_start_time is not None
+                            else "robot_task_sequence"
+                        ),
+                    }
+                )
+            schedule.charging_actions = retained
+        return by_task, orphaned, bindings
+
+    def _stationary_reservation_horizon(
+        self,
+        plan: SchedulePlan,
+        robots: list[Robot],
+    ) -> int:
+        """Return a finite horizon covering every per-robot planning chain."""
+
+        maximum_charge_duration = max(
+            (
+                max(
+                    1,
+                    int(action.planned_end_time)
+                    - int(action.planned_start_time),
+                )
+                for schedule in plan.robot_schedules
+                for action in schedule.charging_actions
+            ),
+            default=0,
+        )
+        latest_scheduled = max(
+            [
+                self.start_time_floor,
+                *self.initial_robot_available_time.values(),
+                *[
+                    int(value)
+                    for assignment in plan.assignments
+                    for value in (
+                        assignment.planned_start_time,
+                        assignment.planned_end_time,
+                    )
+                    if value is not None
+                ],
+            ]
+        )
+        return max(
+            self.start_time_floor + self.max_time,
+            latest_scheduled + 2 * self.max_time + maximum_charge_duration,
+        )
+
+    @staticmethod
+    def _task_time_boundaries(
+        plan: SchedulePlan,
+        original_start_times: dict[str, int],
+    ) -> tuple[dict[str, int], dict[str, int]]:
+        """Return finite next-task and first-mobility schedule boundaries."""
+
+        assignments_by_robot: dict[str, list[ScheduleAssignment]] = {}
+        for assignment in plan.assignments:
+            assignments_by_robot.setdefault(assignment.robot_id, []).append(
+                assignment
+            )
+        next_start_by_task: dict[str, int] = {}
+        first_start_by_robot: dict[str, int] = {}
+        for robot_id, assignments in assignments_by_robot.items():
+            ordered = sorted(
+                assignments,
+                key=lambda assignment: (
+                    original_start_times.get(assignment.task_id, 0),
+                    assignment.task_id,
+                ),
+            )
+            if ordered:
+                first_start_by_robot[robot_id] = original_start_times.get(
+                    ordered[0].task_id,
+                    0,
+                )
+            for current, following in zip(ordered, ordered[1:]):
+                next_start_by_task[current.task_id] = original_start_times.get(
+                    following.task_id,
+                    0,
+                )
+        return next_start_by_task, first_start_by_robot
+
+    @staticmethod
+    def _release_stationary_hold(
+        reservation_table: ReservationTable,
+        stationary_holds: dict[str, tuple[Position, int, int]],
+        robot_id: str,
+        *,
+        release_from: int | None = None,
+    ) -> None:
+        hold = stationary_holds.pop(robot_id, None)
+        if hold is None:
+            return
+        position, hold_start, hold_end = hold
+        release_start = (
+            hold_start
+            if release_from is None
+            else max(hold_start, int(release_from))
+        )
+        reservation_table.release_stationary_interval(
+            robot_id,
+            position,
+            release_start,
+            hold_end,
+        )
+        if release_start > hold_start:
+            # The prefix remains a real, finite idle reservation.  It no longer
+            # needs mutable hold bookkeeping after the robot starts moving.
+            return
+
+    @staticmethod
+    def _set_stationary_hold(
+        reservation_table: ReservationTable,
+        stationary_holds: dict[str, tuple[Position, int, int]],
+        robot_id: str,
+        position: Position,
+        start_time: int,
+        end_time: int,
+    ) -> None:
+        existing = stationary_holds.pop(robot_id, None)
+        if existing is not None:
+            reservation_table.release_stationary_interval(
+                robot_id,
+                existing[0],
+                existing[1],
+                existing[2],
+            )
+        start = max(0, int(start_time))
+        end = int(end_time)
+        if start > end:
+            return
+        copied = deepcopy(position)
+        reservation_table.reserve_stationary_interval(
+            robot_id,
+            copied,
+            start,
+            end,
+        )
+        stationary_holds[robot_id] = (copied, start, end)
+
+    def _plan_charging_prefix(
+        self,
+        *,
+        robot: Robot,
+        action: ChargingAction,
+        reservation_table: ReservationTable,
+        available_time: int,
+        planned_plan: SchedulePlan,
+    ) -> list[PathStep]:
+        """Plan an executable approach and half-open charging dwell prefix."""
+
+        if action.charging_position is None:
+            raise PathPlanningError(
+                f"Charging action for {robot.robot_id} has no position"
+            )
+        target = action.charging_position
+        duration = max(
+            1,
+            int(action.planned_end_time) - int(action.planned_start_time),
+        )
+        old_end_time = int(action.planned_end_time)
+        candidate_start = max(
+            int(action.planned_start_time),
+            int(available_time),
+        )
+        moved_to_charger = robot.position != target
+        approach_buffer = 1 if moved_to_charger else 0
+
+        for _ in range(max(10, self.max_time * 4)):
+            if not _vertex_window_available(
+                reservation_table,
+                target,
+                candidate_start - approach_buffer,
+                candidate_start + duration,
+                robot.robot_id,
+            ):
+                candidate_start += 1
+                continue
+            goal_time = candidate_start - approach_buffer
+            wait_horizon = max(0, goal_time - int(available_time))
+            planner = TimeExpandedAStarPlanner(
+                self.warehouse_map,
+                reservation_table=reservation_table,
+                max_time=self.max_time + wait_horizon,
+                allow_wait=self.allow_wait,
+            )
+            approach = planner.plan_positions(
+                robot.robot_id,
+                robot.position,
+                target,
+                start_time=max(0, int(available_time)),
+                goal_not_before=goal_time,
+            )
+            arrival_time = approach[-1].t if approach else int(available_time)
+            required_start = arrival_time + approach_buffer
+            if required_start > candidate_start:
+                candidate_start = required_start
+                continue
+            charge_start = candidate_start
+            charge_end = charge_start + duration
+            if not _vertex_window_available(
+                reservation_table,
+                target,
+                arrival_time,
+                charge_end,
+                robot.robot_id,
+            ):
+                candidate_start += 1
+                continue
+
+            approach_distance = _movement_distance(approach)
+            declared_battery_before = float(action.battery_before)
+            arrival_battery = max(
+                -1.0,
+                declared_battery_before
+                - approach_distance * self.movement_energy_rate_per_edge,
+            )
+            action.battery_before = round(arrival_battery, 4)
+            adjustment = {
+                "robot_id": robot.robot_id,
+                "charging_position": target.model_dump(mode="json"),
+                "approach_distance": approach_distance,
+                "movement_energy_rate_per_edge": self.movement_energy_rate_per_edge,
+                "declared_battery_before": round(declared_battery_before, 4),
+                "arrival_battery_before": round(arrival_battery, 4),
+                "target_battery_after": round(float(action.battery_after), 4),
+                "energy_reachable": arrival_battery >= 0.0,
+            }
+            planned_plan.metrics.setdefault(
+                "charging_approach_energy_adjustments",
+                [],
+            ).append(adjustment)
+            if arrival_battery < 0.0:
+                raise PathPlanningError(
+                    f"Robot {robot.robot_id} cannot reach charger at "
+                    f"({target.x}, {target.y}); predicted arrival battery "
+                    f"{arrival_battery:.4f}."
+                )
+            action.planned_start_time = charge_start
+            action.planned_end_time = charge_end
+            _move_planned_charge_battery_point(
+                planned_plan,
+                robot.robot_id,
+                old_end_time,
+                charge_end,
+                action.battery_after,
+            )
+            approach_path = RobotPath(
+                robot_id=robot.robot_id,
+                path=approach,
+                distance=float(_movement_distance(approach)),
+                estimated_time=(
+                    approach[-1].t - approach[0].t if approach else 0
+                ),
+            )
+            reservation_table.reserve_path(approach_path)
+            for time_step in range(charge_start, charge_end):
+                reservation_table.reserve_vertex(
+                    robot.robot_id,
+                    target,
+                    time_step,
+                )
+            dwell = [
+                PathStep(t=time_step, position=deepcopy(target))
+                for time_step in range(arrival_time + 1, charge_end + 1)
+            ]
+            return _merge_steps(approach, dwell)
+
+        raise PathPlanningError(
+            f"No capacity-feasible charging slot for {robot.robot_id} at "
+            f"({target.x}, {target.y})"
+        )
+
     def _synchronize_global_schedule(self, plan: SchedulePlan) -> None:
         """Backfill task timing and per-robot routes after sequential MAPF."""
 
         if plan.plan_scope != "global":
             return
         assignments_by_task = {assignment.task_id: assignment for assignment in plan.assignments}
+        service_end_times = plan.metrics.get("task_service_end_times", {})
+        if not isinstance(service_end_times, dict):
+            service_end_times = {}
         for record in plan.task_records:
             assignment = assignments_by_task.get(record.task_id)
             if assignment is None:
@@ -130,7 +742,12 @@ class PrioritizedMAPFPlanner:
             record.assigned_robot = assignment.robot_id
             record.status = assignment.status
             record.planned_start_time = assignment.planned_start_time
-            record.planned_end_time = assignment.planned_end_time
+            record.planned_end_time = int(
+                service_end_times.get(
+                    record.task_id,
+                    assignment.planned_end_time,
+                )
+            ) if assignment.planned_end_time is not None else None
 
         assignments_by_robot: dict[str, list[ScheduleAssignment]] = {}
         for assignment in plan.assignments:
@@ -175,3 +792,147 @@ class PrioritizedMAPFPlanner:
                 assignment.task_id,
             ),
         )
+
+
+def _terminal_parking_positions(
+    warehouse_map: WarehouseMap,
+    robots: list[Robot],
+    tasks: list[Task],
+) -> dict[str, Position]:
+    """Assign deterministic non-resource staging cells for terminal egress.
+
+    A robot cannot disappear after delivery, but leaving it indefinitely on a
+    shared workstation or delivery point also makes later service physically
+    impossible.  Boundary staging cells keep this lifecycle explicit without
+    inventing capacity at operational resources.
+    """
+
+    forbidden = {
+        (position.x, position.y)
+        for position in (
+            list(warehouse_map.obstacles)
+            + list(warehouse_map.workstations)
+            + list(warehouse_map.delivery_points)
+            + list(warehouse_map.charging_zones)
+            + list(warehouse_map.congestion_zones)
+            + [cell for aisle in warehouse_map.narrow_aisles for cell in aisle]
+            + [task.pickup_location for task in tasks]
+            + [task.delivery_location for task in tasks]
+            + [robot.position for robot in robots]
+        )
+    }
+    candidates = [
+        Position(x=x, y=y)
+        for y in range(int(warehouse_map.height))
+        for x in range(int(warehouse_map.width))
+        if (x, y) not in forbidden
+    ]
+    selected: set[tuple[int, int]] = set()
+    result: dict[str, Position] = {}
+    for robot in sorted(robots, key=lambda item: item.robot_id):
+        available = [
+            position
+            for position in candidates
+            if (position.x, position.y) not in selected
+        ]
+        if available:
+            target = min(
+                available,
+                key=lambda position: (
+                    0
+                    if position.x in {0, int(warehouse_map.width) - 1}
+                    or position.y in {0, int(warehouse_map.height) - 1}
+                    else 1,
+                    abs(position.x - robot.position.x)
+                    + abs(position.y - robot.position.y),
+                    position.y,
+                    position.x,
+                ),
+            )
+        else:
+            # Degenerate maps may have no dedicated staging cell.  Retaining
+            # the real initial position is safer than releasing occupancy.
+            target = deepcopy(robot.position)
+        selected.add((target.x, target.y))
+        result[robot.robot_id] = deepcopy(target)
+    return result
+
+
+def _merge_steps(
+    left: list[PathStep],
+    right: list[PathStep],
+) -> list[PathStep]:
+    """Merge two continuous path segments without duplicate time samples."""
+
+    merged = [deepcopy(step) for step in left]
+    for step in right:
+        if merged and step.t == merged[-1].t:
+            if step.position != merged[-1].position:
+                raise PathPlanningError(
+                    "Path segments disagree at the same time step: "
+                    f"t={step.t}, left={merged[-1].position}, "
+                    f"right={step.position}."
+                )
+            continue
+        if merged and step.t < merged[-1].t:
+            raise PathPlanningError(
+                "Path segments are not time ordered: "
+                f"{step.t} follows {merged[-1].t}."
+            )
+        merged.append(deepcopy(step))
+    return merged
+
+
+def _movement_distance(steps: list[PathStep]) -> int:
+    """Count physical grid edges while excluding explicit wait samples."""
+
+    return sum(
+        abs(int(current.position.x) - int(previous.position.x))
+        + abs(int(current.position.y) - int(previous.position.y))
+        for previous, current in zip(steps, steps[1:])
+    )
+
+
+def _vertex_window_available(
+    reservation_table: ReservationTable,
+    position: Position,
+    start_time: int,
+    end_time: int,
+    robot_id: str,
+) -> bool:
+    """Return whether ``[start_time, end_time)`` has resource capacity."""
+
+    return all(
+        not reservation_table.is_vertex_reserved(
+            position,
+            time_step,
+            ignore_robot_id=robot_id,
+        )
+        for time_step in range(max(0, int(start_time)), max(0, int(end_time)))
+    )
+
+
+def _move_planned_charge_battery_point(
+    plan: SchedulePlan,
+    robot_id: str,
+    old_end_time: int,
+    new_end_time: int,
+    battery_after: float,
+) -> None:
+    """Keep the charging action and its battery evidence on the same time."""
+
+    schedule = next(
+        (item for item in plan.robot_schedules if item.robot_id == robot_id),
+        None,
+    )
+    if schedule is None:
+        return
+    matching_points = [
+        point
+        for point in schedule.battery_curve
+        if point.source == "planned_charge"
+        and int(point.time_step) == int(old_end_time)
+        and abs(float(point.battery) - float(battery_after)) < 1e-6
+    ]
+    if matching_points:
+        matching_points[0].time_step = int(new_end_time)

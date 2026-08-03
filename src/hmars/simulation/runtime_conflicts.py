@@ -28,6 +28,7 @@ class RuntimeConflictReport:
 
     runtime_collision_events: int
     edge_swap_events: int
+    runtime_narrow_aisle_capacity_events: int
     shared_resource_waits: int
     congestion_exposure_samples: int
     proximity_warnings: int
@@ -36,6 +37,7 @@ class RuntimeConflictReport:
     shared_resource_co_location_samples: int
     shared_resource_capacity_overflow_samples: int
     shared_resource_wait_samples: int
+    narrow_aisle_capacity_samples: int
     proximity_warning_samples: int
     robot_time_samples: int
     active_robot_time_samples: int
@@ -44,7 +46,7 @@ class RuntimeConflictReport:
     proximity_warning_per_robot_time: float
     collision_count: int
     collision_count_deprecated: bool = True
-    metric_version: str = "runtime_conflicts_v2"
+    metric_version: str = "runtime_conflicts_v3"
     plan_ids: list[str] = field(default_factory=list)
     event_details: list[dict[str, Any]] = field(default_factory=list)
 
@@ -78,6 +80,7 @@ class RuntimeConflictAnalyzer:
             "charger": max(1, int(charger_capacity)),
         }
         self.resource_cells = self._resource_cells()
+        self.narrow_aisle_resources = self._narrow_aisle_resources()
         self.congestion_cells = {
             _position_key(position)
             for position in (warehouse_map.congestion_zones if warehouse_map is not None else [])
@@ -89,6 +92,7 @@ class RuntimeConflictAnalyzer:
         ordered_frames = sorted(frames, key=lambda frame: frame.time_step)
         vertex_samples: list[dict[str, Any]] = []
         edge_samples: list[dict[str, Any]] = []
+        narrow_aisle_samples: list[dict[str, Any]] = []
         wait_samples: list[dict[str, Any]] = []
         proximity_samples: list[dict[str, Any]] = []
         legacy_samples: list[dict[str, Any]] = []
@@ -160,6 +164,51 @@ class RuntimeConflictAnalyzer:
                             )
                         )
 
+            for aisle in self.narrow_aisle_resources:
+                aisle_occupants = sorted(
+                    (
+                        robot
+                        for location, robots in occupancy.items()
+                        if location in aisle["cells"]
+                        for robot in robots
+                    ),
+                    key=lambda robot: robot.robot_id,
+                )
+                unique_occupants = {
+                    robot.robot_id: robot
+                    for robot in aisle_occupants
+                }
+                if len(unique_occupants) <= int(aisle["capacity"]):
+                    continue
+                occupied_positions = sorted(
+                    {
+                        _position_key(robot.position)
+                        for robot in unique_occupants.values()
+                    }
+                )
+                representative = occupied_positions[0]
+                narrow_aisle_samples.append(
+                    _sample(
+                        event_type="runtime_narrow_aisle_capacity",
+                        robot_ids=tuple(sorted(unique_occupants)),
+                        location=representative,
+                        location_key=str(aisle["aisle_id"]),
+                        time_step=frame.time_step,
+                        plan_id=frame.plan_id,
+                        source="observed_logical_capacity",
+                        metadata={
+                            "aisle_id": aisle["aisle_id"],
+                            "aisle_index": aisle["aisle_index"],
+                            "capacity": aisle["capacity"],
+                            "observed_occupancy": len(unique_occupants),
+                            "occupied_positions": [
+                                _position_dict(position)
+                                for position in occupied_positions
+                            ],
+                        },
+                    )
+                )
+
             active_robots = sorted(
                 (robot for robot in frame.robot_states if _is_active(robot)),
                 key=lambda robot: robot.robot_id,
@@ -203,18 +252,24 @@ class RuntimeConflictAnalyzer:
 
         vertex_events = _merge_continuous_samples(vertex_samples)
         edge_events = _merge_continuous_samples(edge_samples)
+        narrow_aisle_events = _merge_continuous_samples(narrow_aisle_samples)
         wait_events = _merge_continuous_samples(wait_samples)
         proximity_events = _merge_continuous_samples(proximity_samples)
         legacy_intervals = _merge_continuous_samples(legacy_samples)
         duplicate_samples = max(0, len(legacy_samples) - len(legacy_intervals))
         unsafe_event_count = len(vertex_events) + len(edge_events)
         event_details = sorted(
-            vertex_events + edge_events + wait_events + proximity_events,
+            vertex_events
+            + edge_events
+            + narrow_aisle_events
+            + wait_events
+            + proximity_events,
             key=lambda item: (int(item["start_time"]), str(item["event_type"]), str(item["event_id"])),
         )
         return RuntimeConflictReport(
             runtime_collision_events=len(vertex_events),
             edge_swap_events=len(edge_events),
+            runtime_narrow_aisle_capacity_events=len(narrow_aisle_events),
             shared_resource_waits=len(wait_events),
             congestion_exposure_samples=congestion_exposure_samples,
             proximity_warnings=len(proximity_events),
@@ -223,6 +278,7 @@ class RuntimeConflictAnalyzer:
             shared_resource_co_location_samples=shared_co_location_samples,
             shared_resource_capacity_overflow_samples=shared_overflow_samples,
             shared_resource_wait_samples=shared_wait_samples,
+            narrow_aisle_capacity_samples=len(narrow_aisle_samples),
             proximity_warning_samples=len(proximity_samples),
             robot_time_samples=robot_time_samples,
             active_robot_time_samples=active_robot_time_samples,
@@ -312,6 +368,43 @@ class RuntimeConflictAnalyzer:
                 "capacity": self._capacity("charger", key),
             }
         return cells
+
+    def _narrow_aisle_resources(self) -> list[dict[str, Any]]:
+        """Return logical aisle groups with explicit, positive capacities."""
+
+        if self.warehouse_map is None:
+            return []
+        raw_capacities = self.warehouse_map.metadata.get(
+            "narrow_aisle_capacities",
+            {},
+        )
+        if not isinstance(raw_capacities, dict):
+            raw_capacities = {}
+        resources: list[dict[str, Any]] = []
+        for index, positions in enumerate(self.warehouse_map.narrow_aisles):
+            raw_capacity = raw_capacities.get(
+                str(index),
+                raw_capacities.get(
+                    f"aisle_{index}",
+                    raw_capacities.get("default", 1),
+                ),
+            )
+            try:
+                capacity = max(1, int(raw_capacity))
+            except (TypeError, ValueError):
+                capacity = 1
+            resources.append(
+                {
+                    "aisle_id": f"narrow_aisle_{index}",
+                    "aisle_index": index,
+                    "capacity": capacity,
+                    "cells": {
+                        _position_key(position)
+                        for position in positions
+                    },
+                }
+            )
+        return resources
 
     def _capacity(self, resource_type: str, location: tuple[int, int]) -> int:
         default = self.default_capacities[resource_type]
@@ -412,19 +505,14 @@ def _is_active(robot: RuntimeRobotState) -> bool:
 
 
 def _is_released_terminal(robot: RuntimeRobotState, time_step: int) -> bool:
-    """Return whether a completed robot has released its terminal resource."""
+    """Return whether evidence explicitly proves physical map departure."""
 
     metadata = robot.metadata if isinstance(robot.metadata, dict) else {}
-    release_time = metadata.get("terminal_resource_release_time")
-    if release_time is None:
-        return False
-    try:
-        return (
-            not _is_active(robot)
-            and int(time_step) > int(release_time)
-        )
-    except (TypeError, ValueError):
-        return False
+    return bool(
+        metadata.get("occupancy_released") is True
+        and metadata.get("lifecycle_state")
+        in {"off_map", "parked_outside_shared_space"}
+    )
 
 
 def _normalized_rate(numerator: int, denominator: int) -> float:

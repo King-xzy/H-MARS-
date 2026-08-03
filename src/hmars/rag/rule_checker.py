@@ -49,7 +49,6 @@ class RuleChecker:
         violations.extend(self.check_narrow_aisle_conflict(plan, retrieved_rules))
         violations.extend(self.check_charging_priority(plan, retrieved_rules))
         violations.extend(self.check_congestion_penalty(plan, retrieved_rules))
-        violations.extend(self.check_replan_required_events(plan, retrieved_rules))
         return self._build_result(plan, retrieved_rules, violations)
 
     def check_fault_robot_assignment(self, plan: SchedulePlan, assignment: ScheduleAssignment, robot: Robot, rules: list[RetrievedRule]) -> list[RuleViolation]:
@@ -144,6 +143,21 @@ class RuleChecker:
         )
         if schedule is None or assignment.planned_start_time is None:
             return float(robot.battery)
+        embedded_actions = [
+            action
+            for action in schedule.charging_actions
+            if assignment.planned_end_time is not None
+            and int(assignment.planned_start_time)
+            <= int(action.planned_end_time)
+            <= int(assignment.planned_end_time)
+        ]
+        if embedded_actions:
+            return float(
+                max(
+                    embedded_actions,
+                    key=lambda action: action.planned_end_time,
+                ).battery_after
+            )
         points = [
             point
             for point in schedule.battery_curve
@@ -233,19 +247,15 @@ class RuleChecker:
         return []
 
     def check_replan_required_events(self, plan: SchedulePlan, rules: list[RetrievedRule]) -> list[RuleViolation]:
-        next_step = str(plan.metrics.get("recommended_next_step", ""))
-        if next_step in {"replan_required", "manual_review"}:
-            return [
-                self._violation(
-                    plan,
-                    "replanning",
-                    rules,
-                    "critical" if next_step == "replan_required" else "high",
-                    "replan_required" if next_step == "replan_required" else "manual_review",
-                    f"Plan recommended_next_step is {next_step}; rule layer requires follow-up.",
-                    evidence={"recommended_next_step": next_step},
-                )
-            ]
+        """Do not turn a derived planner recommendation into a rule breach.
+
+        ``recommended_next_step`` is an action selected from already observed
+        evidence.  Feeding it back as a new critical violation creates a
+        circular duplicate and can make an otherwise feasible plan fail hard
+        validation.  Actual event-trigger rules and structural violations are
+        checked at their authoritative sources instead.
+        """
+
         return []
 
     def _build_result(self, plan: SchedulePlan, rules: list[RetrievedRule], violations: list[RuleViolation]) -> RuleCheckResult:

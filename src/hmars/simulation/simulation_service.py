@@ -90,6 +90,12 @@ class SimulationService:
                 max_scope_expansions=self.config.max_scope_expansions,
                 enable_global_fallback=self.config.enable_global_fallback,
                 terminal_dwell_steps=self.config.terminal_dwell_steps,
+                movement_energy_rate_per_edge=(
+                    self.config.battery_consumption_per_step
+                ),
+                idle_energy_rate_per_step=(
+                    self.config.idle_battery_consumption_per_step
+                ),
             )
         )
         current_plan = plan
@@ -171,6 +177,14 @@ class SimulationService:
                 exposure["injection_metadata"] = dict(result.metadata)
                 trigger = handler.should_trigger_replan(event, result)
                 if trigger:
+                    # ``engine.step(time_step)`` has already consumed the
+                    # current tick.  A replacement plan can first execute on
+                    # the next tick; retain the event time separately.
+                    trigger.metadata = dict(trigger.metadata)
+                    trigger.metadata["event_time_step"] = int(time_step)
+                    trigger.metadata["execution_start_time"] = int(
+                        time_step + 1
+                    )
                     exposure["replan_triggered"] = True
                     exposure["replan_trigger_id"] = trigger.trigger_id
                     triggers.append(trigger)
@@ -197,6 +211,9 @@ class SimulationService:
                             )
                         replan_result.metadata["execution_plan_applied"] = applied
                         replan_result.metadata["time_step"] = time_step
+                        replan_result.metadata["execution_start_time"] = int(
+                            trigger.metadata["execution_start_time"]
+                        )
                         replans.append(replan_result)
                         exposure["replan_result_id"] = replan_result.replan_id
                         exposure["replan_success"] = bool(replan_result.success)
@@ -239,6 +256,7 @@ class SimulationService:
             if (
                 runtime_store.tasks
                 and all(task.status == TaskStatus.COMPLETED for task in runtime_store.tasks.values())
+                and not _post_service_motion_pending(current_plan, time_step)
                 and (
                     self.config.ignore_future_events
                     or not injector.has_pending_events()
@@ -276,6 +294,12 @@ class SimulationService:
             {
                 "runtime_collision_events": conflict_payload["runtime_collision_events"],
                 "edge_swap_events": conflict_payload["edge_swap_events"],
+                "runtime_narrow_aisle_capacity_events": conflict_payload[
+                    "runtime_narrow_aisle_capacity_events"
+                ],
+                "narrow_aisle_capacity_samples": conflict_payload[
+                    "narrow_aisle_capacity_samples"
+                ],
                 "shared_resource_waits": conflict_payload["shared_resource_waits"],
                 "congestion_exposure_samples": conflict_payload["congestion_exposure_samples"],
                 "proximity_warnings": conflict_payload["proximity_warnings"],
@@ -459,6 +483,29 @@ class SimulationService:
         if allow_default and registered_destinations:
             return deepcopy(registered_destinations[0])
         return None
+
+
+def _post_service_motion_pending(plan: SchedulePlan, current_time: int) -> bool:
+    """Return whether a completed delivery still has a reserved egress suffix."""
+
+    service_end_times = (
+        plan.metrics.get("task_service_end_times", {})
+        if isinstance(plan.metrics, dict)
+        else {}
+    )
+    if not isinstance(service_end_times, dict):
+        return False
+    for assignment in plan.assignments:
+        if assignment.path is None or not assignment.path.path:
+            continue
+        try:
+            service_end = int(service_end_times.get(assignment.task_id))
+        except (TypeError, ValueError):
+            continue
+        path_end = int(assignment.path.path[-1].t)
+        if service_end <= int(current_time) < path_end:
+            return True
+    return False
 
 
 def derive_simulation_end_time(

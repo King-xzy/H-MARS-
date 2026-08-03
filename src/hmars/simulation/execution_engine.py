@@ -38,6 +38,20 @@ class ExecutionEngine:
             runtime_store,
             notes,
         )
+        pre_service_robots = self._execute_pre_service_paths(
+            time_step,
+            plan,
+            runtime_store,
+            charging_robots,
+            notes,
+        )
+        post_service_robots = self._execute_post_service_paths(
+            time_step,
+            plan,
+            runtime_store,
+            charging_robots,
+            notes,
+        )
         active_by_robot: dict[str, list[str]] = {}
         for assignment in plan.assignments:
             task = runtime_store.get_task(assignment.task_id)
@@ -45,7 +59,7 @@ class ExecutionEngine:
                 assignment.path is None
                 or task is None
                 or task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}
-                or time_step < _task_release_time(task, assignment.planned_start_time)
+                or time_step < _task_service_time(plan, assignment, task)
             ):
                 continue
             if any(path_step.t == time_step for path_step in assignment.path.path):
@@ -66,7 +80,9 @@ class ExecutionEngine:
                 f"simultaneous assignments {task_ids}."
             )
 
-        energized_robots: set[str] = set(charging_robots)
+        energized_robots: set[str] = (
+            set(charging_robots) | pre_service_robots | post_service_robots
+        )
         for assignment in plan.assignments:
             if assignment.robot_id in ambiguous_robots:
                 continue
@@ -77,7 +93,7 @@ class ExecutionEngine:
                 continue
             if task.status in {TaskStatus.COMPLETED, TaskStatus.FAILED}:
                 continue
-            release_time = _task_release_time(task, assignment.planned_start_time)
+            release_time = _task_service_time(plan, assignment, task)
             if time_step < release_time:
                 continue
             if assignment.robot_id in charging_robots:
@@ -140,24 +156,47 @@ class ExecutionEngine:
                 runtime_store.update_robot(robot)
                 runtime_store.update_task(task)
                 continue
-            if step_index >= len(path_steps) // 2:
+            if (
+                not task.pickup_done
+                and task.pickup_location is not None
+                and robot.position == task.pickup_location
+            ):
                 task.pickup_done = True
                 task.phase = "to_delivery"
                 robot.task_phase = "to_delivery"
                 robot.next_target = task.delivery_location
-            if step_index == len(path_steps) - 1:
+            service_end_time = _task_service_end_time(plan, assignment)
+            if (
+                time_step == service_end_time
+                and (
+                    task.delivery_location is None
+                    or robot.position == task.delivery_location
+                )
+            ):
                 task.delivery_done = True
                 task.status = TaskStatus.COMPLETED
                 task.phase = "completed"
                 task.finish_time = time_step
                 deadline = task.metadata.get("deadline") if isinstance(task.metadata, dict) else None
                 task.delay = max(0, time_step - int(deadline)) if deadline is not None else 0
-                robot.status = RobotStatus.IDLE
+                has_post_service_egress = any(
+                    int(step.t) > service_end_time for step in path_steps
+                )
+                robot.status = (
+                    RobotStatus.BUSY
+                    if has_post_service_egress
+                    else RobotStatus.IDLE
+                )
                 robot.current_task_id = None
-                robot.task_phase = "idle"
-                robot.next_target = None
-                robot.metadata["terminal_resource_release_time"] = (
-                    time_step + self.terminal_dwell_steps
+                robot.task_phase = (
+                    "post_service_egress"
+                    if has_post_service_egress
+                    else "idle"
+                )
+                robot.next_target = (
+                    path_steps[-1].position
+                    if has_post_service_egress
+                    else None
                 )
                 notes.append(f"Task {task.task_id} completed by robot {robot.robot_id}.")
             runtime_store.update_robot(robot)
@@ -171,6 +210,205 @@ class ExecutionEngine:
         )
         return notes
 
+    def _execute_post_service_paths(
+        self,
+        time_step: int,
+        plan: SchedulePlan,
+        runtime_store: RuntimeStateStore,
+        charging_robots: set[str],
+        notes: list[str],
+    ) -> set[str]:
+        """Execute an explicitly planned physical egress after delivery.
+
+        Task completion remains bound to the delivery sample, while the robot
+        body continues along the reserved suffix to its home/staging cell.
+        """
+
+        energized: set[str] = set()
+        for assignment in plan.assignments:
+            if assignment.path is None or assignment.robot_id in charging_robots:
+                continue
+            task = runtime_store.get_task(assignment.task_id)
+            robot = runtime_store.get_robot(assignment.robot_id)
+            if (
+                task is None
+                or robot is None
+                or task.status != TaskStatus.COMPLETED
+                or robot.status == RobotStatus.FAULT
+                or robot.blocked
+            ):
+                continue
+            service_end = _task_service_end_time(plan, assignment)
+            if time_step <= service_end:
+                continue
+            step_index = next(
+                (
+                    index
+                    for index, path_step in enumerate(assignment.path.path)
+                    if int(path_step.t) == int(time_step)
+                ),
+                None,
+            )
+            if step_index is None:
+                continue
+            next_position = assignment.path.path[step_index].position
+            movement_edges = abs(int(next_position.x) - int(robot.position.x)) + abs(
+                int(next_position.y) - int(robot.position.y)
+            )
+            if movement_edges > 1:
+                robot.status = RobotStatus.FAULT
+                robot.blocked = True
+                robot.fault_reason = "post_service_path_discontinuity"
+                notes.append(
+                    f"Robot {robot.robot_id} post-service egress was discontinuous at t={time_step}."
+                )
+                runtime_store.update_robot(robot)
+                continue
+            robot.position = next_position
+            robot.current_path_index = step_index
+            robot.current_task_id = None
+            robot.completed_path_steps += movement_edges
+            if movement_edges:
+                consumed = movement_edges * self.battery_consumption_per_step
+                robot.movement_energy_consumed = round(
+                    robot.movement_energy_consumed + consumed,
+                    6,
+                )
+                robot.battery = max(-1.0, float(robot.battery) - consumed)
+                energized.add(robot.robot_id)
+            else:
+                robot.completed_wait_steps += 1
+            if robot.battery < 0:
+                robot.status = RobotStatus.FAULT
+                robot.blocked = True
+                robot.fault_reason = "battery_depleted_during_post_service_egress"
+                robot.task_phase = "fault"
+                notes.append(
+                    f"Robot {robot.robot_id} depleted its battery during post-service egress."
+                )
+            elif step_index == len(assignment.path.path) - 1:
+                robot.status = RobotStatus.IDLE
+                robot.task_phase = "idle"
+                robot.next_target = None
+                notes.append(
+                    f"Robot {robot.robot_id} completed post-service egress at t={time_step}."
+                )
+            else:
+                robot.status = RobotStatus.BUSY
+                robot.task_phase = "post_service_egress"
+                robot.next_target = assignment.path.path[-1].position
+            runtime_store.update_robot(robot)
+        return energized
+
+    def _execute_pre_service_paths(
+        self,
+        time_step: int,
+        plan: SchedulePlan,
+        runtime_store: RuntimeStateStore,
+        charging_robots: set[str],
+        notes: list[str],
+    ) -> set[str]:
+        """Execute a charging approach without releasing its future task.
+
+        MAPF embeds the approach and charging dwell in the following
+        assignment path so traffic validation sees one continuous trajectory.
+        The transport task itself must nevertheless remain pending until its
+        release boundary.  This method executes only samples before that
+        boundary and never updates pickup, delivery, or task start state.
+        """
+
+        charging_bound_tasks = _charging_bound_task_ids(plan)
+        candidates: dict[str, list[tuple[object, object, object]]] = {}
+        for assignment in plan.assignments:
+            task = runtime_store.get_task(assignment.task_id)
+            if (
+                assignment.path is None
+                or task is None
+                or assignment.task_id not in charging_bound_tasks
+            ):
+                continue
+            release_time = _task_service_time(plan, assignment, task)
+            if time_step >= release_time:
+                continue
+            step = next(
+                (
+                    path_step
+                    for path_step in assignment.path.path
+                    if path_step.t == time_step
+                ),
+                None,
+            )
+            if step is not None:
+                candidates.setdefault(assignment.robot_id, []).append(
+                    (assignment, task, step)
+                )
+
+        energized: set[str] = set()
+        for robot_id, entries in sorted(candidates.items()):
+            if robot_id in charging_robots:
+                continue
+            if len(entries) != 1:
+                notes.append(
+                    f"Rejected ambiguous pre-service movement for robot "
+                    f"{robot_id} at t={time_step}."
+                )
+                continue
+            assignment, task, path_step = entries[0]
+            robot = runtime_store.get_robot(robot_id)
+            if robot is None or robot.status == RobotStatus.FAULT or robot.blocked:
+                continue
+            movement_edges = abs(
+                int(path_step.position.x) - int(robot.position.x)
+            ) + abs(int(path_step.position.y) - int(robot.position.y))
+            if movement_edges > 1:
+                robot.metadata.setdefault(
+                    "pre_service_path_discontinuities",
+                    [],
+                ).append(
+                    {
+                        "time_step": time_step,
+                        "task_id": assignment.task_id,
+                        "from": robot.position.model_dump(mode="json"),
+                        "to": path_step.position.model_dump(mode="json"),
+                    }
+                )
+                runtime_store.update_robot(robot)
+                notes.append(
+                    f"Rejected discontinuous pre-service movement for robot "
+                    f"{robot_id} at t={time_step}."
+                )
+                continue
+            robot.position = path_step.position
+            if movement_edges:
+                consumed = movement_edges * self.battery_consumption_per_step
+                robot.completed_path_steps += movement_edges
+                robot.movement_energy_consumed = round(
+                    robot.movement_energy_consumed + consumed,
+                    6,
+                )
+                robot.battery = max(-1.0, float(robot.battery) - consumed)
+                energized.add(robot_id)
+            else:
+                robot.completed_wait_steps += 1
+            robot.current_task_id = None
+            robot.status = RobotStatus.BUSY
+            robot.task_phase = "pre_service_charging_approach"
+            robot.next_target = _next_charging_target(plan, robot_id, time_step)
+            robot.metadata.pop("terminal_resource_release_time", None)
+            if robot.battery < 0:
+                robot.status = RobotStatus.FAULT
+                robot.blocked = True
+                robot.fault_reason = "battery_depleted_before_task_release"
+                task.status = TaskStatus.FAILED
+                task.phase = "failed"
+                notes.append(
+                    f"Robot {robot_id} battery depleted during pre-service "
+                    f"charging approach; task {assignment.task_id} failed."
+                )
+                runtime_store.update_task(task)
+            runtime_store.update_robot(robot)
+        return energized
+
     def _execute_charging_actions(
         self,
         time_step: int,
@@ -181,9 +419,14 @@ class ExecutionEngine:
         """Execute active charging intervals against registered capacity."""
 
         active: list[tuple[str, str, ChargingAction]] = []
+        declared_actions: dict[str, ChargingAction] = {}
         for schedule in plan.robot_schedules:
             for index, action in enumerate(schedule.charging_actions):
-                action_id = _charging_action_id(plan.plan_id, schedule.robot_id, index, action)
+                action_id = _charging_action_id(
+                    schedule.robot_id,
+                    action,
+                )
+                declared_actions[action_id] = action
                 if int(action.planned_start_time) <= time_step < int(action.planned_end_time):
                     active.append((schedule.robot_id, action_id, action))
 
@@ -204,13 +447,43 @@ class ExecutionEngine:
                 else {}
             )
             if isinstance(outcomes, dict):
-                for outcome in outcomes.values():
+                for action_id, outcome in outcomes.items():
                     if (
                         isinstance(outcome, dict)
                         and outcome.get("status") == "pending"
                         and int(outcome.get("planned_end_time", time_step + 1)) <= time_step
                     ):
                         outcome["status"] = "unserved"
+                    if (
+                        isinstance(outcome, dict)
+                        and outcome.get("status") == "executed"
+                        and int(outcome.get("planned_end_time", time_step + 1))
+                        <= time_step
+                        and "completion_delta" not in outcome
+                    ):
+                        action = declared_actions.get(str(action_id))
+                        declared_after = (
+                            float(action.battery_after)
+                            if action is not None
+                            else float(robot.battery)
+                        )
+                        delta = round(declared_after - float(robot.battery), 6)
+                        outcome["observed_battery_after"] = round(
+                            float(robot.battery),
+                            6,
+                        )
+                        outcome["declared_battery_after"] = round(
+                            declared_after,
+                            6,
+                        )
+                        outcome["completion_delta"] = delta
+                        if abs(delta) > 1e-6:
+                            outcome["status"] = (
+                                "executed_with_energy_shortfall"
+                            )
+                            outcome["reason"] = (
+                                "observed_battery_below_declared_target"
+                            )
 
         charging_robots: set[str] = set()
         for robot_id, action_id, action in sorted(
@@ -342,13 +615,111 @@ def _task_release_time(task: Any, planned_start_time: int | None) -> int:
     return max(values)
 
 
-def _charging_action_id(
-    plan_id: str,
+def _task_service_time(
+    plan: SchedulePlan,
+    assignment: Any,
+    task: Any,
+) -> int:
+    """Return the transport-service boundary after any charging prefix."""
+
+    values = [_task_release_time(task, assignment.planned_start_time)]
+    mapping = (
+        plan.metrics.get("task_service_start_times", {})
+        if isinstance(plan.metrics, dict)
+        else {}
+    )
+    if isinstance(mapping, dict):
+        try:
+            if mapping.get(assignment.task_id) is not None:
+                values.append(int(mapping[assignment.task_id]))
+        except (TypeError, ValueError):
+            pass
+    return max(values)
+
+
+def _task_service_end_time(plan: SchedulePlan, assignment: Any) -> int:
+    """Return the delivery-completion tick before any physical egress suffix."""
+
+    mapping = (
+        plan.metrics.get("task_service_end_times", {})
+        if isinstance(plan.metrics, dict)
+        else {}
+    )
+    if isinstance(mapping, dict):
+        try:
+            value = mapping.get(assignment.task_id)
+            if value is not None:
+                return int(value)
+        except (TypeError, ValueError):
+            pass
+    if assignment.planned_end_time is not None:
+        return int(assignment.planned_end_time)
+    if assignment.path is not None and assignment.path.path:
+        return int(assignment.path.path[-1].t)
+    return int(assignment.planned_start_time or 0)
+
+
+def _next_charging_target(
+    plan: SchedulePlan,
     robot_id: str,
-    index: int,
+    time_step: int,
+) -> Any:
+    """Return the next declared charger position for UI/runtime evidence."""
+
+    schedule = next(
+        (item for item in plan.robot_schedules if item.robot_id == robot_id),
+        None,
+    )
+    if schedule is None:
+        return None
+    action = next(
+        (
+            item
+            for item in sorted(
+                schedule.charging_actions,
+                key=lambda value: (
+                    int(value.planned_start_time),
+                    int(value.planned_end_time),
+                ),
+            )
+            if int(item.planned_end_time) >= int(time_step)
+            and item.charging_position is not None
+        ),
+        None,
+    )
+    return action.charging_position if action is not None else None
+
+
+def _charging_bound_task_ids(plan: SchedulePlan) -> set[str]:
+    """Return tasks explicitly bound to a planned charging prefix."""
+
+    payload = (
+        plan.metrics.get("charging_action_task_bindings", {})
+        if isinstance(plan.metrics, dict)
+        else {}
+    )
+    if not isinstance(payload, dict):
+        return set()
+    return {
+        str(row.get("task_id"))
+        for rows in payload.values()
+        if isinstance(rows, list)
+        for row in rows
+        if isinstance(row, dict) and row.get("task_id") is not None
+    }
+
+
+def _charging_action_id(
+    robot_id: str,
     action: ChargingAction,
 ) -> str:
+    """Return a plan-version-independent identity for one physical action."""
+
+    position = action.charging_position
     return (
-        f"{plan_id}:charge:{robot_id}:{index}:"
-        f"{int(action.planned_start_time)}-{int(action.planned_end_time)}"
+        f"charge:{robot_id}:"
+        f"{int(action.planned_start_time)}-{int(action.planned_end_time)}:"
+        f"{int(position.x) if position is not None else 'na'},"
+        f"{int(position.y) if position is not None else 'na'}:"
+        f"{float(action.battery_before):.4f}-{float(action.battery_after):.4f}"
     )

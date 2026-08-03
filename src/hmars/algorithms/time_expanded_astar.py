@@ -36,6 +36,9 @@ class TimeExpandedAStarPlanner:
         start: Position,
         goal: Position,
         start_time: int = 0,
+        goal_not_before: int | None = None,
+        goal_hold_until: int | None = None,
+        goal_hold_steps: int = 0,
     ) -> list[PathStep]:
         """Plan PathStep objects from start to goal in time-expanded space."""
 
@@ -52,7 +55,20 @@ class TimeExpandedAStarPlanner:
         while open_heap:
             _, cost, current = heapq.heappop(open_heap)
             x, y, t = current
-            if (x, y) == goal_xy:
+            if (
+                (x, y) == goal_xy
+                and (
+                    goal_not_before is None
+                    or t >= int(goal_not_before)
+                )
+                and self._goal_hold_available(
+                    robot_id,
+                    goal,
+                    t,
+                    goal_hold_until=goal_hold_until,
+                    goal_hold_steps=goal_hold_steps,
+                )
+            ):
                 return self._reconstruct_steps(came_from, current)
             if t >= planning_deadline:
                 continue
@@ -79,12 +95,27 @@ class TimeExpandedAStarPlanner:
             f"No time-expanded path found for {robot_id} from {(start.x, start.y)} to {goal_xy}"
         )
 
-    def plan_task_path(self, robot: Robot, task: Task, start_time: int = 0) -> RobotPath:
+    def plan_task_path(
+        self,
+        robot: Robot,
+        task: Task,
+        start_time: int = 0,
+        *,
+        goal_hold_until: int | None = None,
+        goal_hold_steps: int = 0,
+    ) -> RobotPath:
         """Plan robot to pickup and then pickup to delivery with continuous time."""
 
         first_leg = self.plan_positions(robot.robot_id, robot.position, task.pickup_location, start_time)
         second_start = first_leg[-1].t
-        second_leg = self.plan_positions(robot.robot_id, task.pickup_location, task.delivery_location, second_start)
+        second_leg = self.plan_positions(
+            robot.robot_id,
+            task.pickup_location,
+            task.delivery_location,
+            second_start,
+            goal_hold_until=goal_hold_until,
+            goal_hold_steps=goal_hold_steps,
+        )
         steps = first_leg + second_leg[1:]
         return RobotPath(
             robot_id=robot.robot_id,
@@ -92,6 +123,32 @@ class TimeExpandedAStarPlanner:
             distance=max(0, len(steps) - 1),
             estimated_time=max(0, steps[-1].t - steps[0].t) if steps else 0,
             congestion_risk=self.static_planner._calculate_congestion_risk([step.position for step in steps]),
+        )
+
+    def _goal_hold_available(
+        self,
+        robot_id: str,
+        goal: Position,
+        arrival_time: int,
+        *,
+        goal_hold_until: int | None,
+        goal_hold_steps: int,
+    ) -> bool:
+        """Require a safe finite dwell after arrival before accepting a goal."""
+
+        hold_end = max(
+            int(arrival_time) + max(0, int(goal_hold_steps)),
+            int(goal_hold_until)
+            if goal_hold_until is not None
+            else int(arrival_time),
+        )
+        return all(
+            not self.reservation_table.is_vertex_reserved(
+                goal,
+                time_step,
+                ignore_robot_id=robot_id,
+            )
+            for time_step in range(int(arrival_time) + 1, hold_end + 1)
         )
 
     def _neighbors(self, key: tuple[int, int]) -> list[tuple[int, int]]:

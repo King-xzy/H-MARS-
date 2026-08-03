@@ -57,3 +57,21 @@ def test_rule_checker_detects_fault_battery_and_narrow_aisle() -> None:
     assert result.critical_violation_count >= 1
     assert 0 <= result.compliance_score <= 1
     assert any(violation.rule_type == "traffic" for violation in result.violations)
+
+
+def test_replan_recommendation_is_not_duplicated_as_a_critical_rule() -> None:
+    state = WarehouseRepository("data/sample").load_state()
+    plan = SchedulePlan(
+        plan_id="derived-recommendation",
+        strategy_name="test",
+        assignments=[],
+        metrics={"recommended_next_step": "replan_required"},
+    )
+
+    result = RuleChecker().check_plan(plan, state, [], [])
+
+    assert result.critical_violation_count == 0
+    assert all(
+        violation.rule_type != "replanning"
+        for violation in result.violations
+    )

@@ -79,6 +79,19 @@ class SimulationMetricsCalculator:
             "idle_robot_count": sum(1 for robot in robot_states if robot.status == RobotStatus.IDLE),
             "active_robot_count": sum(1 for robot in robot_states if robot.status == RobotStatus.BUSY),
             "deadline_delay": deadline_metrics["total_lateness"],
+            "execution_on_time_rate": deadline_metrics[
+                "execution_on_time_rate"
+            ],
+            "deadline_utility": deadline_metrics["deadline_utility"],
+            "execution_deadline_utility": deadline_metrics[
+                "deadline_utility"
+            ],
+            "average_lateness_all_tasks": deadline_metrics[
+                "average_lateness_all_tasks"
+            ],
+            "average_lateness_late_tasks": deadline_metrics[
+                "average_lateness_late_tasks"
+            ],
             "robots_below_warning_threshold": energy_metrics["robots_below_warning_threshold"],
             "robots_below_critical_threshold": energy_metrics["robots_below_critical_threshold"],
             "energy_failure_count": energy_metrics["energy_failure_count"],
@@ -141,6 +154,8 @@ class SimulationMetricsCalculator:
         current_time: int,
     ) -> dict[str, Any]:
         lateness_values = []
+        deadline_utility_sum = 0.0
+        deadline_evaluated = 0
         on_time = 0
         completed = 0
         for task in task_states:
@@ -148,6 +163,14 @@ class SimulationMetricsCalculator:
             if is_completed:
                 completed += 1
             deadline = _as_int(task.metadata.get("deadline")) if isinstance(task.metadata, dict) else None
+            release_time = _as_int(task.release_time)
+            if isinstance(task.metadata, dict):
+                release_time = _as_int(
+                    task.metadata.get(
+                        "release_time",
+                        task.metadata.get("created_time", release_time),
+                    )
+                )
             if deadline is None:
                 lateness = max(0, int(task.delay or 0))
             elif is_completed and task.finish_time is not None:
@@ -159,11 +182,24 @@ class SimulationMetricsCalculator:
             lateness_values.append(lateness)
             if is_completed and lateness == 0:
                 on_time += 1
+            if deadline is not None:
+                deadline_evaluated += 1
+                if is_completed and task.finish_time is not None:
+                    available_window = max(
+                        int(deadline) - int(release_time or 0),
+                        1,
+                    )
+                    deadline_utility_sum += max(
+                        0.0,
+                        1.0 - float(lateness) / available_window,
+                    )
         late_values = [value for value in lateness_values if value > 0]
         total_lateness = sum(late_values)
         total = len(task_states)
         average_all_tasks = round(total_lateness / max(total, 1), 4)
         average_late_tasks = round(total_lateness / max(len(late_values), 1), 4)
+        execution_on_time_rate = round(on_time / max(total, 1), 4)
+        deadline_utility = round(deadline_utility_sum / max(total, 1), 4)
         return {
             "total_task_count": total,
             "completed_task_count": completed,
@@ -176,7 +212,13 @@ class SimulationMetricsCalculator:
             "average_lateness_all_tasks": average_all_tasks,
             "average_lateness_late_tasks": average_late_tasks,
             "max_lateness": max(late_values, default=0),
-            "deadline_satisfaction_normalized": round(on_time / max(total, 1), 4),
+            "deadline_evaluated_task_count": deadline_evaluated,
+            "on_time_rate": execution_on_time_rate,
+            "execution_on_time_rate": execution_on_time_rate,
+            "deadline_utility": deadline_utility,
+            # Historical field retained as the binary on-time rate.  New code
+            # must use ``execution_on_time_rate`` or ``deadline_utility``.
+            "deadline_satisfaction_normalized": execution_on_time_rate,
         }
 
     def _energy_metrics(
@@ -229,9 +271,17 @@ class SimulationMetricsCalculator:
             )
         }
         executed_action_count = sum(
-            isinstance(outcome, dict) and outcome.get("status") == "executed"
+            isinstance(outcome, dict)
+            and outcome.get("status")
+            in {"executed", "executed_with_energy_shortfall"}
             for outcome in outcomes.values()
         )
+        charging_energy_shortfalls = [
+            outcome
+            for outcome in outcomes.values()
+            if isinstance(outcome, dict)
+            and outcome.get("status") == "executed_with_energy_shortfall"
+        ]
         unserved_planned_actions = max(
             0,
             planned_charging_actions - executed_action_count,
@@ -245,6 +295,14 @@ class SimulationMetricsCalculator:
             "charging_action_count": charging_actions,
             "planned_charging_action_count": planned_charging_actions,
             "executed_charging_action_count": executed_action_count,
+            "charging_energy_shortfall_count": len(charging_energy_shortfalls),
+            "charging_energy_shortfall_total": round(
+                sum(
+                    max(0.0, float(outcome.get("completion_delta", 0.0)))
+                    for outcome in charging_energy_shortfalls
+                ),
+                6,
+            ),
             "unserved_charging_request_count": unserved_charging,
             "warning_threshold": self.battery_warning_threshold,
             "critical_threshold": self.battery_critical_threshold,

@@ -382,6 +382,22 @@ class FinalAcceptanceResolver:
                 ),
                 _evidence(
                     "simulation",
+                    (
+                        "runtime_conflict_report."
+                        "runtime_narrow_aisle_capacity_events"
+                    ),
+                    "equal",
+                    0,
+                    int(
+                        runtime_conflicts.get(
+                            "runtime_narrow_aisle_capacity_events",
+                            0,
+                        )
+                        or 0
+                    ),
+                ),
+                _evidence(
+                    "simulation",
                     "energy_metrics.energy_failure_count",
                     "equal",
                     0,
@@ -407,6 +423,13 @@ class FinalAcceptanceResolver:
         unassigned = int(task_metrics.get("unassigned_tasks", 0) or 0)
         collisions = int(runtime_conflicts.get("runtime_collision_events", 0) or 0)
         edge_swaps = int(runtime_conflicts.get("edge_swap_events", 0) or 0)
+        narrow_aisle_events = int(
+            runtime_conflicts.get(
+                "runtime_narrow_aisle_capacity_events",
+                0,
+            )
+            or 0
+        )
         energy_failures = int(energy_metrics.get("energy_failure_count", 0) or 0)
         late_tasks = int(deadline_metrics.get("late_task_count", 0) or 0)
         unserved_charging = int(energy_metrics.get("unserved_charging_request_count", 0) or 0)
@@ -430,6 +453,11 @@ class FinalAcceptanceResolver:
             critical.append(f"runtime_collision_events:{collisions}")
         if edge_swaps:
             critical.append(f"edge_swap_events:{edge_swaps}")
+        if narrow_aisle_events:
+            critical.append(
+                "runtime_narrow_aisle_capacity_events:"
+                f"{narrow_aisle_events}"
+            )
         if energy_failures:
             critical.append(f"energy_failure_count:{energy_failures}")
         reasons.extend(critical)
@@ -471,6 +499,7 @@ class FinalAcceptanceResolver:
                 "unassigned_tasks": unassigned,
                 "runtime_collision_events": collisions,
                 "edge_swap_events": edge_swaps,
+                "runtime_narrow_aisle_capacity_events": narrow_aisle_events,
                 "energy_failure_count": energy_failures,
                 "late_task_count": late_tasks,
                 "unserved_charging_request_count": unserved_charging,
@@ -483,6 +512,7 @@ class FinalAcceptanceResolver:
                 "minimum_completion_rate": 0.90,
                 "runtime_collision_events": 0,
                 "edge_swap_events": 0,
+                "runtime_narrow_aisle_capacity_events": 0,
                 "energy_failure_count": 0,
             },
         }
@@ -754,8 +784,16 @@ def _final_risk_categories(
         or int(task_metrics.get("unassigned_tasks", 0) or 0)
     ):
         categories.add("task")
-    if int(runtime_conflicts.get("runtime_collision_events", 0) or 0) or int(
-        runtime_conflicts.get("edge_swap_events", 0) or 0
+    if (
+        int(runtime_conflicts.get("runtime_collision_events", 0) or 0)
+        or int(runtime_conflicts.get("edge_swap_events", 0) or 0)
+        or int(
+            runtime_conflicts.get(
+                "runtime_narrow_aisle_capacity_events",
+                0,
+            )
+            or 0
+        )
     ):
         categories.add("traffic")
     if int(energy_metrics.get("energy_failure_count", 0) or 0) or int(

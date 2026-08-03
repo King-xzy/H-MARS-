@@ -423,7 +423,7 @@ def test_future_event_extends_horizon_and_records_exposure_unless_explicitly_ign
     assert ignored.event_exposures[0]["injected"] is False
 
 
-def test_terminal_release_and_normalized_runtime_risk_rates() -> None:
+def test_legacy_terminal_timestamp_does_not_hide_physical_occupancy() -> None:
     warehouse_map = _map(
         metadata={"resource_capacities": {"workstations": {"4,4": 1}}}
     )
@@ -469,8 +469,12 @@ def test_terminal_release_and_normalized_runtime_risk_rates() -> None:
         ]
     )
 
-    assert report.shared_resource_waits == 0
-    assert report.robot_time_samples == 1
+    # A timestamp alone is not physical departure evidence.  Both robot bodies
+    # remain observable; capacity overflow is a shared-resource wait, not a
+    # fabricated collision.
+    assert report.shared_resource_waits == 1
+    assert report.runtime_collision_events == 0
+    assert report.robot_time_samples == 2
     assert congestion_report.robot_time_samples == 2
     assert congestion_report.congestion_exposure_samples == 1
     assert congestion_report.proximity_warning_samples == 1
@@ -502,3 +506,5 @@ def test_deadline_metrics_expose_all_task_and_late_only_means() -> None:
     assert metrics["average_lateness_all_tasks"] == 1.0
     assert metrics["average_lateness_late_tasks"] == 2.0
     assert metrics["average_lateness"] == 2.0
+    assert metrics["execution_on_time_rate"] == 0.5
+    assert metrics["deadline_utility"] == 0.9

@@ -21,6 +21,7 @@ from hmars.core.models import (
     ChargingAction,
     GlobalSchedulePlan,
     GlobalTaskRecord,
+    Position,
     Robot,
     RobotTaskSequence,
     ScheduleAssignment,
@@ -30,6 +31,7 @@ from hmars.core.models import (
     WarehouseMap,
 )
 from hmars.core.output_paths import resolve_output_path
+from hmars.core.resource_capacity import resource_capacity_map
 from hmars.utils.geometry import manhattan_distance
 from hmars.utils.time_utils import utc_now_str
 
@@ -61,6 +63,121 @@ class TaskAllocationConfig:
     enable_ortools: bool = True
     strict_solver: bool = False
     ortools_max_solve_seconds: float = 5.0
+
+
+class _ChargingResourceCalendar:
+    """Capacity-aware charging reservations shared by every wave in a plan."""
+
+    def __init__(self, capacities: dict[tuple[int, int], int] | None = None):
+        self.capacities = {
+            (int(location[0]), int(location[1])): max(1, int(capacity))
+            for location, capacity in (capacities or {}).items()
+        }
+        self.occupancy: dict[tuple[int, int, int], int] = {}
+
+    @classmethod
+    def from_warehouse_map(
+        cls,
+        warehouse_map: WarehouseMap | None,
+    ) -> "_ChargingResourceCalendar":
+        if warehouse_map is None:
+            return cls()
+        capacities, _ = resource_capacity_map(
+            warehouse_map,
+            defaults={"charging_zone": 1},
+        )
+        charging_locations = {
+            (int(position.x), int(position.y))
+            for position in warehouse_map.charging_zones
+        }
+        return cls(
+            {
+                location: capacities.get(location, 1)
+                for location in charging_locations
+            }
+        )
+
+    def reserve_earliest(
+        self,
+        *,
+        origin: Position,
+        zones: list[Position],
+        earliest_departure: int,
+        duration: int,
+    ) -> tuple[Position, int, int] | None:
+        """Reserve the earliest-finish slot across all charging locations.
+
+        Charging intervals are half open.  When travel is required, the
+        immediately preceding arrival step is reserved as capacity occupancy
+        so the execution engine can place the robot before charging begins.
+        """
+
+        candidates: list[tuple[int, int, int, int, int, Position, int]] = []
+        for zone in zones:
+            travel_time = int(manhattan_distance(origin, zone))
+            approach_buffer = 1 if travel_time > 0 else 0
+            earliest_start = (
+                max(0, int(earliest_departure))
+                + travel_time
+                + approach_buffer
+            )
+            start_time = self._first_available_start(
+                zone,
+                earliest_start,
+                max(1, int(duration)),
+                approach_buffer,
+            )
+            end_time = start_time + max(1, int(duration))
+            candidates.append(
+                (
+                    end_time,
+                    start_time,
+                    travel_time,
+                    int(zone.x),
+                    int(zone.y),
+                    zone,
+                    approach_buffer,
+                )
+            )
+        if not candidates:
+            return None
+        (
+            end_time,
+            start_time,
+            _,
+            _,
+            _,
+            zone,
+            approach_buffer,
+        ) = min(candidates, key=lambda item: item[:5])
+        location = (int(zone.x), int(zone.y))
+        for time_step in range(start_time - approach_buffer, end_time):
+            key = (location[0], location[1], time_step)
+            self.occupancy[key] = self.occupancy.get(key, 0) + 1
+        return deepcopy(zone), start_time, end_time
+
+    def _first_available_start(
+        self,
+        zone: Position,
+        earliest_start: int,
+        duration: int,
+        approach_buffer: int,
+    ) -> int:
+        location = (int(zone.x), int(zone.y))
+        capacity = self.capacities.get(location, 1)
+        start_time = max(0, int(earliest_start))
+        while True:
+            occupied = any(
+                self.occupancy.get((location[0], location[1], time_step), 0)
+                >= capacity
+                for time_step in range(
+                    start_time - approach_buffer,
+                    start_time + duration,
+                )
+            )
+            if not occupied:
+                return start_time
+            start_time += 1
 
 
 class TaskAllocator:
@@ -136,20 +253,45 @@ class TaskAllocator:
             for robot in robots
         }
         charging_actions = {robot.robot_id: [] for robot in robots}
+        charging_calendar = _ChargingResourceCalendar.from_warehouse_map(
+            warehouse_map
+        )
         task_records: list[GlobalTaskRecord] = []
         assignments: list[ScheduleAssignment] = []
         actual_strategies: dict[str, str] = {}
         wave_strategy_provenance: dict[str, dict[str, Any]] = {}
+        task_strategy_provenance: dict[str, dict[str, Any]] = {}
         battery_model = BatteryModel()
         operational_robot_count = sum(RobotStatus(robot.status) == RobotStatus.IDLE for robot in robots)
         global_task_capacity = math.ceil(
             sum(len(wave.tasks) for wave in waves) / max(operational_robot_count, 1)
         )
 
-        # Python's sort is stable: waves created at the same time retain the
-        # WES priority order (urgent -> fragile -> heavy -> normal). Sorting by
-        # wave_id here used to move urgent waves behind normal waves.
-        for wave in sorted(waves, key=lambda item: item.created_time):
+        # Most strategies preserve WES wave precedence.  Deadline-aware is the
+        # explicit exception: it builds one global earliest-deadline sequence
+        # so an early-deadline task is not trapped behind an overflow wave that
+        # merely appeared earlier in the WES list.
+        pending_waves = list(
+            _deadline_ordered_task_waves(waves)
+            if strategy == "deadline_aware"
+            else sorted(waves, key=lambda item: item.created_time)
+        )
+        dispatch_sequence = 0
+        while pending_waves:
+            wave = (
+                _pop_release_aware_deadline_wave(
+                    pending_waves,
+                    {
+                        robot_id: available_time
+                        for robot_id, available_time in robot_available_time.items()
+                        if RobotStatus(virtual_robots[robot_id].status)
+                        == RobotStatus.IDLE
+                    },
+                )
+                if strategy == "deadline_aware"
+                else pending_waves.pop(0)
+            )
+            dispatch_sequence += 1
             for robot_id, robot in virtual_robots.items():
                 robot.metadata["global_task_load"] = len(robot_sequences[robot_id])
                 robot.metadata["global_task_capacity"] = global_task_capacity
@@ -160,7 +302,15 @@ class TaskAllocator:
                 charging_actions,
                 warehouse_map,
                 wave.created_time,
+                charging_calendar,
             )
+            # The per-wave allocator receives deep-copied robots.  Persist the
+            # absolute cross-wave clock on each copy so deadline projection is
+            # based on the real queue accumulated by previous waves/charges.
+            for robot_id, robot in virtual_robots.items():
+                robot.metadata["planning_available_time"] = int(
+                    robot_available_time[robot_id]
+                )
             max_tasks = self._global_wave_capacity(wave, list(virtual_robots.values()))
             wave_plan = self._allocate_one_strategy(
                 wave,
@@ -171,7 +321,7 @@ class TaskAllocator:
             _attach_strategy_provenance(wave_plan, strategy)
             actual_strategy = str(wave_plan.metrics.get("actual_strategy") or wave_plan.strategy_name)
             actual_strategies[wave.wave_id] = actual_strategy
-            wave_strategy_provenance[wave.wave_id] = {
+            invocation_provenance = {
                 "requested_strategy": strategy,
                 "actual_strategy": actual_strategy,
                 "solver_available": wave_plan.metrics.get("solver_available"),
@@ -181,6 +331,40 @@ class TaskAllocator:
                 "fallback_used": bool(wave_plan.metrics.get("fallback_used", False)),
                 "fallback_reason": wave_plan.metrics.get("fallback_reason"),
             }
+            source_task_ids = [task.task_id for task in wave.tasks]
+            for source_task in wave.tasks:
+                task_strategy_provenance[source_task.task_id] = {
+                    **invocation_provenance,
+                    "source_wave_id": wave.wave_id,
+                    "dispatch_sequence": dispatch_sequence,
+                    "release_time": _task_release_time(
+                        source_task,
+                        wave.created_time,
+                    ),
+                }
+            existing_provenance = wave_strategy_provenance.get(wave.wave_id)
+            if existing_provenance is None:
+                wave_strategy_provenance[wave.wave_id] = {
+                    **invocation_provenance,
+                    "invocation_count": 1,
+                    "task_ids": source_task_ids,
+                }
+            else:
+                existing_provenance["invocation_count"] = int(
+                    existing_provenance.get("invocation_count", 1)
+                ) + 1
+                existing_provenance.setdefault("task_ids", []).extend(
+                    source_task_ids
+                )
+                existing_provenance["solver_wall_time_seconds"] = round(
+                    float(existing_provenance.get("solver_wall_time_seconds") or 0.0)
+                    + float(invocation_provenance.get("solver_wall_time_seconds") or 0.0),
+                    6,
+                )
+                existing_provenance["fallback_used"] = bool(
+                    existing_provenance.get("fallback_used", False)
+                    or invocation_provenance.get("fallback_used", False)
+                )
             assigned_by_task = {item.task_id: item for item in wave_plan.assignments}
             tasks_by_id = {task.task_id: task for task in wave.tasks}
 
@@ -189,31 +373,30 @@ class TaskAllocator:
                 task = tasks_by_id[assignment.task_id]
                 tentative_energy = battery_model.estimate_consumption(robot, task, assignment)
                 if not tentative_energy.feasible and warehouse_map is not None and warehouse_map.charging_zones:
-                    zone = min(
-                        warehouse_map.charging_zones,
-                        key=lambda item: manhattan_distance(robot.position, item),
-                    )
-                    travel_time = int(manhattan_distance(robot.position, zone))
-                    charge_start = robot_available_time[robot.robot_id] + travel_time
-                    battery_before = robot.battery
                     target_battery = 100.0
-                    charge_end = charge_start + max(1, math.ceil(target_battery - battery_before))
-                    charging_actions[robot.robot_id].append(
-                        ChargingAction(
-                            planned_start_time=charge_start,
-                            planned_end_time=charge_end,
-                            battery_before=round(battery_before, 4),
-                            battery_after=target_battery,
-                            charging_position=zone,
-                            reason=f"Mid-wave charge required before energy-infeasible task {task.task_id}.",
+                    action = self._schedule_charging_action(
+                        robot=robot,
+                        earliest_departure=robot_available_time[robot.robot_id],
+                        target_battery=target_battery,
+                        warehouse_map=warehouse_map,
+                        calendar=charging_calendar,
+                        reason=(
+                            "Mid-wave charge required before energy-infeasible "
+                            f"task {task.task_id}."
+                        ),
+                    )
+                    if action is not None:
+                        charging_actions[robot.robot_id].append(action)
+                        robot.position = deepcopy(action.charging_position)
+                        robot.battery = target_battery
+                        robot_available_time[robot.robot_id] = action.planned_end_time
+                        battery_curves[robot.robot_id].append(
+                            BatteryPoint(
+                                time_step=action.planned_end_time,
+                                battery=target_battery,
+                                source="planned_charge",
+                            )
                         )
-                    )
-                    robot.position = deepcopy(zone)
-                    robot.battery = target_battery
-                    robot_available_time[robot.robot_id] = charge_end
-                    battery_curves[robot.robot_id].append(
-                        BatteryPoint(time_step=charge_end, battery=target_battery, source="planned_charge")
-                    )
                 task_release_time = _task_release_time(task, wave.created_time)
                 start_time = max(
                     robot_available_time[robot.robot_id],
@@ -221,7 +404,7 @@ class TaskAllocator:
                     task_release_time,
                 )
                 estimated_distance = estimate_task_distance(robot, task)
-                duration = max(1, math.ceil(estimated_distance / max(robot.speed, 0.1)))
+                duration = _grid_travel_steps(estimated_distance)
                 end_time = start_time + duration
                 assignment.wave_id = wave.wave_id
                 assignment.planned_start_time = start_time
@@ -232,7 +415,10 @@ class TaskAllocator:
                 robot.position = deepcopy(task.delivery_location)
                 robot.battery = max(0.0, energy.remaining_battery)
                 robot.assigned_task_id = None
-                robot_available_time[robot.robot_id] = end_time
+                # MAPF and the execution engine treat each grid edge as one
+                # tick.  The next assignment starts one tick after the final
+                # path sample to avoid two active assignments at the hand-off.
+                robot_available_time[robot.robot_id] = end_time + 1
                 robot_sequences[robot.robot_id].append(task.task_id)
                 battery_curves[robot.robot_id].append(
                     BatteryPoint(time_step=end_time, battery=round(robot.battery, 4))
@@ -330,6 +516,7 @@ class TaskAllocator:
                 "actual_strategy": global_actual_strategy,
                 "actual_strategy_by_wave": actual_strategies,
                 "strategy_provenance_by_wave": wave_strategy_provenance,
+                "strategy_provenance_by_task": task_strategy_provenance,
                 "solver_available": all(
                     item.get("solver_available") is not False
                     for item in wave_strategy_provenance.values()
@@ -359,6 +546,13 @@ class TaskAllocator:
                 "assignment_fingerprint": assignment_fingerprint,
                 "mrta_global_load_penalty": self.config.global_load_penalty,
                 "mrta_local_load_penalty": self.config.local_load_penalty,
+                "global_deadline_ordering": strategy == "deadline_aware",
+                "deadline_release_policy": (
+                    "non_idling_earliest_deadline_among_released"
+                    if strategy == "deadline_aware"
+                    else None
+                ),
+                "time_semantics": "absolute_tick_one_grid_edge_per_step",
             },
             violations=[f"unassigned_task:{task_id}" for task_id in unassigned],
             explanation=(
@@ -474,44 +668,85 @@ class TaskAllocator:
         charging_actions: dict[str, list[ChargingAction]],
         warehouse_map: WarehouseMap | None,
         wave_time: int,
+        charging_calendar: "_ChargingResourceCalendar",
     ) -> None:
         """Make scheduled charging explicit before a robot enters another wave."""
 
-        charging_zones = warehouse_map.charging_zones if warehouse_map is not None else []
         for robot in robots.values():
             status = RobotStatus(robot.status)
             if status in {RobotStatus.FAULT, RobotStatus.OFFLINE, RobotStatus.BUSY}:
                 continue
             if status != RobotStatus.CHARGING and robot.battery >= 45.0:
                 continue
-            zone = (
-                min(charging_zones, key=lambda item: manhattan_distance(robot.position, item))
-                if charging_zones
-                else None
-            )
-            travel_time = int(manhattan_distance(robot.position, zone)) if zone is not None else 0
-            start_time = max(available_time[robot.robot_id], wave_time) + travel_time
             target_battery = 90.0
-            charge_duration = max(1, math.ceil(target_battery - robot.battery))
-            end_time = start_time + charge_duration
-            charging_actions[robot.robot_id].append(
-                ChargingAction(
-                    planned_start_time=start_time,
-                    planned_end_time=end_time,
-                    battery_before=round(robot.battery, 4),
-                    battery_after=target_battery,
-                    charging_position=zone,
-                    reason="Pre-wave energy reserve recovery for the global task sequence.",
-                )
+            action = self._schedule_charging_action(
+                robot=robot,
+                earliest_departure=max(
+                    available_time[robot.robot_id],
+                    wave_time,
+                ),
+                target_battery=target_battery,
+                warehouse_map=warehouse_map,
+                calendar=charging_calendar,
+                reason=(
+                    "Pre-wave energy reserve recovery for the global task "
+                    "sequence."
+                ),
             )
+            if action is None:
+                continue
+            charging_actions[robot.robot_id].append(action)
             robot.battery = target_battery
             robot.status = RobotStatus.IDLE
-            if zone is not None:
-                robot.position = deepcopy(zone)
-            available_time[robot.robot_id] = end_time
+            robot.position = deepcopy(action.charging_position)
+            available_time[robot.robot_id] = action.planned_end_time
             battery_curves[robot.robot_id].append(
-                BatteryPoint(time_step=end_time, battery=target_battery, source="planned_charge")
+                BatteryPoint(
+                    time_step=action.planned_end_time,
+                    battery=target_battery,
+                    source="planned_charge",
+                )
             )
+
+    @staticmethod
+    def _schedule_charging_action(
+        *,
+        robot: Robot,
+        earliest_departure: int,
+        target_battery: float,
+        warehouse_map: WarehouseMap | None,
+        calendar: "_ChargingResourceCalendar",
+        reason: str,
+    ) -> ChargingAction | None:
+        """Reserve the earliest capacity-feasible half-open charging slot.
+
+        The one-tick approach buffer is reserved only when the robot must move
+        into the charging cell.  It matches the execution engine's ordering:
+        the robot reaches the charger on the preceding path step and begins
+        charging at the next time step.
+        """
+
+        zones = list(warehouse_map.charging_zones) if warehouse_map else []
+        if not zones:
+            return None
+        duration = max(1, math.ceil(target_battery - robot.battery))
+        reservation = calendar.reserve_earliest(
+            origin=robot.position,
+            zones=zones,
+            earliest_departure=max(0, int(earliest_departure)),
+            duration=duration,
+        )
+        if reservation is None:
+            return None
+        zone, start_time, end_time = reservation
+        return ChargingAction(
+            planned_start_time=start_time,
+            planned_end_time=end_time,
+            battery_before=round(robot.battery, 4),
+            battery_after=target_battery,
+            charging_position=deepcopy(zone),
+            reason=reason,
+        )
 
     def summarize_plans(self, plans: list[SchedulePlan]) -> dict[str, Any]:
         """Summarize candidate MRTA plans for reporting and selection."""
@@ -702,6 +937,16 @@ class TaskAllocator:
         virtual_robots = {robot.robot_id: deepcopy(robot) for robot in robots}
         robot_load = {robot.robot_id: 0 for robot in robots}
         robot_work = {robot.robot_id: 0.0 for robot in robots}
+        robot_available_time = {
+            robot.robot_id: max(
+                self.config.current_time,
+                _planning_available_time(
+                    robot,
+                    self.config.current_time,
+                ),
+            )
+            for robot in robots
+        }
         unassigned: list[str] = []
         for task in sorted_tasks:
             candidates: list[tuple[tuple[Any, ...], Robot, Any, float, float]] = []
@@ -718,10 +963,14 @@ class TaskAllocator:
                 if not scored.feasible:
                     continue
                 distance = estimate_task_distance(robot, task)
+                travel_steps = _grid_travel_steps(distance)
                 projected_battery = max(0.0, float(robot.battery) - distance * 0.35)
-                projected_finish = self.config.current_time + robot_work[robot.robot_id] + (
-                    distance / max(float(robot.speed), 0.1)
+                projected_start = max(
+                    robot_available_time[robot.robot_id],
+                    _task_release_time(task, wave.created_time),
+                    wave.created_time,
                 )
+                projected_finish = projected_start + travel_steps
                 if strategy_name == "deadline_aware":
                     rank = (
                         max(0.0, projected_finish - task.deadline),
@@ -764,7 +1013,15 @@ class TaskAllocator:
                 )
             )
             robot_load[robot.robot_id] += 1
-            robot_work[robot.robot_id] += distance / max(float(robot.speed), 0.1)
+            selected_start = max(
+                robot_available_time[robot.robot_id],
+                _task_release_time(task, wave.created_time),
+                wave.created_time,
+            )
+            selected_steps = _grid_travel_steps(distance)
+            selected_finish = selected_start + selected_steps
+            robot_available_time[robot.robot_id] = selected_finish + 1
+            robot_work[robot.robot_id] += selected_steps
             robot.position = deepcopy(task.delivery_location)
             robot.battery = projected_battery
 
@@ -792,6 +1049,11 @@ class TaskAllocator:
                     robot_id: round(value, 4)
                     for robot_id, value in sorted(robot_work.items())
                 },
+                "projected_robot_available_time": {
+                    robot_id: int(value)
+                    for robot_id, value in sorted(robot_available_time.items())
+                },
+                "time_semantics": "absolute_tick_one_grid_edge_per_step",
             }
         )
         return plan
@@ -923,6 +1185,110 @@ def _task_release_time(task: Task, fallback: int = 0) -> int:
         return max(0, int(value))
     except (TypeError, ValueError):
         return max(0, int(fallback))
+
+
+def _planning_available_time(robot: Robot, fallback: int = 0) -> int:
+    """Return the absolute allocator clock carried across global waves."""
+
+    value = robot.metadata.get("planning_available_time", fallback)
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return max(0, int(fallback))
+
+
+def _grid_travel_steps(distance: float) -> int:
+    """Use the MAPF/execution contract: one grid edge consumes one tick."""
+
+    return max(0, int(math.ceil(max(0.0, float(distance)))))
+
+
+def _deadline_ordered_task_waves(waves: list[TaskWave]) -> list[TaskWave]:
+    """Flatten WES waves into one auditable global earliest-deadline order.
+
+    The returned singleton views retain their source ``wave_id``.  Only the
+    planning order changes; task identity and WES provenance stay intact.
+    """
+
+    work_items: list[tuple[tuple[Any, ...], TaskWave, Task]] = []
+    for wave_index, wave in enumerate(waves):
+        for task_index, task in enumerate(wave.tasks):
+            release_time = _task_release_time(task, wave.created_time)
+            key = (
+                int(task.deadline),
+                release_time,
+                -float(task.metadata.get("effective_priority", task.priority)),
+                wave_index,
+                task_index,
+                task.task_id,
+            )
+            work_items.append((key, wave, task))
+
+    ordered: list[TaskWave] = []
+    for sequence_index, (_, source_wave, task) in enumerate(
+        sorted(work_items, key=lambda item: item[0]),
+        start=1,
+    ):
+        release_time = _task_release_time(task, source_wave.created_time)
+        ordered.append(
+            TaskWave(
+                wave_id=source_wave.wave_id,
+                tasks=[task],
+                strategy=source_wave.strategy,
+                created_time=max(source_wave.created_time, release_time),
+                metadata={
+                    **source_wave.metadata,
+                    "task_count": 1,
+                    "source_wave_id": source_wave.wave_id,
+                    "global_deadline_sequence": sequence_index,
+                },
+            )
+        )
+    return ordered
+
+
+def _pop_release_aware_deadline_wave(
+    pending: list[TaskWave],
+    robot_available_time: dict[str, int],
+) -> TaskWave:
+    """Pop the next non-idling EDD task view from ``pending``.
+
+    At least one currently released task is dispatched before considering a
+    future release.  When none is released, selecting the nearest release is
+    the only necessary idle advance.  This prevents a future tight deadline
+    from reserving an otherwise usable robot unconditionally.
+    """
+
+    if not pending:
+        raise ValueError("pending deadline work cannot be empty")
+    frontier = min(robot_available_time.values(), default=0)
+    released_indices = [
+        index
+        for index, wave in enumerate(pending)
+        if int(wave.created_time) <= int(frontier)
+    ]
+    candidate_indices = released_indices or list(range(len(pending)))
+
+    def key(index: int) -> tuple[Any, ...]:
+        wave = pending[index]
+        task = wave.tasks[0]
+        release_time = _task_release_time(task, wave.created_time)
+        if released_indices:
+            return (
+                int(task.deadline),
+                release_time,
+                -float(task.metadata.get("effective_priority", task.priority)),
+                str(task.task_id),
+            )
+        return (
+            release_time,
+            int(task.deadline),
+            -float(task.metadata.get("effective_priority", task.priority)),
+            str(task.task_id),
+        )
+
+    selected_index = min(candidate_indices, key=key)
+    return pending.pop(selected_index)
 
 
 def build_assignment_fingerprint(assignments: list[ScheduleAssignment] | list[dict[str, Any]]) -> str:

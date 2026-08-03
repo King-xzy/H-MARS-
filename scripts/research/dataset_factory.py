@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 
-GENERATOR_VERSION = "1.2"
+GENERATOR_VERSION = "1.3"
 SYNTHETIC_DATA_ORIGIN = "controlled_synthetic_experiment_input"
 SYNTHETIC_DISCLOSURE = (
     "本数据集由 H-MARS 研究数据集工厂按固定拓扑、负载剖面与随机种子合成，"
@@ -475,6 +475,14 @@ def _map_payload(template: _TopologyTemplate) -> dict[str, Any]:
             # for datasets generated before the runtime schema was unified.
             "resource_capacities": capacities,
             "facility_capacities": capacities,
+            # Each declared narrow aisle is a logical single-lane resource,
+            # matching the generated rule that only one robot may occupy an
+            # aisle group at one time.  An explicit schema avoids relying on a
+            # detector-only assumption.
+            "narrow_aisle_capacities": {
+                str(index): 1
+                for index, _ in enumerate(template.narrow_aisles)
+            },
             "bottleneck_cells": [_position(point) for point in template.bottleneck_cells],
         },
     }
@@ -1720,10 +1728,16 @@ def validate_research_dataset(
         if not isinstance(value, int) or value <= 0:
             errors.append(f"invalid_facility_capacity:chargers:{point}:{value}")
 
+    narrow_capacities = metadata.get("narrow_aisle_capacities", {})
     for aisle_index, aisle in enumerate(map_payload.get("narrow_aisles", [])):
         invalid = [point for point in _points(aisle) if point not in free]
         if invalid:
             errors.append(f"blocked_narrow_aisle:{aisle_index}:{invalid[:3]}")
+        capacity = narrow_capacities.get(str(aisle_index))
+        if not isinstance(capacity, int) or capacity <= 0:
+            errors.append(
+                f"invalid_narrow_aisle_capacity:{aisle_index}:{capacity}"
+            )
 
     robot_points: list[PositionTuple] = []
     for robot in robots:

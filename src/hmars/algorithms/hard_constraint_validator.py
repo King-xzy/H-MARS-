@@ -65,12 +65,15 @@ class HardConstraintValidator:
         "complete_task_coverage",
         "unique_task_assignment",
         "robot_calendar_nonoverlap",
+        "robot_lifecycle_continuity",
         "path_continuity",
         "collision_free",
         "edge_swap_free",
+        "narrow_aisle_group_capacity_feasible",
         "all_tasks_reachable",
         "energy_feasible",
         "no_severe_rule_violation",
+        "physical_charging_resource_feasible",
         "resource_capacity_feasible",
     )
 
@@ -149,13 +152,33 @@ class HardConstraintValidator:
             plan.assignments,
             tasks_by_id,
             robots_by_id,
+            (
+                plan.metrics.get("task_service_end_times", {})
+                if isinstance(plan.metrics, dict)
+                else {}
+            ),
             violations,
         )
         self._validate_robot_calendars(plan.assignments, violations)
+        self._validate_robot_lifecycle_continuity(
+            plan.assignments,
+            robots_by_id,
+            violations,
+        )
+        self._validate_charging_contracts(
+            plan,
+            resolved.chargers,
+            violations,
+        )
         self._validate_time_space_and_capacity(
             plan,
             resolved.warehouse_map,
             resolved.chargers,
+            violations,
+        )
+        self._validate_narrow_aisle_group_capacity(
+            plan,
+            resolved.warehouse_map,
             violations,
         )
         self._validate_energy(plan, resolved, violations)
@@ -173,6 +196,7 @@ class HardConstraintValidator:
         assignments: Iterable[ScheduleAssignment],
         tasks_by_id: Mapping[str, Task],
         robots_by_id: Mapping[str, Robot],
+        task_service_end_times: Mapping[str, Any],
         violations: list[HardViolation],
     ) -> None:
         for assignment in assignments:
@@ -265,6 +289,57 @@ class HardConstraintValidator:
                     )
                     break
             if robot is not None and task is not None:
+                service_end_raw = task_service_end_times.get(
+                    assignment.task_id,
+                    assignment.planned_end_time,
+                )
+                try:
+                    service_end = int(service_end_raw)
+                except (TypeError, ValueError):
+                    service_end = None
+                pickup_seen = any(
+                    step.position == task.pickup_location
+                    and (service_end is None or int(step.t) <= service_end)
+                    for step in steps
+                )
+                service_step = next(
+                    (
+                        step
+                        for step in steps
+                        if service_end is not None and int(step.t) == service_end
+                    ),
+                    None,
+                )
+                if not pickup_seen:
+                    violations.append(
+                        HardViolation(
+                            code="task_pickup_not_visited",
+                            task_id=task.task_id,
+                            robot_ids=(robot.robot_id,),
+                            message="The executable route never visits the task pickup before service completion.",
+                        )
+                    )
+                if (
+                    service_step is None
+                    or service_step.position != task.delivery_location
+                ):
+                    violations.append(
+                        HardViolation(
+                            code="task_service_endpoint_mismatch",
+                            task_id=task.task_id,
+                            robot_ids=(robot.robot_id,),
+                            message="The declared task service completion is not at the delivery location.",
+                            evidence={
+                                "task_service_end_time": service_end,
+                                "delivery_location": task.delivery_location.model_dump(mode="json"),
+                                "observed_position": (
+                                    service_step.position.model_dump(mode="json")
+                                    if service_step is not None
+                                    else None
+                                ),
+                            },
+                        )
+                    )
                 if float(task.required_payload) > float(robot.max_payload):
                     violations.append(
                         HardViolation(
@@ -330,6 +405,183 @@ class HardConstraintValidator:
                     )
 
     @staticmethod
+    def _validate_robot_lifecycle_continuity(
+        assignments: Iterable[ScheduleAssignment],
+        robots_by_id: Mapping[str, Robot],
+        violations: list[HardViolation],
+    ) -> None:
+        """Validate the physical hand-off between a robot and its task paths."""
+
+        by_robot: dict[str, list[ScheduleAssignment]] = defaultdict(list)
+        for assignment in assignments:
+            if assignment.path is not None and assignment.path.path:
+                by_robot[assignment.robot_id].append(assignment)
+
+        for robot_id, robot_assignments in sorted(by_robot.items()):
+            ordered = sorted(
+                robot_assignments,
+                key=lambda item: (
+                    item.planned_start_time
+                    if item.planned_start_time is not None
+                    else item.path.path[0].t,
+                    item.task_id,
+                ),
+            )
+            robot = robots_by_id.get(robot_id)
+            first = ordered[0]
+            first_position = first.path.path[0].position
+            if robot is not None and first_position != robot.position:
+                violations.append(
+                    HardViolation(
+                        code="initial_path_start_mismatch",
+                        task_id=first.task_id,
+                        robot_ids=(robot_id,),
+                        message=(
+                            "The robot's first executable path does not start "
+                            "at its authoritative initial position."
+                        ),
+                        evidence={
+                            "robot_position": {
+                                "x": robot.position.x,
+                                "y": robot.position.y,
+                            },
+                            "path_start_position": {
+                                "x": first_position.x,
+                                "y": first_position.y,
+                            },
+                            "path_start_time": first.path.path[0].t,
+                        },
+                    )
+                )
+
+            for previous, current in zip(ordered, ordered[1:]):
+                previous_position = previous.path.path[-1].position
+                current_position = current.path.path[0].position
+                if previous_position == current_position:
+                    continue
+                violations.append(
+                    HardViolation(
+                        code="inter_task_position_discontinuity",
+                        task_id=current.task_id,
+                        robot_ids=(robot_id,),
+                        message=(
+                            "Consecutive task paths do not share a physical "
+                            "handoff position."
+                        ),
+                        evidence={
+                            "previous_task_id": previous.task_id,
+                            "current_task_id": current.task_id,
+                            "previous_end": _step_dict(previous.path.path[-1]),
+                            "current_start": _step_dict(current.path.path[0]),
+                        },
+                    )
+                )
+
+    @staticmethod
+    def _validate_charging_contracts(
+        plan: SchedulePlan,
+        chargers: Iterable[Charger],
+        violations: list[HardViolation],
+    ) -> None:
+        """Require every declared charge to occur on a physical charger."""
+
+        charger_positions = {
+            (int(charger.position.x), int(charger.position.y))
+            for charger in chargers
+        }
+        path_positions: dict[str, dict[int, set[tuple[int, int]]]] = (
+            defaultdict(lambda: defaultdict(set))
+        )
+        for assignment in plan.assignments:
+            if assignment.path is None:
+                continue
+            for step in assignment.path.path:
+                path_positions[assignment.robot_id][int(step.t)].add(
+                    (int(step.position.x), int(step.position.y))
+                )
+
+        for schedule in plan.robot_schedules:
+            for action in schedule.charging_actions:
+                start_time = int(action.planned_start_time)
+                end_time = int(action.planned_end_time)
+                if end_time <= start_time:
+                    violations.append(
+                        HardViolation(
+                            code="invalid_charging_interval",
+                            robot_ids=(schedule.robot_id,),
+                            message=(
+                                "Charging action must have a positive-duration "
+                                "half-open interval."
+                            ),
+                            evidence={
+                                "planned_start_time": start_time,
+                                "planned_end_time": end_time,
+                            },
+                        )
+                    )
+                    continue
+
+                if action.charging_position is None:
+                    location: tuple[int, int] | None = None
+                else:
+                    location = (
+                        int(action.charging_position.x),
+                        int(action.charging_position.y),
+                    )
+                if location not in charger_positions:
+                    violations.append(
+                        HardViolation(
+                            code="charging_resource_missing",
+                            robot_ids=(schedule.robot_id,),
+                            message=(
+                                "Charging action does not reference an "
+                                "authoritative physical charger."
+                            ),
+                            evidence={
+                                "charging_position": (
+                                    {"x": location[0], "y": location[1]}
+                                    if location is not None
+                                    else None
+                                ),
+                                "physical_charger_positions": [
+                                    {"x": x, "y": y}
+                                    for x, y in sorted(charger_positions)
+                                ],
+                            },
+                        )
+                    )
+
+                missing_times = [
+                    time_step
+                    for time_step in range(start_time, end_time)
+                    if location is None
+                    or path_positions[schedule.robot_id].get(time_step)
+                    != {location}
+                ]
+                if missing_times:
+                    violations.append(
+                        HardViolation(
+                            code="charging_path_not_preserved",
+                            robot_ids=(schedule.robot_id,),
+                            message=(
+                                "The executable path does not keep the robot "
+                                "at the declared charger for the full interval."
+                            ),
+                            evidence={
+                                "charging_position": (
+                                    {"x": location[0], "y": location[1]}
+                                    if location is not None
+                                    else None
+                                ),
+                                "planned_start_time": start_time,
+                                "planned_end_time": end_time,
+                                "first_missing_time": missing_times[0],
+                                "missing_sample_count": len(missing_times),
+                            },
+                        )
+                    )
+
+    @staticmethod
     def _validate_time_space_and_capacity(
         plan: SchedulePlan,
         warehouse_map: WarehouseMap | None,
@@ -358,22 +610,11 @@ class HardConstraintValidator:
             for action in schedule.charging_actions:
                 if action.charging_position is None:
                     continue
-                if action.planned_end_time < action.planned_start_time:
-                    violations.append(
-                        HardViolation(
-                            code="invalid_charging_interval",
-                            robot_ids=(schedule.robot_id,),
-                            message="Charging action has an inverted interval.",
-                            evidence={
-                                "planned_start_time": action.planned_start_time,
-                                "planned_end_time": action.planned_end_time,
-                            },
-                        )
-                    )
+                if action.planned_end_time <= action.planned_start_time:
                     continue
                 for time_step in range(
                     action.planned_start_time,
-                    action.planned_end_time + 1,
+                    action.planned_end_time,
                 ):
                     vertices[
                         (
@@ -461,6 +702,30 @@ class HardConstraintValidator:
         analysis = EnergyRiskAnalyzer(
             BatteryModel(**parameters)
         ).analyze_plan(plan, list(context.robots), list(context.tasks))
+        infeasible_charging_approaches = list(
+            analysis.get("charging_approach_infeasible_actions", [])
+        )
+        if infeasible_charging_approaches:
+            violations.append(
+                HardViolation(
+                    code="charging_approach_energy_infeasible",
+                    message=(
+                        "At least one robot is predicted to deplete before "
+                        "reaching its planned charger."
+                    ),
+                    robot_ids=tuple(
+                        sorted(
+                            {
+                                str(item.get("robot_id"))
+                                for item in infeasible_charging_approaches
+                            }
+                        )
+                    ),
+                    evidence={
+                        "actions": infeasible_charging_approaches,
+                    },
+                )
+            )
         if analysis.get("warnings"):
             violations.append(
                 HardViolation(
@@ -494,6 +759,72 @@ class HardConstraintValidator:
             )
 
     @staticmethod
+    def _validate_narrow_aisle_group_capacity(
+        plan: SchedulePlan,
+        warehouse_map: WarehouseMap | None,
+        violations: list[HardViolation],
+    ) -> None:
+        """Recompute explicit single-lane aisle capacity from path timelines."""
+
+        if warehouse_map is None:
+            return
+        raw_capacities = warehouse_map.metadata.get(
+            "narrow_aisle_capacities",
+            {},
+        )
+        if not isinstance(raw_capacities, Mapping):
+            raw_capacities = {}
+        for aisle_index, aisle in enumerate(warehouse_map.narrow_aisles):
+            cells = {(position.x, position.y) for position in aisle}
+            if not cells:
+                continue
+            raw_capacity = raw_capacities.get(
+                str(aisle_index),
+                raw_capacities.get(
+                    f"aisle_{aisle_index}",
+                    raw_capacities.get("default", 1),
+                ),
+            )
+            try:
+                capacity = max(1, int(raw_capacity))
+            except (TypeError, ValueError):
+                capacity = 1
+            occupancy: dict[int, set[str]] = defaultdict(set)
+            for assignment in plan.assignments:
+                if assignment.path is None:
+                    continue
+                for step in assignment.path.path:
+                    if (step.position.x, step.position.y) in cells:
+                        occupancy[int(step.t)].add(assignment.robot_id)
+            samples = [
+                (time_step, tuple(sorted(robot_ids)))
+                for time_step, robot_ids in sorted(occupancy.items())
+                if len(robot_ids) > capacity
+            ]
+            for start_time, end_time, robot_ids in (
+                _merge_capacity_samples(samples)
+            ):
+                violations.append(
+                    HardViolation(
+                        code="narrow_aisle_capacity_conflict",
+                        robot_ids=robot_ids,
+                        message=(
+                            f"Narrow aisle group {aisle_index} occupancy "
+                            f"exceeds capacity {capacity} from t={start_time} "
+                            f"to t={end_time}."
+                        ),
+                        evidence={
+                            "aisle_index": aisle_index,
+                            "capacity": capacity,
+                            "occupancy": len(robot_ids),
+                            "start_time": start_time,
+                            "end_time": end_time,
+                            "sample_count": end_time - start_time + 1,
+                        },
+                    )
+                )
+
+    @staticmethod
     def _validate_critical_rules(
         plan: SchedulePlan,
         violations: list[HardViolation],
@@ -516,16 +847,6 @@ class HardConstraintValidator:
                         "rule violations."
                     ),
                     evidence={"records": critical_records},
-                )
-            )
-        if str(plan.metrics.get("recommended_next_step", "")).lower() == (
-            "replan_required"
-        ):
-            violations.append(
-                HardViolation(
-                    code="critical_replan_required",
-                    message="Traffic/rule evidence requires replanning before execution.",
-                    evidence={"recommended_next_step": "replan_required"},
                 )
             )
 
@@ -652,3 +973,24 @@ def _step_dict(step: Any) -> dict[str, Any]:
             "y": int(step.position.y),
         },
     }
+
+
+def _merge_capacity_samples(
+    samples: list[tuple[int, tuple[str, ...]]],
+) -> list[tuple[int, int, tuple[str, ...]]]:
+    """Merge consecutive samples for the same robot set into one event."""
+
+    if not samples:
+        return []
+    merged: list[tuple[int, int, tuple[str, ...]]] = []
+    start_time, previous_time = samples[0][0], samples[0][0]
+    robot_ids = samples[0][1]
+    for time_step, current_robot_ids in samples[1:]:
+        if time_step == previous_time + 1 and current_robot_ids == robot_ids:
+            previous_time = time_step
+            continue
+        merged.append((start_time, previous_time, robot_ids))
+        start_time = previous_time = time_step
+        robot_ids = current_robot_ids
+    merged.append((start_time, previous_time, robot_ids))
+    return merged

@@ -11,16 +11,19 @@ def _warehouse_map(
     *,
     workstations: list[Position] | None = None,
     congestion_zones: list[Position] | None = None,
+    narrow_aisles: list[list[Position]] | None = None,
+    metadata: dict | None = None,
 ) -> WarehouseMap:
     return WarehouseMap(
         width=10,
         height=10,
         obstacles=[],
-        narrow_aisles=[],
+        narrow_aisles=narrow_aisles or [],
         workstations=workstations or [],
         delivery_points=[],
         charging_zones=[],
         congestion_zones=congestion_zones or [],
+        metadata=metadata or {},
     )
 
 
@@ -155,6 +158,58 @@ def test_congestion_exposure_and_proximity_are_not_collisions() -> None:
     assert report.proximity_warnings == 1
     assert report.runtime_collision_events == 0
     assert report.edge_swap_events == 0
+
+
+def test_logical_narrow_aisle_samples_merge_into_one_hard_runtime_event() -> None:
+    warehouse_map = _warehouse_map(
+        narrow_aisles=[
+            [
+                Position(x=1, y=1),
+                Position(x=2, y=1),
+                Position(x=3, y=1),
+            ]
+        ],
+        metadata={"narrow_aisle_capacities": {"0": 1}},
+    )
+    frames = [
+        _frame(
+            time_step,
+            [_robot("r1", 1, 1), _robot("r2", 3, 1)],
+        )
+        for time_step in range(3)
+    ]
+
+    report = RuntimeConflictAnalyzer(warehouse_map).analyze(frames)
+
+    assert report.runtime_collision_events == 0
+    assert report.edge_swap_events == 0
+    assert report.runtime_narrow_aisle_capacity_events == 1
+    assert report.narrow_aisle_capacity_samples == 3
+    event = next(
+        item
+        for item in report.event_details
+        if item["event_type"] == "runtime_narrow_aisle_capacity"
+    )
+    assert (event["start_time"], event["end_time"], event["sample_count"]) == (
+        0,
+        2,
+        3,
+    )
+    assert event["metadata"]["capacity"] == 1
+    assert event["metadata"]["max_observed_occupancy"] == 2
+
+    quality = SimulationQualityReport(
+        actual_completion=1.0,
+        deadline_delay=0,
+        collision_count=0,
+        waiting_time=0,
+        energy_failure=0,
+        replan_success=1.0,
+        runtime_narrow_aisle_capacity_events=1,
+    )
+    decision = SimulationQualityGate().evaluate(quality)
+    assert decision["accepted"] is False
+    assert "runtime_narrow_aisle_capacity_detected" in decision["reasons"]
 
 
 def test_quality_gate_uses_real_events_not_legacy_frame_sample_alias() -> None:

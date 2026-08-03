@@ -149,9 +149,20 @@ def test_deadline_uses_all_tasks_and_missing_evidence_scores_zero() -> None:
     assert raw["missing_task_ids"] == ["t3"]
     assert raw["total_lateness"] == 5
     assert raw["average_lateness"] == 2.5
+    assert raw["average_lateness_all_tasks"] == pytest.approx(1.6667)
+    assert raw["average_lateness_late_tasks"] == 5.0
     assert raw["max_lateness"] == 5
+    assert raw["on_time_rate"] == pytest.approx(0.3333)
+    assert raw["deadline_utility"] == 0.5
     # t1 contributes 1, t2 contributes 0.5, and missing t3 contributes 0.
     assert result.deadline_satisfaction_score == 0.5
+
+    applied = GameScoring().apply_score_to_plan(plan, result)
+    assert applied.metrics["deadline_utility"] == 0.5
+    assert applied.metrics["planning_on_time_rate"] == pytest.approx(0.3333)
+    assert applied.metrics["planning_average_lateness_all_tasks"] == pytest.approx(
+        1.6667
+    )
 
 
 def test_load_balance_includes_idle_robot_schedules() -> None:
