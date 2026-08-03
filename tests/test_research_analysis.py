@@ -9,6 +9,7 @@ from pathlib import Path
 from hmars.monitoring.research_campaign import ResearchCampaign
 from scripts.research.analyze_campaign import (
     REQUIRED_ANALYSIS_EVIDENCE_FIELDS,
+    _completed_result_summary,
     analyze_campaign,
     bootstrap_mean_difference_ci,
     complete_blocks,
@@ -33,6 +34,27 @@ def _case(dataset: str, treatment: str, score: float, success: bool = True):
         "canonical_score": score,
         "perfect_completion": success,
     }
+
+
+def test_legacy_inline_result_summary_remains_explicitly_readable(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "input.json").write_text("{}", encoding="utf-8")
+    campaign = ResearchCampaign.create(
+        tmp_path / "campaign",
+        campaign_id="legacy-analysis",
+        cases=[{"case_id": "legacy", "parameters": {}}],
+        config={"phase": "development"},
+        data_paths=[data_dir],
+        git_commit="a" * 40,
+    )
+
+    assert _completed_result_summary(
+        campaign,
+        {"result_summary": {"source": "legacy-inline"}},
+    ) == {"source": "legacy-inline"}
 
 
 def test_pairing_never_imputes_a_missing_treatment() -> None:

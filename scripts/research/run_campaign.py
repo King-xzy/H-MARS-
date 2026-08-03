@@ -1525,8 +1525,12 @@ def execute_campaign(
                 )
                 raise
             schedule_seconds = time.perf_counter() - schedule_started
-            schedule_path = output_dir / "scheduling_result.json"
-            _atomic_json(schedule_path, scheduling)
+            schedule_path = output_dir / "scheduling_result.artifact-ref.json"
+            campaign.write_json_artifact(
+                schedule_path,
+                sanitize_for_persistence(to_jsonable(scheduling)),
+                overwrite=False,
+            )
             produced_paths.append(schedule_path)
             if not scheduling.get("success"):
                 schedule_stage.fail(
@@ -1537,8 +1541,11 @@ def execute_campaign(
                     "Production scheduling returned success=false"
                 )
             schedule_stage.complete(
-                output_paths=[schedule_path, scheduling_output],
-                metadata={"duration_seconds_measured": schedule_seconds},
+                output_paths=[schedule_path],
+                metadata={
+                    "duration_seconds_measured": schedule_seconds,
+                    "runtime_artifact_compaction": "deferred_until_simulation_consumed_schedule",
+                },
             )
 
             simulation_stage = campaign.begin_stage(
@@ -1573,8 +1580,14 @@ def execute_campaign(
                 )
                 raise
             simulation_seconds = time.perf_counter() - simulation_started
-            simulation_summary_path = output_dir / "simulation_result.json"
-            _atomic_json(simulation_summary_path, simulation)
+            simulation_summary_path = (
+                output_dir / "simulation_result.artifact-ref.json"
+            )
+            campaign.write_json_artifact(
+                simulation_summary_path,
+                sanitize_for_persistence(to_jsonable(simulation)),
+                overwrite=False,
+            )
             produced_paths.append(simulation_summary_path)
             if not simulation.get("success"):
                 simulation_stage.fail(
@@ -1586,6 +1599,13 @@ def execute_campaign(
                 output_paths=[simulation_summary_path],
                 metadata={"duration_seconds_measured": simulation_seconds},
             )
+
+            # The simulation has now consumed the in-memory scheduling result.
+            # Only at this boundary may runtime JSON files be replaced by CAS
+            # references; doing so earlier could invalidate a production path
+            # embedded in the scheduling payload.  The compacted runtime tree
+            # is sealed by the completion checkpoint below.
+            compacted_runtime = campaign.compact_json_tree(runtime_output)
 
             summary = build_result_summary(
                 case,
@@ -1599,12 +1619,21 @@ def execute_campaign(
                 scheduling_seconds=schedule_seconds,
                 simulation_seconds=simulation_seconds,
             )
+            summary["artifact_storage"] = _artifact_storage_evidence(
+                campaign,
+                primary_reference_paths=(schedule_path, simulation_summary_path),
+                compacted_runtime=compacted_runtime,
+            )
             _apply_replanning_pairing_integrity(
                 summary,
                 replanning_baselines,
             )
-            summary_path = output_dir / "case_evidence.json"
-            _atomic_json(summary_path, summary)
+            summary_path = output_dir / "case_evidence.artifact-ref.json"
+            campaign.write_json_artifact(
+                summary_path,
+                sanitize_for_persistence(to_jsonable(summary)),
+                overwrite=False,
+            )
             produced_paths.extend([summary_path, runtime_output])
             if not summary["treatment_integrity_valid"]:
                 raise TreatmentIntegrityError(
@@ -1618,6 +1647,19 @@ def execute_campaign(
             )
             counts["completed"] += 1
         except Exception as exc:
+            # No downstream consumer will run after this boundary.  Compact
+            # any large JSON already emitted by a failed scheduling/simulation
+            # attempt so preserved failures do not recreate the original
+            # multi-gigabyte storage problem.  The primary execution error is
+            # never replaced by a secondary compaction error.
+            compaction_failure: str | None = None
+            try:
+                campaign.compact_json_tree(runtime_output)
+            except Exception as storage_exc:
+                compaction_failure = (
+                    f"{type(storage_exc).__name__}: "
+                    f"{sanitize_for_persistence(str(storage_exc))}"
+                )
             campaign.fail_attempt(
                 case_id,
                 claim.attempt_id,
@@ -1627,6 +1669,7 @@ def execute_campaign(
                     "treatment_id": _parameters(case).get("treatment_id"),
                     "failure_type": type(exc).__name__,
                     "duration_seconds": round(time.perf_counter() - started, 6),
+                    "artifact_compaction_failure": compaction_failure,
                 },
             )
             counts["failed"] += 1
@@ -3476,6 +3519,62 @@ def _atomic_json(path: Path, value: Any) -> None:
     finally:
         if temporary.exists():
             temporary.unlink()
+
+
+def _artifact_storage_evidence(
+    campaign: ResearchCampaign,
+    *,
+    primary_reference_paths: Sequence[Path],
+    compacted_runtime: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Return measured logical, compressed, and deduplication evidence."""
+
+    references = [
+        campaign.artifact_store.read_reference(path)
+        for path in primary_reference_paths
+    ]
+    references.extend(
+        {
+            "content_sha256": str(item["content_sha256"]),
+            "uncompressed_size": int(item["uncompressed_size"]),
+            "compressed_size": int(item["compressed_size"]),
+        }
+        for item in compacted_runtime
+    )
+    logical_uncompressed = sum(
+        int(item["uncompressed_size"]) for item in references
+    )
+    logical_compressed = sum(
+        int(item["compressed_size"]) for item in references
+    )
+    unique_by_content: dict[str, Mapping[str, Any]] = {}
+    for item in references:
+        unique_by_content.setdefault(str(item["content_sha256"]), item)
+    physical_compressed = sum(
+        int(item["compressed_size"]) for item in unique_by_content.values()
+    )
+    return {
+        "schema_version": "research_artifact_storage_evidence_v1",
+        "storage": "campaign_local_content_addressed_store",
+        "encoding": "gzip+canonical-json",
+        "reference_count": len(references),
+        "unique_content_count": len(unique_by_content),
+        "deduplicated_reference_count": len(references) - len(unique_by_content),
+        "runtime_compacted_file_count": len(compacted_runtime),
+        "logical_uncompressed_size_bytes": logical_uncompressed,
+        "logical_compressed_size_bytes": logical_compressed,
+        "physical_compressed_size_bytes": physical_compressed,
+        "logical_compression_reduction": (
+            round(1.0 - logical_compressed / logical_uncompressed, 8)
+            if logical_uncompressed
+            else 0.0
+        ),
+        "physical_storage_reduction": (
+            round(1.0 - physical_compressed / logical_uncompressed, 8)
+            if logical_uncompressed
+            else 0.0
+        ),
+    }
 
 
 def _read_json(path: Path) -> dict[str, Any]:

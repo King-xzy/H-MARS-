@@ -8,11 +8,13 @@ from pathlib import Path
 import pytest
 
 from hmars.monitoring.research_campaign import (
+    ARTIFACT_REFERENCE_SUFFIX,
     CampaignIntegrityError,
     CampaignStateError,
     ResearchCampaign,
     hash_file,
 )
+from hmars.monitoring.research_artifact_store import ArtifactIntegrityError
 
 
 def _create_campaign(tmp_path: Path, *, case_count: int = 1) -> tuple[ResearchCampaign, Path]:
@@ -269,6 +271,84 @@ def test_artifacts_outside_campaign_are_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(CampaignStateError, match="inside campaign root"):
         stage.complete(output_paths=[outside])
+
+
+def test_large_duplicate_json_tree_is_compacted_and_deduplicated(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    claim = campaign.claim_case("case_000", resume=True)
+    output_root = campaign.attempt_output_dir(
+        "case_000", claim.attempt_id or ""
+    ) / "runtime"
+    output_root.mkdir()
+    payload = {
+        "frames": [
+            {"state": "stable", "robots": ["robot-01", "robot-02"]}
+            for _ in range(5000)
+        ]
+    }
+    first = output_root / "first.json"
+    second = output_root / "second.json"
+    serialized = json.dumps(payload)
+    first.write_text(serialized, encoding="utf-8")
+    second.write_text(serialized, encoding="utf-8")
+
+    compacted = campaign.compact_json_tree(output_root)
+
+    assert len(compacted) == 2
+    assert not first.exists()
+    assert not second.exists()
+    references = sorted(output_root.glob(f"*{ARTIFACT_REFERENCE_SUFFIX}"))
+    assert len(references) == 2
+    descriptors = [
+        campaign.artifact_store.read_reference(path) for path in references
+    ]
+    assert descriptors[0]["content_sha256"] == descriptors[1]["content_sha256"]
+    assert descriptors[0]["compressed_size"] < descriptors[0]["uncompressed_size"] * 0.05
+    assert len(list(campaign.artifact_store_root.rglob("*.json.gz"))) == 1
+    assert campaign.read_json_artifact(reference_path=references[0]) == payload
+
+
+def test_completed_directory_ref_blob_corruption_fails_without_legacy_fallback(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    claim = campaign.claim_case("case_000", resume=True)
+    output_root = campaign.attempt_output_dir(
+        "case_000", claim.attempt_id or ""
+    ) / "runtime"
+    output_root.mkdir()
+    legacy = output_root / "trace.json"
+    legacy.write_text(
+        json.dumps({"trace": ["same-state"] * 10000}),
+        encoding="utf-8",
+    )
+    [compacted] = campaign.compact_json_tree(output_root)
+    reference_path = campaign.root / compacted["reference_path"]
+    # A separately named legacy file proves that strict reference validation
+    # does not silently recover from another available JSON payload.
+    legacy_fallback = output_root / "trace_legacy.json"
+    legacy_fallback.write_text('{"source":"legacy"}', encoding="utf-8")
+    campaign.complete_attempt(
+        "case_000",
+        claim.attempt_id or "",
+        result_summary={"score": 1.0},
+        output_paths=[output_root],
+    )
+    descriptor = campaign.artifact_store.read_reference(reference_path)
+    blob = campaign.artifact_store_root / descriptor["blob_path"]
+    blob.write_bytes(b"corrupt-gzip")
+
+    valid, reason = campaign.validate_completed_case("case_000")
+
+    assert valid is False
+    assert "nested_artifact_ref_invalid" in reason
+    with pytest.raises(ArtifactIntegrityError):
+        campaign.read_json_artifact(reference_path=reference_path)
+    assert campaign.read_json_artifact(legacy_path=legacy_fallback) == {
+        "source": "legacy"
+    }
 
 
 def test_secret_like_values_in_errors_are_redacted(

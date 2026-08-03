@@ -237,6 +237,42 @@ class FakeExecutor:
         }
 
 
+class LargeDuplicateRuntimeExecutor(FakeExecutor):
+    """Emit the same large trace in both runtime stages for CAS coverage."""
+
+    @staticmethod
+    def _write_duplicate(output_root: Path) -> None:
+        output_root.mkdir(parents=True, exist_ok=True)
+        (output_root / "large_duplicate.json").write_text(
+            json.dumps({"samples": ["identical-runtime-sample"] * 10000}),
+            encoding="utf-8",
+        )
+
+    def run_scheduling(
+        self,
+        case: Mapping[str, Any],
+        output_root: Path,
+        run_id: str,
+    ) -> dict[str, Any]:
+        result = super().run_scheduling(case, output_root, run_id)
+        self._write_duplicate(output_root)
+        return result
+
+    def run_simulation(
+        self,
+        case: Mapping[str, Any],
+        output_root: Path,
+        scheduling: Mapping[str, Any],
+        run_id: str,
+    ) -> dict[str, Any]:
+        # The runner must not compact scheduling runtime files before the
+        # simulation has consumed the scheduling result.
+        assert scheduling["success"] is True
+        result = super().run_simulation(case, output_root, scheduling, run_id)
+        self._write_duplicate(output_root)
+        return result
+
+
 def _campaign(tmp_path: Path):
     return create_campaign(
         campaign_root=tmp_path / "campaign",
@@ -471,16 +507,86 @@ def test_fake_smoke_run_is_isolated_completed_and_resumable(tmp_path: Path) -> N
     assert evidence["execution_runtime_narrow_aisle_capacity_events"] == 0
     assert evidence["llm_invoked"] is False
     assert evidence["plan_fingerprint"]
-    assert (
+    assert evidence["artifact_storage"]["storage"] == (
+        "campaign_local_content_addressed_store"
+    )
+    assert evidence["artifact_storage"]["reference_count"] == 2
+    attempt_outputs = (
         Path(campaign.root)
         / "attempts"
         / campaign.case_ids()[0]
         / "attempt_0001"
         / "outputs"
+    )
+    schedule_reference = attempt_outputs / "scheduling_result.artifact-ref.json"
+    simulation_reference = attempt_outputs / "simulation_result.artifact-ref.json"
+    evidence_reference = attempt_outputs / "case_evidence.artifact-ref.json"
+    result_reference = attempt_outputs / "result_summary.artifact-ref.json"
+    assert schedule_reference.is_file()
+    assert simulation_reference.is_file()
+    assert evidence_reference.is_file()
+    assert result_reference.is_file()
+    assert not (attempt_outputs / "scheduling_result.json").exists()
+    assert not (attempt_outputs / "simulation_result.json").exists()
+    assert campaign.read_json_artifact(reference_path=schedule_reference)[
+        "success"
+    ] is True
+    assert campaign.read_json_artifact(reference_path=simulation_reference)[
+        "success"
+    ] is True
+    assert (
+        campaign.artifact_store.read_reference(evidence_reference)[
+            "content_sha256"
+        ]
+        == campaign.artifact_store.read_reference(result_reference)[
+            "content_sha256"
+        ]
+    )
+    assert (
+        attempt_outputs
         / "runtime"
         / "scheduling"
         / "algorithm_trace.json"
     ).is_file()
+
+
+def test_runner_compacts_runtime_after_simulation_and_deduplicates(
+    tmp_path: Path,
+) -> None:
+    campaign = _campaign(tmp_path)
+    result = execute_campaign(
+        campaign.root,
+        executor=LargeDuplicateRuntimeExecutor(),
+        verify_environment=False,
+    )
+    assert result["execution_counts"]["completed"] == 1
+    outputs = (
+        campaign.attempts_dir
+        / campaign.case_ids()[0]
+        / "attempt_0001"
+        / "outputs"
+    )
+    scheduling_ref = (
+        outputs / "runtime" / "scheduling" / "large_duplicate.artifact-ref.json"
+    )
+    simulation_ref = (
+        outputs / "runtime" / "simulation" / "large_duplicate.artifact-ref.json"
+    )
+    assert scheduling_ref.is_file()
+    assert simulation_ref.is_file()
+    assert not scheduling_ref.with_name("large_duplicate.json").exists()
+    assert not simulation_ref.with_name("large_duplicate.json").exists()
+    first = campaign.artifact_store.read_reference(scheduling_ref)
+    second = campaign.artifact_store.read_reference(simulation_ref)
+    assert first["content_sha256"] == second["content_sha256"]
+    evidence = campaign.rebuild_summary()["completed_cases"][0][
+        "result_summary"
+    ]["artifact_storage"]
+    assert evidence["runtime_compacted_file_count"] == 2
+    assert evidence["deduplicated_reference_count"] == 1
+    assert evidence["physical_storage_reduction"] > 0.9
+    valid, reason = campaign.validate_completed_case(campaign.case_ids()[0])
+    assert (valid, reason) == (True, "verified_completed")
 
 
 def test_failed_attempt_is_preserved_then_resume_completes(tmp_path: Path) -> None:

@@ -22,8 +22,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
+from hmars.monitoring.research_artifact_store import (
+    ArtifactStoreError,
+    ResearchArtifactStore,
+)
+
 
 SCHEMA_VERSION = "1.0"
+ARTIFACT_STORAGE_VERSION = 1
+ARTIFACT_REFERENCE_SUFFIX = ".artifact-ref.json"
+DEFAULT_CAS_JSON_THRESHOLD_BYTES = 64 * 1024
 _CASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SENSITIVE_KEY_PATTERN = re.compile(
     r"(?:^|_)(?:api_?key|secret|password|authorization|auth_?header|"
@@ -342,6 +350,12 @@ class ResearchCampaign:
         self.checksums_dir = self.root / "checksums"
         self.summary_path = self.root / "summary.json"
         self.evidence_snapshot_path = self.root / "evidence_snapshot.json"
+        # The CAS is campaign-local.  ``ResearchArtifactStore`` creates no
+        # directories while it is only being read, so opening a legacy
+        # campaign remains a read-only operation until a new artifact is
+        # explicitly persisted.
+        self.artifact_store_root = self.root / "artifact_store"
+        self.artifact_store = ResearchArtifactStore(self.artifact_store_root)
         self._thread_lock = threading.RLock()
         if not self.manifest_path.is_file() or not self.matrix_path.is_file():
             raise CampaignError(f"Campaign is not initialized: {self.root}")
@@ -365,7 +379,13 @@ class ResearchCampaign:
         if root_path.exists() and any(root_path.iterdir()):
             raise FileExistsError(f"Campaign directory is not empty: {root_path}")
         root_path.mkdir(parents=True, exist_ok=True)
-        for name in ("cases", "attempts", "checkpoints", "checksums"):
+        for name in (
+            "cases",
+            "attempts",
+            "checkpoints",
+            "checksums",
+            "artifact_store",
+        ):
             (root_path / name).mkdir(parents=True, exist_ok=True)
 
         sanitized_config = sanitize_for_persistence(config)
@@ -403,6 +423,13 @@ class ResearchCampaign:
                 "checksums": "checksums",
                 "summary": "summary.json",
                 "evidence_snapshot": "evidence_snapshot.json",
+                "artifact_store": "artifact_store",
+            },
+            "artifact_storage": {
+                "version": ARTIFACT_STORAGE_VERSION,
+                "encoding": "gzip+canonical-json",
+                "json_threshold_bytes": DEFAULT_CAS_JSON_THRESHOLD_BYTES,
+                "reference_suffix": ARTIFACT_REFERENCE_SUFFIX,
             },
             "credential_policy": "Credential values are redacted and must never be persisted.",
         }
@@ -636,6 +663,122 @@ class ResearchCampaign:
         self._require_attempt(case_id, attempt_id)
         return self.attempts_dir / case_id / attempt_id / "outputs"
 
+    def write_json_artifact(
+        self,
+        path: str | Path,
+        value: Any,
+        *,
+        overwrite: bool = False,
+    ) -> Path:
+        """Persist JSON in the campaign CAS and write one lightweight ref.
+
+        ``path`` names the reference descriptor, not a plain JSON payload.  A
+        caller must use the explicit ``*.artifact-ref.json`` suffix so a
+        descriptor can never be mistaken for a legacy result document.
+        """
+
+        reference_path = self._campaign_local_path(path)
+        if not reference_path.name.endswith(ARTIFACT_REFERENCE_SUFFIX):
+            raise CampaignStateError(
+                "CAS references must use the explicit "
+                f"{ARTIFACT_REFERENCE_SUFFIX!r} suffix: {reference_path}"
+            )
+        reference = self.artifact_store.put_json(
+            sanitize_for_persistence(value)
+        )
+        self.artifact_store.write_reference(
+            reference_path,
+            reference,
+            overwrite=overwrite,
+        )
+        return reference_path
+
+    def read_json_artifact(
+        self,
+        *,
+        reference_path: str | Path | None = None,
+        legacy_path: str | Path | None = None,
+    ) -> Any:
+        """Read one explicitly selected CAS reference or legacy JSON file.
+
+        Passing both paths is rejected.  Most importantly, selecting a CAS
+        reference never falls back to ``legacy_path`` after an integrity,
+        schema, or missing-blob failure.
+        """
+
+        selected_count = int(reference_path is not None) + int(legacy_path is not None)
+        if selected_count != 1:
+            raise ValueError("Select exactly one of reference_path or legacy_path")
+        if reference_path is not None:
+            selected = self._campaign_local_path(reference_path)
+            if not selected.name.endswith(ARTIFACT_REFERENCE_SUFFIX):
+                raise CampaignStateError(
+                    "reference_path must identify an explicit artifact-ref JSON file"
+                )
+            return self.artifact_store.read_artifact(reference_path=selected)
+        selected = self._campaign_local_path(legacy_path)  # type: ignore[arg-type]
+        if selected.name.endswith(ARTIFACT_REFERENCE_SUFFIX):
+            raise CampaignStateError(
+                "legacy_path cannot identify an artifact reference descriptor"
+            )
+        return self.artifact_store.read_artifact(legacy_path=selected)
+
+    def compact_json_tree(
+        self,
+        root: str | Path,
+        *,
+        minimum_size_bytes: int = DEFAULT_CAS_JSON_THRESHOLD_BYTES,
+    ) -> list[dict[str, Any]]:
+        """Replace large JSON files below *root* with verified CAS refs.
+
+        The source file is removed only after both the immutable blob and its
+        descriptor have been published and verified.  This method is intended
+        for a newly-created attempt staging directory before the stage is
+        checkpointed; it never traverses the campaign CAS itself.
+        """
+
+        if minimum_size_bytes < 0:
+            raise ValueError("minimum_size_bytes must be non-negative")
+        tree_root = self._campaign_local_path(root)
+        if not tree_root.is_dir():
+            raise FileNotFoundError(tree_root)
+        try:
+            tree_root.relative_to(self.artifact_store_root)
+        except ValueError:
+            pass
+        else:
+            raise CampaignStateError("The artifact store cannot compact itself")
+
+        compacted: list[dict[str, Any]] = []
+        for legacy_path in sorted(tree_root.rglob("*.json")):
+            if legacy_path.name.endswith(ARTIFACT_REFERENCE_SUFFIX):
+                continue
+            size_bytes = legacy_path.stat().st_size
+            if size_bytes < minimum_size_bytes:
+                continue
+            try:
+                value = json.loads(legacy_path.read_text(encoding="utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise CampaignIntegrityError(
+                    f"Cannot compact invalid UTF-8 JSON artifact: {legacy_path}"
+                ) from exc
+            reference_path = legacy_path.with_name(
+                f"{legacy_path.name[:-5]}{ARTIFACT_REFERENCE_SUFFIX}"
+            )
+            self.write_json_artifact(reference_path, value, overwrite=False)
+            reference = self.artifact_store.read_reference(reference_path)
+            legacy_path.unlink()
+            compacted.append(
+                {
+                    "legacy_path": self._relative(legacy_path),
+                    "reference_path": self._relative(reference_path),
+                    "content_sha256": reference["content_sha256"],
+                    "uncompressed_size": reference["uncompressed_size"],
+                    "compressed_size": reference["compressed_size"],
+                }
+            )
+        return compacted
+
     def begin_stage(
         self,
         case_id: str,
@@ -774,8 +917,12 @@ class ResearchCampaign:
         with self._thread_lock:
             attempt = self._require_running_attempt(case_id, attempt_id)
             output_dir = self.attempt_output_dir(case_id, attempt_id)
-            summary_artifact = output_dir / "result_summary.json"
-            _atomic_write_json(summary_artifact, result_summary, overwrite=False)
+            summary_artifact = output_dir / "result_summary.artifact-ref.json"
+            self.write_json_artifact(
+                summary_artifact,
+                result_summary,
+                overwrite=False,
+            )
             paths = [*output_paths, summary_artifact]
             artifacts = self._artifact_records(paths)
             checkpoint = {
@@ -793,6 +940,8 @@ class ResearchCampaign:
                 "data_hash": self.manifest["data_hash"],
                 "outputs": artifacts,
                 "output_hash": hash_json(artifacts),
+                "artifact_storage_version": ARTIFACT_STORAGE_VERSION,
+                "result_summary_artifact": self._relative(summary_artifact),
                 "result_summary": sanitize_for_persistence(result_summary),
             }
             checkpoint_path = self.checkpoints_dir / case_id / attempt_id / "completion.json"
@@ -843,6 +992,7 @@ class ResearchCampaign:
                     "duration_seconds": checkpoint["duration_seconds"],
                     "output_hash": checkpoint["output_hash"],
                     "checkpoint": self._relative(checkpoint_path),
+                    "result_summary_artifact": self._relative(summary_artifact),
                 },
             )
             self._refresh_campaign_status()
@@ -954,8 +1104,29 @@ class ResearchCampaign:
                 valid, reason = self._validate_artifact_record(artifact)
                 if not valid:
                     return False, reason
+            result_summary_artifact = checkpoint.get("result_summary_artifact")
+            if result_summary_artifact is not None:
+                if checkpoint.get("artifact_storage_version") != ARTIFACT_STORAGE_VERSION:
+                    return False, "result_summary_artifact_storage_version_mismatch"
+                stored_summary = self.read_json_artifact(
+                    reference_path=str(result_summary_artifact)
+                )
+                if not isinstance(stored_summary, Mapping):
+                    return False, "result_summary_artifact_not_object"
+                if hash_json(stored_summary) != hash_json(
+                    sanitize_for_persistence(checkpoint.get("result_summary", {}))
+                ):
+                    return False, "result_summary_artifact_payload_mismatch"
             return True, "verified_completed"
-        except (CampaignError, FileNotFoundError, OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        except (
+            ArtifactStoreError,
+            CampaignError,
+            FileNotFoundError,
+            OSError,
+            ValueError,
+            TypeError,
+            json.JSONDecodeError,
+        ) as exc:
             return False, f"validation_error:{type(exc).__name__}"
 
     def rebuild_summary(self) -> dict[str, Any]:
@@ -979,6 +1150,24 @@ class ResearchCampaign:
                     status_counts["invalid_completed"] += 1
                     continue
                 checkpoint = _read_json(self._resolve_recorded_path(state["completion_checkpoint"]))
+                result_summary_artifact = checkpoint.get("result_summary_artifact")
+                if result_summary_artifact is not None:
+                    result_summary = self.read_json_artifact(
+                        reference_path=str(result_summary_artifact)
+                    )
+                    result_summary_storage = {
+                        "format": "cas_reference",
+                        "path": str(result_summary_artifact),
+                    }
+                else:
+                    # Compatibility is intentionally explicit: a legacy
+                    # checkpoint has no CAS locator, so only its inline result
+                    # is selected.  No failed CAS read can reach this branch.
+                    result_summary = checkpoint.get("result_summary", {})
+                    result_summary_storage = {
+                        "format": "legacy_inline",
+                        "path": None,
+                    }
                 status_counts["completed"] += 1
                 completed_cases.append(
                     {
@@ -987,7 +1176,8 @@ class ResearchCampaign:
                         "case_input_hash": checkpoint.get("case_input_hash"),
                         "output_hash": checkpoint.get("output_hash"),
                         "duration_seconds": checkpoint.get("duration_seconds"),
-                        "result_summary": checkpoint.get("result_summary", {}),
+                        "result_summary": result_summary,
+                        "result_summary_storage": result_summary_storage,
                     }
                 )
             elif status in status_counts:
@@ -1257,14 +1447,33 @@ class ResearchCampaign:
                 continue
             seen.add(relative)
             if path.is_file():
-                records.append(
-                    {
-                        "path": relative,
-                        "kind": "file",
-                        "sha256": hash_file(path),
-                        "size_bytes": path.stat().st_size,
-                    }
-                )
+                if path.name.endswith(ARTIFACT_REFERENCE_SUFFIX):
+                    reference = self.artifact_store.read_reference(path)
+                    # Read once here so a checkpoint can never seal a dangling
+                    # or corrupt descriptor.
+                    self.artifact_store.get_json(reference)
+                    records.append(
+                        {
+                            "path": relative,
+                            "kind": "artifact_ref",
+                            "sha256": hash_file(path),
+                            "size_bytes": path.stat().st_size,
+                            "content_sha256": reference["content_sha256"],
+                            "storage_sha256": reference["storage_sha256"],
+                            "uncompressed_size": reference["uncompressed_size"],
+                            "compressed_size": reference["compressed_size"],
+                            "blob_path": reference["blob_path"],
+                        }
+                    )
+                else:
+                    records.append(
+                        {
+                            "path": relative,
+                            "kind": "file",
+                            "sha256": hash_file(path),
+                            "size_bytes": path.stat().st_size,
+                        }
+                    )
             elif path.is_dir():
                 entries = _tree_entries(path)
                 records.append(
@@ -1295,12 +1504,54 @@ class ResearchCampaign:
             if path.stat().st_size != artifact.get("size_bytes"):
                 return False, f"artifact_size_mismatch:{artifact.get('path')}"
             return True, "valid"
+        if artifact.get("kind") == "artifact_ref":
+            if not path.is_file():
+                return False, f"artifact_missing:{artifact.get('path')}"
+            if not path.name.endswith(ARTIFACT_REFERENCE_SUFFIX):
+                return False, f"artifact_ref_suffix_mismatch:{artifact.get('path')}"
+            if hash_file(path) != artifact.get("sha256"):
+                return False, f"artifact_hash_mismatch:{artifact.get('path')}"
+            if path.stat().st_size != artifact.get("size_bytes"):
+                return False, f"artifact_size_mismatch:{artifact.get('path')}"
+            try:
+                reference = self.artifact_store.read_reference(path)
+                self.artifact_store.get_json(reference)
+            except ArtifactStoreError as exc:
+                return (
+                    False,
+                    f"artifact_ref_invalid:{artifact.get('path')}:"
+                    f"{type(exc).__name__}",
+                )
+            for field in (
+                "content_sha256",
+                "storage_sha256",
+                "uncompressed_size",
+                "compressed_size",
+                "blob_path",
+            ):
+                if artifact.get(field) != reference.get(field):
+                    return (
+                        False,
+                        f"artifact_ref_metadata_mismatch:{artifact.get('path')}:{field}",
+                    )
+            return True, "valid"
         if artifact.get("kind") == "directory":
             if not path.is_dir():
                 return False, f"artifact_missing:{artifact.get('path')}"
             entries = _tree_entries(path)
             if hash_json(entries) != artifact.get("sha256"):
                 return False, f"artifact_hash_mismatch:{artifact.get('path')}"
+            for reference_path in sorted(path.rglob(f"*{ARTIFACT_REFERENCE_SUFFIX}")):
+                try:
+                    reference = self.artifact_store.read_reference(reference_path)
+                    self.artifact_store.get_json(reference)
+                except ArtifactStoreError as exc:
+                    nested = reference_path.relative_to(path).as_posix()
+                    return (
+                        False,
+                        f"nested_artifact_ref_invalid:{artifact.get('path')}/"
+                        f"{nested}:{type(exc).__name__}",
+                    )
             return True, "valid"
         return False, "invalid_artifact_kind"
 
@@ -1311,6 +1562,17 @@ class ResearchCampaign:
         except ValueError as exc:
             raise CampaignIntegrityError(f"Recorded path escapes campaign root: {relative}") from exc
         return path
+
+    def _campaign_local_path(self, raw_path: str | Path) -> Path:
+        path = Path(raw_path)
+        resolved = path.resolve() if path.is_absolute() else (self.root / path).resolve()
+        try:
+            resolved.relative_to(self.root)
+        except ValueError as exc:
+            raise CampaignStateError(
+                f"Research artifacts must be inside campaign root: {resolved}"
+            ) from exc
+        return resolved
 
     def _relative(self, path: Path) -> str:
         return path.resolve().relative_to(self.root).as_posix()

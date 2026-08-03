@@ -256,7 +256,7 @@ def _collect_analysis_records(
                 }
             )
             continue
-        record = completed.get("result_summary", {})
+        record = _completed_result_summary(campaign, completed)
         if not isinstance(record, Mapping):
             excluded.append({"case_id": case_id, "reason": "invalid_result_summary"})
             continue
@@ -441,6 +441,48 @@ def _collect_analysis_records(
             )
             flow.append(alias_flow)
     return valid, excluded, flow
+
+
+def _completed_result_summary(
+    campaign: ResearchCampaign,
+    completed: Mapping[str, Any],
+) -> Any:
+    """Load a completed result through one unambiguous storage path.
+
+    New campaign summaries carry an explicit CAS locator.  A descriptor/blob
+    error propagates and aborts analysis; it never falls through to the inline
+    copy.  Old summaries have no locator and retain their legacy inline read
+    contract.
+    """
+
+    storage = completed.get("result_summary_storage")
+    if storage is None:
+        return completed.get("result_summary", {})
+    if not isinstance(storage, Mapping):
+        raise CampaignIntegrityError("Invalid result_summary_storage record.")
+    storage_format = storage.get("format")
+    if storage_format == "cas_reference":
+        reference_path = storage.get("path")
+        if not isinstance(reference_path, str) or not reference_path:
+            raise CampaignIntegrityError(
+                "CAS result summary is missing its explicit reference path."
+            )
+        stored = campaign.read_json_artifact(reference_path=reference_path)
+        inline = completed.get("result_summary", {})
+        if hash_json(stored) != hash_json(inline):
+            raise CampaignIntegrityError(
+                "CAS result summary does not match the completion summary."
+            )
+        return stored
+    if storage_format == "legacy_inline":
+        if storage.get("path") is not None:
+            raise CampaignIntegrityError(
+                "Legacy inline result summary must not declare an artifact path."
+            )
+        return completed.get("result_summary", {})
+    raise CampaignIntegrityError(
+        f"Unsupported result summary storage format: {storage_format!r}"
+    )
 
 
 def _flow_record(
