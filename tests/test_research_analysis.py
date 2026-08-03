@@ -6,11 +6,18 @@ import json
 import math
 from pathlib import Path
 
-from hmars.monitoring.research_campaign import ResearchCampaign
+import pytest
+
+from hmars.monitoring.research_campaign import (
+    CampaignIntegrityError,
+    ResearchCampaign,
+)
 from scripts.research.analyze_campaign import (
     REQUIRED_ANALYSIS_EVIDENCE_FIELDS,
     _completed_result_summary,
+    aggregate_scenario_clusters,
     analyze_campaign,
+    build_llm_mode_comparisons,
     bootstrap_mean_difference_ci,
     complete_blocks,
     friedman_test,
@@ -140,6 +147,247 @@ def test_holm_adjustment_is_monotone_in_sorted_p_values() -> None:
     assert adjusted["a"] == 0.03
     assert adjusted["c"] == 0.06
     assert adjusted["b"] == 0.06
+
+
+def _repeat_record(
+    scenario: int,
+    treatment: str,
+    mode: str,
+    repeat: int,
+    score: float,
+    *,
+    safe: bool = True,
+    independently_executed: bool = True,
+) -> tuple[dict, dict]:
+    cluster_id = f"cluster-{scenario:02d}"
+    run_id = f"run-{scenario:02d}-{treatment}-{mode}-{repeat}"
+    record = {
+        "case_id": run_id,
+        "run_record_id": run_id,
+        "scenario_cluster_id": cluster_id,
+        "mode_repeat_pair_id": f"pair-{scenario:02d}-{treatment}-{repeat}",
+        "dataset_hash": f"dataset-{scenario:02d}",
+        "run_mode": mode,
+        "repeat": repeat,
+        "analysis_family": "collaboration",
+        "analysis_treatment_id": treatment,
+        "canonical_score": score,
+        "completion_rate": 1.0 if safe else 0.9,
+        "runtime_collision_events": 0 if safe else 1,
+        "edge_swap_events": 0,
+        "energy_failure_count": 0,
+        "failed_tasks": 0 if safe else 1,
+        "hard_constraint_feasible": safe,
+        "perfect_completion": safe,
+        "zero_execution_failure": safe,
+        "planning_plan_fingerprint": f"plan-{scenario:02d}-{treatment}",
+        "simulation_final_plan_fingerprint": (
+            f"final-{scenario:02d}-{treatment}"
+        ),
+        "executed_independently": independently_executed,
+    }
+    flow = {
+        key: record[key]
+        for key in (
+            "case_id",
+            "run_record_id",
+            "scenario_cluster_id",
+            "mode_repeat_pair_id",
+            "run_mode",
+            "repeat",
+            "analysis_family",
+            "analysis_treatment_id",
+            "executed_independently",
+        )
+    }
+    flow.update(
+        {
+            "outcome_status": "completed_valid",
+            "valid_completed": True,
+            "llm_fallback_or_failed": False,
+        }
+    )
+    return record, flow
+
+
+def test_llm_repeats_are_aggregated_to_25_scenario_inferential_units() -> None:
+    cases: list[dict] = []
+    flow: list[dict] = []
+    for scenario in range(25):
+        for treatment, base in (("M0", 0.50), ("M4", 0.70)):
+            for repeat in (1, 2, 3):
+                record, run_flow = _repeat_record(
+                    scenario,
+                    treatment,
+                    "fast_real",
+                    repeat,
+                    base + repeat * 0.01,
+                    safe=not (scenario == 0 and treatment == "M4" and repeat == 2),
+                )
+                cases.append(record)
+                flow.append(run_flow)
+
+    units, cluster_flow, exclusions, diagnostics = aggregate_scenario_clusters(
+        cases,
+        flow,
+        metrics=("canonical_score", "completion_rate"),
+    )
+
+    assert exclusions == []
+    assert len(units) == 50
+    assert len(cluster_flow) == 50
+    pairs = paired_values(units, "M0", "M4", "canonical_score")
+    assert len(pairs) == 25
+    assert pairs[0] == pytest.approx((0.52, 0.72))
+    first_m4 = next(
+        item
+        for item in units
+        if item["scenario_cluster_id"] == "cluster-00"
+        and item["analysis_treatment_id"] == "M4"
+    )
+    assert first_m4["zero_execution_failure"] is False
+    assert first_m4["any_runtime_collision_event"] is True
+    summary = first_m4["repeat_metric_summaries"]["canonical_score"]
+    assert summary["count"] == 3
+    assert summary["mean"] == pytest.approx(0.72)
+    assert summary["standard_deviation"] == pytest.approx(0.01)
+    assert summary["minimum"] == pytest.approx(0.71)
+    assert summary["maximum"] == pytest.approx(0.73)
+    assert summary["range"] == pytest.approx(0.02)
+    assert len(diagnostics) == 50
+
+
+def test_failed_real_llm_repeat_cannot_be_masked_by_two_successes() -> None:
+    cases: list[dict] = []
+    flow: list[dict] = []
+    for repeat in (1, 2, 3):
+        record, run_flow = _repeat_record(
+            0,
+            "M4",
+            "fast_real",
+            repeat,
+            0.8 + repeat * 0.01,
+        )
+        if repeat == 2:
+            run_flow.update(
+                {
+                    "outcome_status": "completed_invalid",
+                    "valid_completed": False,
+                    "llm_fallback_or_failed": True,
+                }
+            )
+        else:
+            cases.append(record)
+        flow.append(run_flow)
+
+    units, cluster_flow, exclusions, diagnostics = aggregate_scenario_clusters(
+        cases,
+        flow,
+        metrics=("canonical_score",),
+    )
+
+    assert units == []
+    assert len(exclusions) == 1
+    assert exclusions[0]["failed_or_fallback_repeat_count"] == 1
+    assert cluster_flow[0]["valid_completed"] is False
+    assert cluster_flow[0]["repeat_failure_rate"] == pytest.approx(1 / 3)
+    assert cluster_flow[0]["llm_fallback_or_failed_repeat_count"] == 1
+    assert diagnostics[0]["outcome_status"] == "cluster_incomplete"
+
+
+def test_deterministic_repeats_require_identical_plan_fingerprints() -> None:
+    cases: list[dict] = []
+    flow: list[dict] = []
+    for repeat in (1, 2, 3):
+        record, run_flow = _repeat_record(
+            0,
+            "A3",
+            "deterministic",
+            repeat,
+            0.8,
+        )
+        cases.append(record)
+        flow.append(run_flow)
+    units, _, _, _ = aggregate_scenario_clusters(
+        cases,
+        flow,
+        metrics=("canonical_score",),
+    )
+    assert len(units) == 1
+
+    cases[-1]["simulation_final_plan_fingerprint"] = "divergent-final-plan"
+    with pytest.raises(CampaignIntegrityError, match="fingerprints diverged"):
+        aggregate_scenario_clusters(
+            cases,
+            flow,
+            metrics=("canonical_score",),
+        )
+
+
+def test_llm_mode_comparisons_pair_scenario_clusters_and_ignore_g5_alias() -> None:
+    cases: list[dict] = []
+    flow: list[dict] = []
+    for scenario in range(25):
+        for mode, base in (
+            ("mock", 0.70),
+            ("fast_real", 0.75),
+            ("full_real", 0.80),
+        ):
+            for repeat in (1, 2, 3):
+                record, run_flow = _repeat_record(
+                    scenario,
+                    "M4",
+                    mode,
+                    repeat,
+                    base + repeat * 0.001,
+                )
+                cases.append(record)
+                flow.append(run_flow)
+                alias = dict(record)
+                alias.update(
+                    {
+                        "analysis_family": "debate",
+                        "analysis_treatment_id": "G5",
+                        "executed_independently": False,
+                    }
+                )
+                alias_flow = dict(run_flow)
+                alias_flow.update(
+                    {
+                        "analysis_family": "debate",
+                        "analysis_treatment_id": "G5",
+                        "executed_independently": False,
+                    }
+                )
+                cases.append(alias)
+                flow.append(alias_flow)
+
+    units, cluster_flow, exclusions, _ = aggregate_scenario_clusters(
+        cases,
+        flow,
+        metrics=("canonical_score",),
+    )
+    assert exclusions == []
+    comparisons = build_llm_mode_comparisons(
+        units,
+        cluster_flow,
+        metrics=("canonical_score",),
+        bootstrap_samples=1000,
+        permutation_samples=1000,
+        random_seed=7,
+    )
+    continuous = [
+        item
+        for item in comparisons
+        if item["metric"] == "canonical_score"
+    ]
+    assert len(continuous) == 3
+    assert {item["analysis_treatment_id"] for item in continuous} == {"M4"}
+    assert {item["pair_count"] for item in continuous} == {25}
+    assert all(
+        item["permutation"]["resampling_unit"] == "scenario_cluster"
+        for item in continuous
+    )
 
 
 def test_analysis_writes_csv_json_and_excludes_invalid_completed_contract(

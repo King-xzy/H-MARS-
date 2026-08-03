@@ -39,6 +39,7 @@ def main() -> int:
         _print_json(
             {
                 "ledger_valid": campaign.verify_ledger(),
+                "failure_manifest_valid": campaign.verify_failure_manifest(),
                 "snapshot_valid": (
                     campaign.verify_evidence_snapshot()
                     if campaign.evidence_snapshot_path.exists()

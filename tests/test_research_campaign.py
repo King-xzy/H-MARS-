@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 
+import hmars.monitoring.research_campaign as research_campaign_module
 from hmars.monitoring.research_campaign import (
     ARTIFACT_REFERENCE_SUFFIX,
+    CampaignError,
     CampaignIntegrityError,
     CampaignStateError,
     ResearchCampaign,
     hash_file,
+    hash_json,
 )
 from hmars.monitoring.research_artifact_store import ArtifactIntegrityError
 
@@ -69,12 +73,14 @@ def test_create_records_required_structure_and_provenance(tmp_path: Path) -> Non
     assert campaign.attempts_dir.is_dir()
     assert campaign.checkpoints_dir.is_dir()
     assert campaign.checksums_dir.is_dir()
+    assert campaign.failure_manifest_path.is_file()
     manifest = campaign.manifest
     assert manifest["git_commit"] == "a" * 40
     assert len(manifest["config_hash"]) == 64
     assert len(manifest["data_hash"]) == 64
     assert len(manifest["matrix_hash"]) == 64
     assert campaign.verify_ledger() is True
+    assert campaign.verify_failure_manifest() is True
 
     persisted = "\n".join(
         path.read_text(encoding="utf-8")
@@ -156,6 +162,187 @@ def test_running_attempt_is_marked_abandoned_without_overwrite(tmp_path: Path) -
     assert json.loads(recovery.read_text(encoding="utf-8"))["status"] == "abandoned_after_interruption"
 
 
+def test_failure_manifest_preserves_all_historical_failure_outcomes(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+
+    failed = campaign.claim_case("case_000", resume=True)
+    failed_stage = campaign.begin_stage(
+        "case_000",
+        failed.attempt_id or "",
+        "simulation",
+        input_payload={"seed": 1},
+    )
+    failed_stage.fail(RuntimeError("stage failed"))
+    campaign.fail_attempt(
+        "case_000",
+        failed.attempt_id or "",
+        RuntimeError("worker failed"),
+        result_summary={"partial_score": 0.2},
+    )
+
+    interrupted = campaign.claim_case("case_000", resume=True)
+    campaign.begin_stage(
+        "case_000",
+        interrupted.attempt_id or "",
+        "algorithm_scheduling",
+        input_payload={"seed": 2},
+    )
+    timeout = campaign.claim_case("case_000", resume=True)
+    campaign.fail_attempt(
+        "case_000",
+        timeout.attempt_id or "",
+        TimeoutError("controlled time limit"),
+        result_summary={"partial_score": 0.4, "failure_type": "TimeoutError"},
+    )
+
+    _complete_case(campaign)
+    manifest = campaign.rebuild_failure_manifest()
+
+    assert manifest["failure_count"] == 3
+    assert manifest["status_counts"] == {
+        "failed": 1,
+        "timeout": 1,
+        "abandoned_after_interruption": 1,
+    }
+    by_attempt = {item["attempt_id"]: item for item in manifest["failures"]}
+    assert set(by_attempt) == {"attempt_0001", "attempt_0002", "attempt_0003"}
+    assert by_attempt["attempt_0001"]["stage"]["status"] == "failed"
+    assert by_attempt["attempt_0001"]["result_summary"] == {
+        "partial_score": 0.2
+    }
+    assert by_attempt["attempt_0001"]["terminal_result"]["sha256"]
+    assert by_attempt["attempt_0002"]["terminal_status"] == (
+        "abandoned_after_interruption"
+    )
+    assert by_attempt["attempt_0002"]["stage"]["status"] == "interrupted"
+    assert by_attempt["attempt_0002"]["recovery_record"]["sha256"]
+    assert by_attempt["attempt_0003"]["terminal_status"] == "timeout"
+    assert by_attempt["attempt_0003"]["error_type"] == "TimeoutError"
+    assert all(item["source_integrity_verified"] for item in manifest["failures"])
+    assert campaign.verify_failure_manifest() is True
+
+    locator = campaign.manifest["failure_manifest"]
+    assert locator["path"] == "failure_manifest.json"
+    assert locator["sha256"] == hash_file(campaign.failure_manifest_path)
+    assert any(
+        record["event_type"] == "failure_manifest_rebuilt"
+        and record["payload"]["failure_manifest_sha256"] == locator["sha256"]
+        for record in campaign._ledger_records()
+    )
+
+
+def test_historical_failure_tampering_cannot_be_rebuilt_or_frozen(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    failed = campaign.claim_case("case_000", resume=True)
+    campaign.fail_attempt(
+        "case_000",
+        failed.attempt_id or "",
+        RuntimeError("original failure"),
+    )
+    _complete_case(campaign)
+    assert campaign.verify_failure_manifest() is True
+
+    old_result = (
+        campaign.attempts_dir / "case_000" / "attempt_0001" / "result.json"
+    )
+    old_result.write_text('{"status":"failed","error":"tampered"}', encoding="utf-8")
+
+    assert campaign.verify_failure_manifest() is False
+    with pytest.raises(CampaignIntegrityError, match="Terminal evidence hash mismatch"):
+        campaign.freeze_evidence_snapshot()
+
+
+def test_failure_manifest_rebuild_is_idempotent_and_does_not_pollute_ledger(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    initial_ledger_size = len(campaign._ledger_records())
+
+    first = campaign.rebuild_failure_manifest()
+    second = campaign.rebuild_failure_manifest()
+
+    assert first == second
+    assert len(campaign._ledger_records()) == initial_ledger_size
+
+    failed = campaign.claim_case("case_000", resume=True)
+    campaign.fail_attempt(
+        "case_000", failed.attempt_id or "", RuntimeError("stable failure")
+    )
+    terminal_ledger_size = len(campaign._ledger_records())
+    manifest_bytes = campaign.failure_manifest_path.read_bytes()
+    locator = dict(campaign.manifest["failure_manifest"])
+
+    campaign.rebuild_failure_manifest()
+    campaign.rebuild_failure_manifest()
+
+    assert len(campaign._ledger_records()) == terminal_ledger_size
+    assert campaign.failure_manifest_path.read_bytes() == manifest_bytes
+    assert campaign.manifest["failure_manifest"] == locator
+
+
+@pytest.mark.parametrize("source_kind", ["attempt", "stage"])
+def test_ledger_anchored_attempt_and_stage_tampering_cannot_be_reauthenticated(
+    tmp_path: Path,
+    source_kind: str,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    claim = campaign.claim_case("case_000", resume=True)
+    stage = campaign.begin_stage(
+        "case_000",
+        claim.attempt_id or "",
+        "simulation",
+        input_payload={"plan": "candidate-A"},
+    )
+    stage.fail(RuntimeError("controlled stage failure"))
+    campaign.fail_attempt(
+        "case_000", claim.attempt_id or "", RuntimeError("controlled failure")
+    )
+    if source_kind == "attempt":
+        source_path = (
+            campaign.attempts_dir
+            / "case_000"
+            / (claim.attempt_id or "")
+            / "attempt.json"
+        )
+        expected = "Attempt evidence hash mismatch"
+    else:
+        source_path = next(
+            (
+                campaign.checkpoints_dir
+                / "case_000"
+                / (claim.attempt_id or "")
+            ).glob("stage_*.json")
+        )
+        expected = "Stage evidence hash mismatch"
+    tampered = json.loads(source_path.read_text(encoding="utf-8"))
+    tampered["tampered"] = True
+    source_path.write_text(json.dumps(tampered), encoding="utf-8")
+
+    assert campaign.verify_failure_manifest() is False
+    with pytest.raises(CampaignIntegrityError, match=expected):
+        campaign.rebuild_failure_manifest()
+
+
+def test_deleted_historical_failure_attempt_cannot_disappear_during_rebuild(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    failed = campaign.claim_case("case_000", resume=True)
+    campaign.fail_attempt(
+        "case_000", failed.attempt_id or "", RuntimeError("preserved failure")
+    )
+    _complete_case(campaign)
+    shutil.rmtree(campaign.attempts_dir / "case_000" / "attempt_0001")
+
+    assert campaign.verify_failure_manifest() is False
+    with pytest.raises(CampaignIntegrityError, match="coverage mismatch"):
+        campaign.rebuild_failure_manifest()
+
+
 def test_rebuild_summary_uses_only_hash_valid_completed_cases(tmp_path: Path) -> None:
     campaign, _ = _create_campaign(tmp_path, case_count=2)
     _, output = _complete_case(campaign, "case_000")
@@ -188,6 +375,58 @@ def test_evidence_snapshot_freezes_once_after_all_cases_complete(tmp_path: Path)
         campaign.freeze_evidence_snapshot()
 
 
+def test_legacy_frozen_snapshot_without_failure_manifest_remains_verifiable(
+    tmp_path: Path,
+) -> None:
+    campaign, _ = _create_campaign(tmp_path)
+    _complete_case(campaign)
+    campaign.freeze_evidence_snapshot()
+
+    snapshot = json.loads(
+        campaign.evidence_snapshot_path.read_text(encoding="utf-8")
+    )
+    snapshot.pop("failure_manifest")
+    snapshot["source_checksums"].pop("failure_manifest.json")
+    campaign.evidence_snapshot_path.write_text(
+        json.dumps(snapshot, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    snapshot_sha256 = hash_file(campaign.evidence_snapshot_path)
+    sidecar_path = campaign.checksums_dir / "evidence_snapshot.sha256.json"
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar["sha256"] = snapshot_sha256
+    sidecar_path.write_text(
+        json.dumps(sidecar, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    # Recreate the ledger shape produced by the pre-failure-manifest version.
+    records = campaign._ledger_records()
+    freeze_index = next(
+        index
+        for index, record in enumerate(records)
+        if record["event_type"] == "evidence_snapshot_frozen"
+    )
+    records[freeze_index]["payload"]["snapshot_sha256"] = snapshot_sha256
+    for index in range(freeze_index, len(records)):
+        records[index]["previous_event_hash"] = (
+            records[index - 1]["event_hash"] if index else None
+        )
+        unsigned = dict(records[index])
+        unsigned.pop("event_hash", None)
+        records[index]["event_hash"] = hash_json(unsigned)
+    campaign.ledger_path.write_text(
+        "".join(
+            json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            + "\n"
+            for item in records
+        ),
+        encoding="utf-8",
+    )
+
+    assert campaign.verify_evidence_snapshot() is True
+
+
 def test_freeze_refuses_incomplete_campaign(tmp_path: Path) -> None:
     campaign, _ = _create_campaign(tmp_path, case_count=2)
     _complete_case(campaign, "case_000")
@@ -214,6 +453,10 @@ def test_freeze_preserves_terminal_failures_without_forcing_retry(
     assert snapshot["summary"]["status_counts"]["failed"] == 1
     assert snapshot["summary"]["failed_cases"][0]["case_id"] == "case_001"
     assert set(snapshot["terminal_checksums"]) == {"case_000", "case_001"}
+    assert snapshot["failure_manifest"]["failure_count"] == 1
+    assert snapshot["failure_manifest"]["sha256"] == hash_file(
+        campaign.failure_manifest_path
+    )
     assert campaign.verify_evidence_snapshot() is True
 
 
@@ -248,6 +491,165 @@ def test_environment_verification_detects_config_data_and_commit_changes(tmp_pat
             data_paths=[data_dir],
             git_commit="a" * 40,
         )
+
+
+@pytest.mark.parametrize(
+    "invalid_commit",
+    ["a" * 39, "a" * 41, "A" * 40, "not-a-commit"],
+)
+def test_campaign_rejects_noncanonical_git_commits(
+    tmp_path: Path,
+    invalid_commit: str,
+) -> None:
+    data_dir = tmp_path / "dataset"
+    data_dir.mkdir()
+    (data_dir / "tasks.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(CampaignError, match="40 lowercase hexadecimal"):
+        ResearchCampaign.create(
+            tmp_path / "campaign",
+            campaign_id="invalid_commit",
+            cases=[{"case_id": "case_000", "parameters": {}}],
+            config={"formal_phase": False},
+            data_paths=[data_dir],
+            git_commit=invalid_commit,
+        )
+
+
+def test_formal_campaign_rejects_explicit_commit_not_matching_head(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "dataset"
+    data_dir.mkdir()
+    (data_dir / "tasks.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        research_campaign_module,
+        "_current_git_commit",
+        lambda _root: "b" * 40,
+    )
+
+    with pytest.raises(CampaignIntegrityError, match="does not match repository HEAD"):
+        ResearchCampaign.create(
+            tmp_path / "formal",
+            campaign_id="formal_commit_mismatch",
+            cases=[{"case_id": "case_000", "parameters": {}}],
+            config={"formal_phase": True},
+            data_paths=[data_dir],
+            git_commit="a" * 40,
+            repo_root=tmp_path,
+        )
+
+
+def test_development_campaign_supports_synthetic_commit_unless_verification_requested(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "dataset"
+    data_dir.mkdir()
+    (data_dir / "tasks.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        research_campaign_module,
+        "_current_git_commit",
+        lambda _root: "b" * 40,
+    )
+    campaign = ResearchCampaign.create(
+        tmp_path / "development",
+        campaign_id="development_synthetic_commit",
+        cases=[{"case_id": "case_000", "parameters": {}}],
+        config={"formal_phase": False},
+        data_paths=[data_dir],
+        git_commit="a" * 40,
+        repo_root=tmp_path,
+    )
+    assert campaign.manifest["git_commit"] == "a" * 40
+
+    with pytest.raises(CampaignIntegrityError, match="does not match repository HEAD"):
+        ResearchCampaign.create(
+            tmp_path / "verified_development",
+            campaign_id="development_verified_commit",
+            cases=[{"case_id": "case_000", "parameters": {}}],
+            config={"formal_phase": False},
+            data_paths=[data_dir],
+            git_commit="a" * 40,
+            repo_root=tmp_path,
+            verify_git_commit_against_head=True,
+        )
+
+
+def test_legacy_development_failure_is_readable_but_cannot_be_frozen_as_verified(
+    tmp_path: Path,
+) -> None:
+    campaign, data_dir = _create_campaign(tmp_path)
+    claim = campaign.claim_case("case_000", resume=True)
+    campaign.fail_attempt(
+        "case_000", claim.attempt_id or "", RuntimeError("legacy failure")
+    )
+
+    # Remove v1 failure-manifest anchors and rechain the ledger to emulate a
+    # campaign produced by the previous schema, rather than a tampered v1 run.
+    records = [
+        record
+        for record in campaign._ledger_records()
+        if record["event_type"] != "failure_manifest_rebuilt"
+    ]
+    for record in records:
+        payload = record["payload"]
+        if record["event_type"] == "campaign_created":
+            payload.pop("failure_manifest_path", None)
+            payload.pop("failure_manifest_sha256", None)
+        elif record["event_type"] == "attempt_started":
+            payload.pop("attempt_record", None)
+            payload.pop("attempt_record_sha256", None)
+        elif record["event_type"] == "attempt_failed":
+            payload.pop("terminal_result", None)
+            payload.pop("terminal_result_sha256", None)
+            payload.pop("result_summary_hash", None)
+    previous_hash = None
+    for sequence, record in enumerate(records, start=1):
+        record["sequence"] = sequence
+        record["previous_event_hash"] = previous_hash
+        unsigned = dict(record)
+        unsigned.pop("event_hash", None)
+        record["event_hash"] = hash_json(unsigned)
+        previous_hash = record["event_hash"]
+    campaign.ledger_path.write_text(
+        "".join(
+            json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            + "\n"
+            for item in records
+        ),
+        encoding="utf-8",
+    )
+    persisted_manifest = campaign.manifest
+    persisted_manifest.pop("failure_manifest", None)
+    persisted_manifest["paths"].pop("failure_manifest", None)
+    campaign.manifest_path.write_text(
+        json.dumps(
+            persisted_manifest,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    campaign.failure_manifest_path.unlink()
+
+    summary = campaign.rebuild_summary()
+
+    assert summary["status_counts"]["failed"] == 1
+    assert summary["failure_manifest"]["failure_count"] == 1
+    assert campaign.manifest["failure_manifest"]["all_sources_verified"] is False
+    assert campaign.verify_failure_manifest() is False
+    checks = campaign.verify_environment(
+        config={"mode": "mock", "api_key": "runtime-value"},
+        data_paths=[data_dir],
+        git_commit="a" * 40,
+    )
+    assert "failure_manifest" not in checks
+    with pytest.raises(CampaignIntegrityError, match="failure manifest"):
+        campaign.freeze_evidence_snapshot()
 
 
 def test_ledger_tampering_is_detected(tmp_path: Path) -> None:

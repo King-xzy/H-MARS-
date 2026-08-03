@@ -54,6 +54,9 @@ from hmars.monitoring.research_campaign import (
     hash_json,
     sanitize_for_persistence,
 )
+from hmars.monitoring.research_llm_evidence import (
+    validate_research_llm_evidence,
+)
 from hmars.orchestration.experiment_treatment import ExperimentTreatment
 from hmars.rag.serialization import to_jsonable
 from hmars.simulation import SimulationConfig, SimulationService
@@ -589,7 +592,7 @@ def _deduplicate_execution_treatments(
 
 def _analysis_plan_payload() -> dict[str, Any]:
     payload = {
-        "schema_version": "research_analysis_plan_v1",
+        "schema_version": "research_analysis_plan_v2",
         "preregistered_comparisons": [
             dict(item) for item in PREREGISTERED_COMPARISONS
         ],
@@ -598,8 +601,22 @@ def _analysis_plan_payload() -> dict[str, Any]:
         ],
         "failure_policy": (
             "All registered terminal cases enter flow and failure rates. "
-            "Continuous paired tests use complete valid pairs and report "
-            "missing/failed registered blocks without imputation."
+            "Repeated runs are aggregated within scenario and mode before "
+            "inference; a failed, invalid, timeout, or real-LLM fallback "
+            "repeat remains in the failure denominator and makes that cluster "
+            "incomplete for continuous inference. Missing/failed registered "
+            "clusters are never imputed."
+        ),
+        "statistical_unit_policy": (
+            "The inferential unit is one scenario_cluster_id per run mode. "
+            "Continuous repeat outcomes are averaged with SD and range retained; "
+            "positive safety/success binaries require every repeat to succeed. "
+            "Permutation and bootstrap resampling operate on scenario clusters."
+        ),
+        "deterministic_repeat_policy": (
+            "Repeated deterministic runs collapse to one scenario-level unit "
+            "only when planning and final-plan fingerprints agree; disagreement "
+            "fails analysis closed."
         ),
         "multiplicity_policy": (
             "Holm correction is applied within each preregistered "
@@ -631,6 +648,7 @@ def create_campaign(
     allow_unsupported: bool = False,
     git_commit: str | None = None,
     repo_root: str | Path = ".",
+    verify_git_commit_against_head: bool = False,
 ) -> ResearchCampaign:
     """Materialize the immutable dataset and treatment matrix, then register it."""
 
@@ -742,6 +760,9 @@ def create_campaign(
         data_paths=[item.dataset_dir for item in generated],
         git_commit=git_commit,
         repo_root=repo_root,
+        verify_git_commit_against_head=(
+            verify_git_commit_against_head or phase in FORMAL_PHASES
+        ),
         metadata={
             "dataset_root": str(datasets),
             "treatment_capabilities": [item.to_dict() for item in capabilities],
@@ -834,6 +855,25 @@ def _registered_cases(
                         "repeat": repeat + 1,
                     }
                     analysis_block_id = hash_json(block_payload)
+                    scenario_cluster_id = hash_json(
+                        {
+                            "scenario_id": scenario.scenario_id,
+                            "dataset_hash": scenario.dataset_hash,
+                        }
+                    )
+                    mode_repeat_pair_id = hash_json(
+                        {
+                            "scenario_cluster_id": scenario_cluster_id,
+                            "analysis_treatment_id": unique_treatment_id,
+                            "repeat": repeat + 1,
+                        }
+                    )
+                    run_record_id = hash_json(
+                        {
+                            "mode_repeat_pair_id": mode_repeat_pair_id,
+                            "run_mode": mode,
+                        }
+                    )
                     safe_treatment = re.sub(
                         r"[^A-Za-z0-9]+",
                         "_",
@@ -871,6 +911,9 @@ def _registered_cases(
                                 "treatment_family": capability.family,
                                 "analysis_family": analysis_family,
                                 "analysis_block_id": analysis_block_id,
+                                "scenario_cluster_id": scenario_cluster_id,
+                                "mode_repeat_pair_id": mode_repeat_pair_id,
+                                "run_record_id": run_record_id,
                                 "ablated_agent_roles": list(ablated_roles),
                                 "ablated_components": list(ablated_roles),
                                 "run_mode": mode,
@@ -1818,6 +1861,7 @@ def build_result_summary(
         workflow,
         str(parameters.get("run_mode")),
         configured_treatment=configured_treatment,
+        expected_run_id=run_id,
     )
     actual_by_wave = plan_metrics.get("actual_strategy_by_wave", {})
     actual_values = sorted(
@@ -2424,6 +2468,9 @@ def build_result_summary(
             parameters.get("treatment_family"),
         ),
         "analysis_block_id": parameters.get("analysis_block_id"),
+        "scenario_cluster_id": parameters.get("scenario_cluster_id"),
+        "mode_repeat_pair_id": parameters.get("mode_repeat_pair_id"),
+        "run_record_id": parameters.get("run_record_id"),
         "observed_debate_treatment_id": debate.get("treatment_id"),
         "debate_round_count": debate.get("round_count"),
         "debate_status": debate.get("status"),
@@ -3146,7 +3193,10 @@ def _llm_evidence(
     run_mode: str,
     *,
     configured_treatment: Mapping[str, Any] | None = None,
+    expected_run_id: str | None = None,
 ) -> dict[str, Any]:
+    """Return compatible LLM counters backed by the strict formal gate."""
+
     traces = [
         item
         for item in workflow.get("llm_traces", [])
@@ -3184,7 +3234,7 @@ def _llm_evidence(
     finish_reasons: list[str] = []
     prompt_hashes: list[str] = []
     context_hashes: list[str] = []
-    retry_count = 0
+    legacy_retry_count = 0
     real_trace_contract_valid = True
     for item in traces:
         response = item.get("response_summary", {})
@@ -3210,9 +3260,12 @@ def _llm_evidence(
             prompt_hashes.append(str(prompt_hash))
         if context_hash:
             context_hashes.append(str(context_hash))
-        retry_count += max(
-            0,
-            int(_first_number(trace_metadata.get("attempt_count"), 1)) - 1,
+        legacy_retry_count += max(
+            int(_first_number(trace_metadata.get("retry_count"), 0)),
+            max(
+                0,
+                int(_first_number(trace_metadata.get("attempt_count"), 1)) - 1,
+            ),
         )
         if (
             trace_metadata.get("llm_source") == "real_api"
@@ -3225,53 +3278,33 @@ def _llm_evidence(
                 and tokens > 0
             ):
                 real_trace_contract_valid = False
-    role_to_agent = {
-        AgentRole.DISPATCHER.value: "DispatcherAgent",
-        AgentRole.ORDER_PRIORITY.value: "OrderPriorityAgent",
-        AgentRole.ROBOT_RESOURCE.value: "RobotResourceAgent",
-        AgentRole.TRAFFIC_SAFETY.value: "TrafficSafetyAgent",
-        AgentRole.CHARGING_RESOURCE.value: "ChargingResourceAgent",
-        AgentRole.RULE_RAG.value: "RuleRAGAgent",
-        AgentRole.JUDGE.value: "JudgeAgent",
-        AgentRole.REPORT.value: "ReportAgent",
-    }
-    treatment = dict(configured_treatment or {})
-    enabled_roles = treatment.get("enabled_agent_roles")
-    if isinstance(enabled_roles, (list, tuple)):
-        required_agents = {
-            role_to_agent[str(role)]
-            for role in enabled_roles
-            if str(role) in role_to_agent
-        }
-    else:
-        required_agents = set(role_to_agent.values())
-    all_required_real = (
-        required_agents.issubset(sources)
-        and all(sources.get(agent) == "real_api" for agent in required_agents)
+    strict = validate_research_llm_evidence(
+        workflow,
+        run_mode,
+        configured_treatment=configured_treatment,
+        expected_run_id=expected_run_id,
     )
+    required_agents = set(strict["required_agent_names"])
     advisor_source = metadata.get("optimization_advisor_source")
-    advisor_enabled = treatment.get("optimization_advisor_enabled", True) is True
-    advisor_contract_valid = (
-        advisor_source == "real_api"
-        if advisor_enabled
-        else advisor_source
-        in {None, "", "disabled_by_experiment_treatment"}
-    )
-    expects_real = run_mode in {"fast_real", "full_real"}
-    real_valid = bool(
-        expects_real
-        and traces
-        and real > 0
-        and fallback == 0
-        and mock == 0
-        and failed == 0
-        and all_required_real
-        and advisor_contract_valid
-        and real_trace_contract_valid
+    advisor_enabled = bool(strict["optimization_advisor_required"])
+    strict_contract_valid = not any(
+        strict[key]
+        for key in (
+            "identity_errors",
+            "treatment_errors",
+            "source_binding_errors",
+            "contract_failures",
+            "unrecovered_failures",
+            "fallback_or_mock_traces",
+            "missing_subjects",
+            "unexpected_disabled_subjects",
+            "unknown_subjects",
+            "unbound_traces",
+        )
     )
     return {
         "llm_invoked": bool(traces),
-        "real_run_valid": real_valid,
+        "real_run_valid": strict["real_run_valid"],
         "agent_llm_sources": sources,
         "optimization_advisor_source": advisor_source,
         "llm_required_agent_names": sorted(required_agents),
@@ -3283,14 +3316,27 @@ def _llm_evidence(
         "failed_llm_call_count": failed,
         "reported_token_count": reported_tokens,
         "real_api_token_count": real_tokens,
-        "llm_retry_count": retry_count,
+        "llm_retry_count": len(strict["retries"]) or legacy_retry_count,
         "llm_finish_reasons": finish_reasons,
         "llm_prompt_hashes": prompt_hashes,
         "llm_context_hashes": context_hashes,
-        "llm_trace_contract_valid": real_trace_contract_valid,
+        "llm_trace_contract_valid": (
+            strict_contract_valid
+            if run_mode in {"fast_real", "full_real"}
+            else real_trace_contract_valid
+        ),
         "llm_trace_fingerprint": hash_json(traces) if traces else None,
         "llm_provider": metadata.get("llm_provider_actual"),
         "llm_model": metadata.get("llm_model"),
+        "llm_subject_evidence": strict["subject_evidence"],
+        "llm_recovered_failures": strict["recovered_failures"],
+        "llm_unrecovered_failures": strict["unrecovered_failures"],
+        "llm_retries": strict["retries"],
+        "llm_contract_failures": strict["contract_failures"],
+        "llm_source_binding_errors": strict["source_binding_errors"],
+        "llm_identity_errors": strict["identity_errors"],
+        "llm_fallback_or_mock_traces": strict["fallback_or_mock_traces"],
+        "llm_evidence_schema_version": strict["schema_version"],
     }
 
 
@@ -3659,6 +3705,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             dynamic_event_regime=args.dynamic_event_regime,
             allow_unsupported=args.allow_unsupported,
             git_commit=args.git_commit,
+            repo_root=Path.cwd(),
+            verify_git_commit_against_head=True,
         )
         print(
             json.dumps(

@@ -370,6 +370,37 @@ def test_component_ablations_have_unique_analysis_identity_and_g5_is_alias(
     ]
 
 
+def test_registered_llm_identity_pairs_modes_without_reusing_run_records(
+    tmp_path: Path,
+) -> None:
+    campaign = create_campaign(
+        campaign_root=tmp_path / "campaign",
+        dataset_root=tmp_path / "datasets",
+        campaign_id="llm-mode-pair-identities",
+        phase="llm_matrix",
+        topologies=("parallel_standard",),
+        profiles=("balanced",),
+        scales=("small",),
+        seeds=(1,),
+        treatments=("M4", "G5"),
+        run_modes=("mock", "fast_real", "full_real"),
+        repeats=2,
+    )
+    cases = list(campaign.iter_case_specs())
+    parameters = [case["parameters"] for case in cases]
+
+    assert len(cases) == 6
+    assert len({item["scenario_cluster_id"] for item in parameters}) == 1
+    assert len({item["run_record_id"] for item in parameters}) == 6
+    for repeat in (1, 2):
+        same_repeat = [item for item in parameters if item["repeat"] == repeat]
+        assert len({item["mode_repeat_pair_id"] for item in same_repeat}) == 1
+        assert len({item["run_record_id"] for item in same_repeat}) == 3
+    assert "G5" not in {
+        item["analysis_treatment_id"] for item in parameters
+    }
+
+
 @pytest.mark.parametrize(
     ("treatment_id", "round_count", "pre_judge_status"),
     (

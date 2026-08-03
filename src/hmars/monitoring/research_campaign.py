@@ -32,7 +32,9 @@ SCHEMA_VERSION = "1.0"
 ARTIFACT_STORAGE_VERSION = 1
 ARTIFACT_REFERENCE_SUFFIX = ".artifact-ref.json"
 DEFAULT_CAS_JSON_THRESHOLD_BYTES = 64 * 1024
+FAILURE_MANIFEST_SCHEMA_VERSION = "1.0"
 _CASE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_GIT_COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 _SENSITIVE_KEY_PATTERN = re.compile(
     r"(?:^|_)(?:api_?key|secret|password|authorization|auth_?header|"
     r"access_?token|refresh_?token|private_?key)(?:$|_)",
@@ -331,8 +333,17 @@ def _current_git_commit(repo_root: Path) -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         raise CampaignError("Unable to resolve Git commit; pass git_commit explicitly.") from exc
     commit = completed.stdout.strip()
-    if not commit:
-        raise CampaignError("Git returned an empty commit identifier.")
+    return _validated_git_commit(commit, source="Git HEAD")
+
+
+def _validated_git_commit(value: Any, *, source: str = "git_commit") -> str:
+    """Return one exact SHA-1 commit or reject ambiguous provenance."""
+
+    commit = str(value or "").strip()
+    if not _GIT_COMMIT_PATTERN.fullmatch(commit):
+        raise CampaignError(
+            f"{source} must be exactly 40 lowercase hexadecimal characters."
+        )
     return commit
 
 
@@ -349,6 +360,7 @@ class ResearchCampaign:
         self.checkpoints_dir = self.root / "checkpoints"
         self.checksums_dir = self.root / "checksums"
         self.summary_path = self.root / "summary.json"
+        self.failure_manifest_path = self.root / "failure_manifest.json"
         self.evidence_snapshot_path = self.root / "evidence_snapshot.json"
         # The CAS is campaign-local.  ``ResearchArtifactStore`` creates no
         # directories while it is only being read, so opening a legacy
@@ -371,6 +383,7 @@ class ResearchCampaign:
         data_paths: Iterable[str | Path],
         git_commit: str | None = None,
         repo_root: str | Path | None = None,
+        verify_git_commit_against_head: bool = False,
         metadata: Mapping[str, Any] | None = None,
     ) -> "ResearchCampaign":
         """Create a new campaign without overwriting an existing directory."""
@@ -378,6 +391,55 @@ class ResearchCampaign:
         root_path = Path(root).resolve()
         if root_path.exists() and any(root_path.iterdir()):
             raise FileExistsError(f"Campaign directory is not empty: {root_path}")
+
+        sanitized_config = sanitize_for_persistence(config)
+        sanitized_metadata = sanitize_for_persistence(metadata or {})
+        config_hash = hash_json(sanitized_config)
+        data_hash = hash_paths(data_paths)
+        formal_phase = bool(
+            isinstance(sanitized_config, Mapping)
+            and sanitized_config.get("formal_phase") is True
+        )
+        if git_commit is None:
+            resolved_commit = _current_git_commit(
+                Path(repo_root or Path.cwd()).resolve()
+            )
+        else:
+            resolved_commit = _validated_git_commit(git_commit)
+            # Unit-level development campaigns may inject a synthetic commit.
+            # Explicit verification (and every formal phase) binds the request
+            # to the exact current HEAD so a typo cannot be preregistered.
+            if verify_git_commit_against_head or formal_phase:
+                current_commit = _current_git_commit(
+                    Path(repo_root or Path.cwd()).resolve()
+                )
+                if resolved_commit != current_commit:
+                    raise CampaignIntegrityError(
+                        "Explicit git_commit does not match repository HEAD: "
+                        f"requested={resolved_commit}, current={current_commit}."
+                    )
+        registered_cases = cls._normalize_cases(cases)
+        matrix = {
+            "schema_version": SCHEMA_VERSION,
+            "campaign_id": campaign_id,
+            "cases": registered_cases,
+        }
+        matrix_hash = hash_json(matrix)
+        created_at = utc_now()
+        failure_manifest = {
+            "schema_version": FAILURE_MANIFEST_SCHEMA_VERSION,
+            "campaign_id": campaign_id,
+            "failure_count": 0,
+            "status_counts": {
+                "failed": 0,
+                "timeout": 0,
+                "abandoned_after_interruption": 0,
+            },
+            "failures": [],
+        }
+        failure_manifest_sha256 = sha256_bytes(
+            _json_text(failure_manifest).encode("utf-8")
+        )
         root_path.mkdir(parents=True, exist_ok=True)
         for name in (
             "cases",
@@ -387,20 +449,6 @@ class ResearchCampaign:
             "artifact_store",
         ):
             (root_path / name).mkdir(parents=True, exist_ok=True)
-
-        sanitized_config = sanitize_for_persistence(config)
-        sanitized_metadata = sanitize_for_persistence(metadata or {})
-        config_hash = hash_json(sanitized_config)
-        data_hash = hash_paths(data_paths)
-        resolved_commit = git_commit or _current_git_commit(Path(repo_root or Path.cwd()).resolve())
-        registered_cases = cls._normalize_cases(cases)
-        matrix = {
-            "schema_version": SCHEMA_VERSION,
-            "campaign_id": campaign_id,
-            "cases": registered_cases,
-        }
-        matrix_hash = hash_json(matrix)
-        created_at = utc_now()
         manifest = {
             "schema_version": SCHEMA_VERSION,
             "campaign_id": campaign_id,
@@ -422,8 +470,16 @@ class ResearchCampaign:
                 "checkpoints": "checkpoints",
                 "checksums": "checksums",
                 "summary": "summary.json",
+                "failure_manifest": "failure_manifest.json",
                 "evidence_snapshot": "evidence_snapshot.json",
                 "artifact_store": "artifact_store",
+            },
+            "failure_manifest": {
+                "path": "failure_manifest.json",
+                "sha256": failure_manifest_sha256,
+                "failure_count": 0,
+                "schema_version": FAILURE_MANIFEST_SCHEMA_VERSION,
+                "all_sources_verified": True,
             },
             "artifact_storage": {
                 "version": ARTIFACT_STORAGE_VERSION,
@@ -435,6 +491,11 @@ class ResearchCampaign:
         }
         _atomic_write_json(root_path / "campaign_manifest.json", manifest, overwrite=False)
         _atomic_write_json(root_path / "matrix.json", matrix, overwrite=False)
+        _atomic_write_json(
+            root_path / "failure_manifest.json",
+            failure_manifest,
+            overwrite=False,
+        )
         _atomic_write_bytes(root_path / "ledger.jsonl", b"", overwrite=False)
         for case_spec in registered_cases:
             case_state = {
@@ -462,6 +523,8 @@ class ResearchCampaign:
                 "data_hash": data_hash,
                 "matrix_hash": matrix_hash,
                 "case_count": len(registered_cases),
+                "failure_manifest_path": "failure_manifest.json",
+                "failure_manifest_sha256": failure_manifest_sha256,
             },
         )
         return campaign
@@ -533,7 +596,11 @@ class ResearchCampaign:
         """Verify the current code/config/data identity against the manifest."""
 
         manifest = self.manifest
-        current_commit = git_commit or _current_git_commit(Path(repo_root or Path.cwd()).resolve())
+        current_commit = (
+            _validated_git_commit(git_commit)
+            if git_commit is not None
+            else _current_git_commit(Path(repo_root or Path.cwd()).resolve())
+        )
         checks = {
             "git_commit": current_commit == manifest.get("git_commit"),
             "config_hash": hash_json(sanitize_for_persistence(config)) == manifest.get("config_hash"),
@@ -541,6 +608,15 @@ class ResearchCampaign:
             "matrix_hash": hash_json(_read_json(self.matrix_path)) == manifest.get("matrix_hash"),
             "ledger_chain": self.verify_ledger(),
         }
+        failure_locator = manifest.get("failure_manifest")
+        if (
+            isinstance(failure_locator, Mapping)
+            and (
+                failure_locator.get("all_sources_verified") is not False
+                or manifest.get("config", {}).get("formal_phase") is True
+            )
+        ):
+            checks["failure_manifest"] = self.verify_failure_manifest()
         if not all(checks.values()):
             failed = ", ".join(key for key, passed in checks.items() if not passed)
             raise CampaignIntegrityError(f"Campaign environment mismatch: {failed}")
@@ -604,10 +680,18 @@ class ResearchCampaign:
                         },
                         overwrite=False,
                     )
+                recovery_sha256 = hash_file(recovery_path)
                 self._append_ledger(
                     "attempt_abandoned",
-                    {"case_id": case_id, "attempt_id": previous_attempt},
+                    {
+                        "case_id": case_id,
+                        "attempt_id": previous_attempt,
+                        "recovery_record": self._relative(recovery_path),
+                        "recovery_record_sha256": recovery_sha256,
+                        "terminal_status": "abandoned_after_interruption",
+                    },
                 )
+                self.rebuild_failure_manifest()
 
             attempt_number = attempt_count + 1
             attempt_id = f"attempt_{attempt_number:04d}"
@@ -627,7 +711,8 @@ class ResearchCampaign:
                 "config_hash": self.manifest["config_hash"],
                 "data_hash": self.manifest["data_hash"],
             }
-            _atomic_write_json(attempt_dir / "attempt.json", attempt_record, overwrite=False)
+            attempt_record_path = attempt_dir / "attempt.json"
+            _atomic_write_json(attempt_record_path, attempt_record, overwrite=False)
             state.update(
                 {
                     "status": "running",
@@ -646,6 +731,8 @@ class ResearchCampaign:
                     "git_commit": self.manifest["git_commit"],
                     "config_hash": self.manifest["config_hash"],
                     "data_hash": self.manifest["data_hash"],
+                    "attempt_record": self._relative(attempt_record_path),
+                    "attempt_record_sha256": hash_file(attempt_record_path),
                 },
             )
             self._set_manifest_status("running")
@@ -889,6 +976,8 @@ class ResearchCampaign:
             / f"stage_{handle.stage_index:03d}_{handle.stage_name}.sha256.json"
         )
         _atomic_write_json(checksum_path, checksum_record, overwrite=False)
+        checkpoint_sha256 = hash_file(checkpoint_path)
+        checksum_sha256 = hash_file(checksum_path)
         self._append_ledger(
             f"stage_{status}",
             {
@@ -900,6 +989,9 @@ class ResearchCampaign:
                 "input_hash": handle.input_hash,
                 "output_hash": output_hash,
                 "checkpoint": self._relative(checkpoint_path),
+                "checkpoint_sha256": checkpoint_sha256,
+                "checksum": self._relative(checksum_path),
+                "checksum_sha256": checksum_sha256,
             },
         )
         return record
@@ -967,11 +1059,11 @@ class ResearchCampaign:
                 "completion_checkpoint": self._relative(checkpoint_path),
                 "completion_checkpoint_sha256": checkpoint_sha,
             }
-            _atomic_write_json(
-                self.attempts_dir / case_id / attempt_id / "result.json",
-                terminal,
-                overwrite=False,
+            result_path = (
+                self.attempts_dir / case_id / attempt_id / "result.json"
             )
+            _atomic_write_json(result_path, terminal, overwrite=False)
+            result_sha256 = hash_file(result_path)
             state = self._load_case_state(case_id)
             state.update(
                 {
@@ -993,6 +1085,8 @@ class ResearchCampaign:
                     "output_hash": checkpoint["output_hash"],
                     "checkpoint": self._relative(checkpoint_path),
                     "result_summary_artifact": self._relative(summary_artifact),
+                    "terminal_result": self._relative(result_path),
+                    "terminal_result_sha256": result_sha256,
                 },
             )
             self._refresh_campaign_status()
@@ -1020,11 +1114,11 @@ class ResearchCampaign:
                 "error": self._error_record(error),
                 "result_summary": sanitize_for_persistence(result_summary or {}),
             }
-            _atomic_write_json(
-                self.attempts_dir / case_id / attempt_id / "result.json",
-                terminal,
-                overwrite=False,
+            result_path = (
+                self.attempts_dir / case_id / attempt_id / "result.json"
             )
+            _atomic_write_json(result_path, terminal, overwrite=False)
+            result_sha256 = hash_file(result_path)
             state = self._load_case_state(case_id)
             state.update(
                 {
@@ -1041,9 +1135,15 @@ class ResearchCampaign:
                     "attempt_id": attempt_id,
                     "duration_seconds": terminal["duration_seconds"],
                     "error": terminal["error"],
+                    "terminal_result": self._relative(result_path),
+                    "terminal_result_sha256": result_sha256,
+                    "result_summary_hash": hash_json(
+                        terminal["result_summary"]
+                    ),
                 },
             )
             self._refresh_campaign_status()
+            self.rebuild_failure_manifest()
             return terminal
 
     def validate_completed_case(self, case_id: str) -> tuple[bool, str]:
@@ -1129,8 +1229,589 @@ class ResearchCampaign:
         ) as exc:
             return False, f"validation_error:{type(exc).__name__}"
 
+    @staticmethod
+    def _failure_reason(error: Any, *, default: str) -> str:
+        """Return a compact, redacted reason suitable for evidence tables."""
+
+        message = ""
+        if isinstance(error, Mapping):
+            message = str(error.get("message") or "")
+        elif error is not None:
+            message = str(error)
+        sanitized = str(sanitize_for_persistence(message or default))
+        return re.sub(r"\s+", " ", sanitized).strip()[:4000]
+
+    @staticmethod
+    def _duration_between(started_at: Any, finished_at: Any) -> float:
+        try:
+            started = datetime.fromisoformat(str(started_at))
+            finished = datetime.fromisoformat(str(finished_at))
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            if finished.tzinfo is None:
+                finished = finished.replace(tzinfo=timezone.utc)
+            return round(max(0.0, (finished - started).total_seconds()), 6)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _failure_event(
+        records: Sequence[Mapping[str, Any]],
+        *,
+        event_type: str,
+        case_id: str,
+        attempt_id: str,
+    ) -> Mapping[str, Any] | None:
+        matches = [
+            record
+            for record in records
+            if record.get("event_type") == event_type
+            and isinstance(record.get("payload"), Mapping)
+            and record["payload"].get("case_id") == case_id
+            and record["payload"].get("attempt_id") == attempt_id
+        ]
+        return matches[-1] if matches else None
+
+    def _failure_stage_context(
+        self,
+        case_id: str,
+        attempt_id: str,
+        ledger_records: Sequence[Mapping[str, Any]],
+        *,
+        interrupted: bool,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Resolve the last failed/interrupted stage and its immutable anchors."""
+
+        stage_root = self.checkpoints_dir / case_id / attempt_id
+        checkpoints: list[tuple[int, Path, dict[str, Any]]] = []
+        if stage_root.is_dir():
+            for path in sorted(stage_root.glob("stage_*_*.json")):
+                checkpoint = _read_json(path)
+                try:
+                    index = int(checkpoint.get("stage_index", 0))
+                except (TypeError, ValueError):
+                    raise CampaignIntegrityError(
+                        f"Invalid stage index in {self._relative(path)}"
+                    )
+                checkpoints.append((index, path, checkpoint))
+
+        started_events = [
+            record
+            for record in ledger_records
+            if record.get("event_type") == "stage_started"
+            and isinstance(record.get("payload"), Mapping)
+            and record["payload"].get("case_id") == case_id
+            and record["payload"].get("attempt_id") == attempt_id
+        ]
+        if interrupted and started_events:
+            event = started_events[-1]
+            payload = event["payload"]
+            try:
+                latest_started_index = int(payload.get("stage_index", 0))
+            except (TypeError, ValueError):
+                latest_started_index = 0
+            checkpoint_indexes = {item[0] for item in checkpoints}
+            if latest_started_index not in checkpoint_indexes:
+                return (
+                    {
+                        "stage_name": payload.get("stage_name"),
+                        "stage_index": payload.get("stage_index"),
+                        "status": "interrupted",
+                        "started_at": event.get("recorded_at"),
+                        "finished_at": None,
+                        "duration_seconds": None,
+                        "error": None,
+                        "checkpoint": None,
+                        "checkpoint_sha256": None,
+                        "checksum": None,
+                        "checksum_sha256": None,
+                        "ledger_sequence": event.get("sequence"),
+                        "ledger_event_hash": event.get("event_hash"),
+                    },
+                    bool(event.get("event_hash")),
+                )
+
+        preferred = [item for item in checkpoints if item[2].get("status") == "failed"]
+        if not preferred and interrupted:
+            preferred = checkpoints
+        if preferred:
+            index, path, checkpoint = max(preferred, key=lambda item: item[0])
+            event_type = f"stage_{checkpoint.get('status')}"
+            event = self._failure_event(
+                ledger_records,
+                event_type=event_type,
+                case_id=case_id,
+                attempt_id=attempt_id,
+            )
+            checksum_path = (
+                self.checksums_dir
+                / case_id
+                / attempt_id
+                / path.name.replace(".json", ".sha256.json")
+            )
+            checkpoint_sha256 = hash_file(path)
+            checksum_sha256 = (
+                hash_file(checksum_path) if checksum_path.is_file() else None
+            )
+            payload = event.get("payload", {}) if event else {}
+            has_stage_anchor = bool(
+                event
+                and payload.get("checkpoint")
+                and payload.get("checkpoint_sha256")
+                and payload.get("checksum")
+                and payload.get("checksum_sha256")
+            )
+            anchored = bool(
+                has_stage_anchor
+                and payload.get("checkpoint") == self._relative(path)
+                and payload.get("checkpoint_sha256") == checkpoint_sha256
+                and payload.get("checksum") == self._relative(checksum_path)
+                and payload.get("checksum_sha256") == checksum_sha256
+            )
+            if has_stage_anchor and not anchored:
+                raise CampaignIntegrityError(
+                    f"Stage evidence hash mismatch: {case_id}/{attempt_id}/"
+                    f"stage_{index:03d}"
+                )
+            return (
+                {
+                    "stage_name": checkpoint.get("stage_name"),
+                    "stage_index": index,
+                    "status": checkpoint.get("status"),
+                    "started_at": checkpoint.get("started_at"),
+                    "finished_at": checkpoint.get("finished_at"),
+                    "duration_seconds": checkpoint.get("duration_seconds"),
+                    "error": checkpoint.get("error"),
+                    "checkpoint": self._relative(path),
+                    "checkpoint_sha256": checkpoint_sha256,
+                    "checksum": (
+                        self._relative(checksum_path)
+                        if checksum_path.is_file()
+                        else None
+                    ),
+                    "checksum_sha256": checksum_sha256,
+                    "ledger_sequence": event.get("sequence") if event else None,
+                    "ledger_event_hash": event.get("event_hash") if event else None,
+                },
+                anchored,
+            )
+
+        if interrupted:
+            if started_events:
+                event = started_events[-1]
+                payload = event["payload"]
+                return (
+                    {
+                        "stage_name": payload.get("stage_name"),
+                        "stage_index": payload.get("stage_index"),
+                        "status": "interrupted",
+                        "started_at": event.get("recorded_at"),
+                        "finished_at": None,
+                        "duration_seconds": None,
+                        "error": None,
+                        "checkpoint": None,
+                        "checkpoint_sha256": None,
+                        "checksum": None,
+                        "checksum_sha256": None,
+                        "ledger_sequence": event.get("sequence"),
+                        "ledger_event_hash": event.get("event_hash"),
+                    },
+                    bool(event.get("event_hash")),
+                )
+        return None, True
+
+    def _build_failure_manifest_payload(self) -> dict[str, Any]:
+        """Reconstruct every historical failed or interrupted attempt."""
+
+        ledger_records = self._ledger_records()
+        failures: list[dict[str, Any]] = []
+        counts = {
+            "failed": 0,
+            "timeout": 0,
+            "abandoned_after_interruption": 0,
+        }
+        for case_id in self.case_ids():
+            case_state = self._load_case_state(case_id)
+            attempt_root = self.attempts_dir / case_id
+            if not attempt_root.is_dir():
+                continue
+            for attempt_dir in sorted(
+                (path for path in attempt_root.iterdir() if path.is_dir()),
+                key=lambda path: path.name,
+            ):
+                attempt_path = attempt_dir / "attempt.json"
+                if not attempt_path.is_file():
+                    raise CampaignIntegrityError(
+                        f"Missing attempt record: {self._relative(attempt_dir)}"
+                    )
+                attempt = _read_json(attempt_path)
+                attempt_id = str(attempt.get("attempt_id") or attempt_dir.name)
+                if (
+                    attempt_id != attempt_dir.name
+                    or attempt.get("case_id") != case_id
+                    or attempt.get("campaign_id") != self.manifest["campaign_id"]
+                ):
+                    raise CampaignIntegrityError(
+                        f"Attempt identity mismatch: {self._relative(attempt_path)}"
+                    )
+                result_path = attempt_dir / "result.json"
+                recovery_path = attempt_dir / "recovery.json"
+                if result_path.is_file() and recovery_path.is_file():
+                    raise CampaignIntegrityError(
+                        f"Attempt has conflicting terminal records: {case_id}/{attempt_id}"
+                    )
+
+                terminal: dict[str, Any] | None = None
+                terminal_path: Path | None = None
+                event_type: str | None = None
+                outcome: str | None = None
+                category: str | None = None
+                if result_path.is_file():
+                    result = _read_json(result_path)
+                    if result.get("status") == "completed":
+                        continue
+                    if result.get("status") != "failed":
+                        raise CampaignIntegrityError(
+                            f"Unknown attempt result status: {case_id}/{attempt_id}"
+                        )
+                    error = result.get("error")
+                    error_type = (
+                        str(error.get("type") or "Error")
+                        if isinstance(error, Mapping)
+                        else "Error"
+                    )
+                    reason = self._failure_reason(error, default="Attempt failed.")
+                    timeout_text = " ".join(
+                        (
+                            error_type,
+                            reason,
+                            str(result.get("result_summary", {}).get("failure_type", ""))
+                            if isinstance(result.get("result_summary"), Mapping)
+                            else "",
+                        )
+                    ).lower()
+                    is_timeout = bool(
+                        re.search(r"(?:timeout|timed\s+out|time\s+limit)", timeout_text)
+                    )
+                    outcome = "timeout" if is_timeout else "failed"
+                    category = outcome
+                    event_type = "attempt_failed"
+                    terminal = result
+                    terminal_path = result_path
+                elif recovery_path.is_file():
+                    recovery = _read_json(recovery_path)
+                    if recovery.get("status") != "abandoned_after_interruption":
+                        raise CampaignIntegrityError(
+                            f"Unknown recovery status: {case_id}/{attempt_id}"
+                        )
+                    error_type = "InterruptedAttempt"
+                    reason = self._failure_reason(
+                        None,
+                        default=(
+                            "Attempt was interrupted before a terminal result and "
+                            "was superseded by a resume attempt."
+                        ),
+                    )
+                    outcome = "abandoned_after_interruption"
+                    category = "interrupted"
+                    event_type = "attempt_abandoned"
+                    terminal = recovery
+                    terminal_path = recovery_path
+                else:
+                    is_current_running = bool(
+                        case_state.get("status") == "running"
+                        and case_state.get("current_attempt_id") == attempt_id
+                    )
+                    if is_current_running:
+                        continue
+                    raise CampaignIntegrityError(
+                        f"Non-current attempt lacks a terminal record: {case_id}/{attempt_id}"
+                    )
+
+                assert terminal is not None and terminal_path is not None
+                assert event_type is not None and outcome is not None and category is not None
+                terminal_sha256 = hash_file(terminal_path)
+                terminal_event = self._failure_event(
+                    ledger_records,
+                    event_type=event_type,
+                    case_id=case_id,
+                    attempt_id=attempt_id,
+                )
+                event_payload = terminal_event.get("payload", {}) if terminal_event else {}
+                if event_type == "attempt_failed":
+                    expected_path = event_payload.get("terminal_result")
+                    expected_sha256 = event_payload.get("terminal_result_sha256")
+                else:
+                    expected_path = event_payload.get("recovery_record")
+                    expected_sha256 = event_payload.get("recovery_record_sha256")
+                authoritative = bool(expected_path and expected_sha256)
+                if authoritative and (
+                    expected_path != self._relative(terminal_path)
+                    or expected_sha256 != terminal_sha256
+                ):
+                    raise CampaignIntegrityError(
+                        f"Terminal evidence hash mismatch: {case_id}/{attempt_id}"
+                    )
+
+                attempt_sha256 = hash_file(attempt_path)
+                started_event = self._failure_event(
+                    ledger_records,
+                    event_type="attempt_started",
+                    case_id=case_id,
+                    attempt_id=attempt_id,
+                )
+                started_payload = started_event.get("payload", {}) if started_event else {}
+                has_attempt_anchor = bool(
+                    started_event
+                    and started_payload.get("attempt_record")
+                    and started_payload.get("attempt_record_sha256")
+                )
+                attempt_anchored = bool(
+                    has_attempt_anchor
+                    and started_payload.get("attempt_record")
+                    == self._relative(attempt_path)
+                    and started_payload.get("attempt_record_sha256")
+                    == attempt_sha256
+                )
+                if has_attempt_anchor and not attempt_anchored:
+                    raise CampaignIntegrityError(
+                        f"Attempt evidence hash mismatch: {case_id}/{attempt_id}"
+                    )
+                stage, stage_anchored = self._failure_stage_context(
+                    case_id,
+                    attempt_id,
+                    ledger_records,
+                    interrupted=category == "interrupted",
+                )
+                started_at = terminal.get("started_at") or attempt.get("started_at")
+                finished_at = terminal.get("finished_at") or terminal.get("recorded_at")
+                duration = terminal.get("duration_seconds")
+                if duration is None:
+                    duration = self._duration_between(started_at, finished_at)
+                summary = (
+                    terminal.get("result_summary", {})
+                    if event_type == "attempt_failed"
+                    else {}
+                )
+                source_verified = bool(
+                    authoritative and attempt_anchored and stage_anchored
+                )
+                counts[outcome] += 1
+                failures.append(
+                    {
+                        "failure_id": f"{case_id}/{attempt_id}",
+                        "case_id": case_id,
+                        "attempt_id": attempt_id,
+                        "attempt_number": attempt.get("attempt_number"),
+                        "terminal_status": outcome,
+                        "failure_category": category,
+                        "stage": stage,
+                        "error_type": error_type,
+                        "reason": reason,
+                        "started_at": started_at,
+                        "finished_at": finished_at,
+                        "duration_seconds": duration,
+                        "result_summary": sanitize_for_persistence(summary),
+                        "case_input_hash": attempt.get("case_input_hash"),
+                        "git_commit": attempt.get("git_commit"),
+                        "config_hash": attempt.get("config_hash"),
+                        "data_hash": attempt.get("data_hash"),
+                        "attempt_record": {
+                            "path": self._relative(attempt_path),
+                            "sha256": attempt_sha256,
+                        },
+                        "terminal_result": (
+                            {
+                                "path": self._relative(terminal_path),
+                                "sha256": terminal_sha256,
+                            }
+                            if event_type == "attempt_failed"
+                            else None
+                        ),
+                        "recovery_record": (
+                            {
+                                "path": self._relative(terminal_path),
+                                "sha256": terminal_sha256,
+                            }
+                            if event_type == "attempt_abandoned"
+                            else None
+                        ),
+                        "source_ledger_event": {
+                            "event_type": event_type,
+                            "sequence": (
+                                terminal_event.get("sequence")
+                                if terminal_event
+                                else None
+                            ),
+                            "event_hash": (
+                                terminal_event.get("event_hash")
+                                if terminal_event
+                                else None
+                            ),
+                        },
+                        "source_integrity_verified": source_verified,
+                    }
+                )
+        registered_case_ids = set(self.case_ids())
+        expected_failure_attempts = {
+            (
+                str(record["payload"].get("case_id")),
+                str(record["payload"].get("attempt_id")),
+            )
+            for record in ledger_records
+            if record.get("event_type")
+            in {"attempt_failed", "attempt_abandoned"}
+            and isinstance(record.get("payload"), Mapping)
+            and record["payload"].get("case_id") in registered_case_ids
+        }
+        observed_failure_attempts = {
+            (str(item["case_id"]), str(item["attempt_id"])) for item in failures
+        }
+        if expected_failure_attempts != observed_failure_attempts:
+            missing = sorted(expected_failure_attempts - observed_failure_attempts)
+            unexpected = sorted(observed_failure_attempts - expected_failure_attempts)
+            raise CampaignIntegrityError(
+                "Failure attempt coverage mismatch: "
+                f"missing={missing}, unexpected={unexpected}."
+            )
+        return {
+            "schema_version": FAILURE_MANIFEST_SCHEMA_VERSION,
+            "campaign_id": self.manifest["campaign_id"],
+            "failure_count": len(failures),
+            "status_counts": counts,
+            "failures": failures,
+        }
+
+    @staticmethod
+    def _failure_manifest_ledger_bound(
+        records: Sequence[Mapping[str, Any]],
+        *,
+        path: str,
+        sha256: str,
+    ) -> bool:
+        return any(
+            record.get("event_type")
+            in {"campaign_created", "failure_manifest_rebuilt"}
+            and isinstance(record.get("payload"), Mapping)
+            and record["payload"].get("failure_manifest_path") == path
+            and record["payload"].get("failure_manifest_sha256") == sha256
+            for record in records
+        )
+
+    def rebuild_failure_manifest(self) -> dict[str, Any]:
+        """Atomically rebuild and ledger-bind every historical failure."""
+
+        with self._thread_lock:
+            with _exclusive_file_lock(self.root / ".failure_manifest.lock"):
+                if not self.verify_ledger():
+                    raise CampaignIntegrityError(
+                        "Cannot rebuild failure manifest: ledger hash chain is invalid."
+                    )
+                payload = self._build_failure_manifest_payload()
+                serialized = _json_text(payload).encode("utf-8")
+                sha256 = sha256_bytes(serialized)
+                relative_path = self._relative(self.failure_manifest_path)
+                all_sources_verified = all(
+                    bool(item.get("source_integrity_verified"))
+                    for item in payload["failures"]
+                )
+                locator = {
+                    "path": relative_path,
+                    "sha256": sha256,
+                    "failure_count": payload["failure_count"],
+                    "schema_version": FAILURE_MANIFEST_SCHEMA_VERSION,
+                    "all_sources_verified": all_sources_verified,
+                }
+                manifest = self.manifest
+                ledger_records = self._ledger_records()
+                ledger_bound = self._failure_manifest_ledger_bound(
+                    ledger_records,
+                    path=relative_path,
+                    sha256=sha256,
+                )
+                file_matches = bool(
+                    self.failure_manifest_path.is_file()
+                    and hash_file(self.failure_manifest_path) == sha256
+                )
+                locator_matches = manifest.get("failure_manifest") == locator
+                path_matches = (
+                    manifest.get("paths", {}).get("failure_manifest")
+                    == relative_path
+                )
+                if file_matches and locator_matches and path_matches and ledger_bound:
+                    return payload
+
+                _atomic_write_bytes(self.failure_manifest_path, serialized)
+                manifest.setdefault("paths", {})["failure_manifest"] = locator["path"]
+                manifest["failure_manifest"] = locator
+                manifest["updated_at"] = utc_now()
+                _atomic_write_json(self.manifest_path, manifest)
+                if not ledger_bound:
+                    self._append_ledger(
+                        "failure_manifest_rebuilt",
+                        {
+                            "failure_manifest_path": locator["path"],
+                            "failure_manifest_sha256": sha256,
+                            "failure_count": payload["failure_count"],
+                            "all_sources_verified": all_sources_verified,
+                        },
+                    )
+                return payload
+
+    def verify_failure_manifest(self) -> bool:
+        """Verify manifest contents, source hashes, and ledger binding."""
+
+        try:
+            manifest = self.manifest
+            locator = manifest.get("failure_manifest")
+            if not isinstance(locator, Mapping):
+                return False
+            if locator.get("path") != self._relative(self.failure_manifest_path):
+                return False
+            if not self.failure_manifest_path.is_file():
+                return False
+            sha256 = hash_file(self.failure_manifest_path)
+            if sha256 != locator.get("sha256"):
+                return False
+            payload = _read_json(self.failure_manifest_path)
+            if payload.get("schema_version") != FAILURE_MANIFEST_SCHEMA_VERSION:
+                return False
+            if payload.get("campaign_id") != manifest.get("campaign_id"):
+                return False
+            if payload.get("failure_count") != locator.get("failure_count"):
+                return False
+            all_sources_verified = not any(
+                not bool(item.get("source_integrity_verified"))
+                for item in payload.get("failures", [])
+                if isinstance(item, Mapping)
+            )
+            if not all_sources_verified:
+                return False
+            if locator.get("all_sources_verified") is not True:
+                return False
+            expected = self._build_failure_manifest_payload()
+            if hash_json(payload) != hash_json(expected):
+                return False
+            bound = self._failure_manifest_ledger_bound(
+                self._ledger_records(),
+                path=str(locator.get("path")),
+                sha256=sha256,
+            )
+            return bound and self.verify_ledger()
+        except (
+            CampaignError,
+            FileNotFoundError,
+            OSError,
+            ValueError,
+            TypeError,
+            json.JSONDecodeError,
+        ):
+            return False
+
     def rebuild_summary(self) -> dict[str, Any]:
         """Rebuild summary solely from registered case states and valid evidence."""
+
+        failure_manifest = self.rebuild_failure_manifest()
 
         status_counts = {
             "pending": 0,
@@ -1228,6 +1909,11 @@ class ResearchCampaign:
             "status_counts": status_counts,
             "completed_cases": completed_cases,
             "failed_cases": failed_cases,
+            "failure_manifest": {
+                "path": self._relative(self.failure_manifest_path),
+                "sha256": hash_file(self.failure_manifest_path),
+                "failure_count": failure_manifest["failure_count"],
+            },
         }
         _atomic_write_json(self.summary_path, summary)
         self._append_ledger(
@@ -1261,11 +1947,17 @@ class ResearchCampaign:
                 "hash-valid terminal completed/failed state; retries are not "
                 "required to force all cases to succeed."
             )
+        if not self.verify_failure_manifest():
+            raise CampaignIntegrityError(
+                "Cannot freeze evidence: failure manifest or one of its "
+                "historical terminal sources is invalid."
+            )
         if not self.verify_ledger():
             raise CampaignIntegrityError("Cannot freeze evidence: ledger hash chain is invalid.")
         ledger_records = self._ledger_records()
         source_checksums = {
             "matrix.json": hash_file(self.matrix_path),
+            "failure_manifest.json": hash_file(self.failure_manifest_path),
         }
         terminal_checksums: dict[str, dict[str, Any]] = {}
         for case_id in self.case_ids():
@@ -1301,6 +1993,11 @@ class ResearchCampaign:
             "ledger_chain_head": ledger_records[-1]["event_hash"] if ledger_records else None,
             "ledger_sequence": ledger_records[-1]["sequence"] if ledger_records else 0,
             "source_checksums": source_checksums,
+            "failure_manifest": {
+                "path": self._relative(self.failure_manifest_path),
+                "sha256": hash_file(self.failure_manifest_path),
+                "failure_count": summary["failure_manifest"]["failure_count"],
+            },
             "terminal_checksums": terminal_checksums,
             "summary_hash": hash_json(summary),
             "summary": summary,
@@ -1338,9 +2035,30 @@ class ResearchCampaign:
         sources = snapshot.get("source_checksums", {})
         # The ledger and manifest intentionally advance when the freeze is logged;
         # verify immutable sources here and rely on the ledger chain separately.
-        for relative in ("matrix.json",):
+        frozen_failure = snapshot.get("failure_manifest")
+        source_names = ["matrix.json"]
+        if frozen_failure is not None:
+            source_names.append("failure_manifest.json")
+        for relative in source_names:
             expected = sources.get(relative)
-            if not expected or hash_file(self.root / relative) != expected:
+            source_path = self.root / relative
+            if (
+                not expected
+                or not source_path.is_file()
+                or hash_file(source_path) != expected
+            ):
+                return False
+        if frozen_failure is not None:
+            if not isinstance(frozen_failure, Mapping):
+                return False
+            if (
+                frozen_failure.get("path")
+                != self._relative(self.failure_manifest_path)
+                or frozen_failure.get("sha256")
+                != hash_file(self.failure_manifest_path)
+            ):
+                return False
+            if not self.verify_failure_manifest():
                 return False
         terminal_checksums = snapshot.get("terminal_checksums", {})
         if not isinstance(terminal_checksums, Mapping):
@@ -1378,6 +2096,14 @@ class ResearchCampaign:
                 return False
             if records[sequence - 1].get("event_hash") != snapshot.get("ledger_chain_head"):
                 return False
+        snapshot_sha256 = sidecar.get("sha256")
+        if not any(
+            record.get("event_type") == "evidence_snapshot_frozen"
+            and isinstance(record.get("payload"), Mapping)
+            and record["payload"].get("snapshot_sha256") == snapshot_sha256
+            for record in records
+        ):
+            return False
         return self.verify_ledger()
 
     def verify_ledger(self) -> bool:

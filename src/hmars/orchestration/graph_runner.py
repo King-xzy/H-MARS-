@@ -152,7 +152,10 @@ class HMARSLangGraphRunner:
         )
         final_state = graph.invoke(state)
         final_state["a2a_messages"] = to_jsonable(message_bus.get_messages())
-        final_state["llm_traces"] = to_jsonable(llm_service.trace_logger.get_records())
+        final_state["llm_traces"] = _bind_llm_trace_run_id(
+            to_jsonable(llm_service.trace_logger.get_records()),
+            run_id,
+        )
         if treatment is not None:
             observed_llm_agents = sorted(
                 {
@@ -427,3 +430,23 @@ class HMARSLangGraphRunner:
                 "context_truncated": any(bool((item.get("metadata") or {}).get("context_truncated")) for item in records),
             }
         return diagnostics
+
+
+def _bind_llm_trace_run_id(
+    traces: list[dict[str, Any]],
+    run_id: str,
+) -> list[dict[str, Any]]:
+    """Bind in-memory traces to the run before evidence is consumed."""
+
+    bound: list[dict[str, Any]] = []
+    for trace in traces:
+        copy = dict(trace)
+        trace_metadata = copy.get("metadata", {})
+        metadata = (
+            dict(trace_metadata) if isinstance(trace_metadata, dict) else {}
+        )
+        copy["run_id"] = run_id
+        metadata["run_id"] = run_id
+        copy["metadata"] = metadata
+        bound.append(copy)
+    return bound
