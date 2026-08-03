@@ -207,6 +207,8 @@ class FakeExecutor:
                 "runtime_conflict_report": {
                     "runtime_collision_events": 0,
                     "edge_swap_events": 0,
+                    "runtime_narrow_aisle_capacity_events": 0,
+                    "narrow_aisle_capacity_samples": 0,
                     "shared_resource_waits": 0,
                     "congestion_exposure_samples": 0,
                     "proximity_warnings": 0,
@@ -464,6 +466,9 @@ def test_fake_smoke_run_is_isolated_completed_and_resumable(tmp_path: Path) -> N
     summary = campaign.rebuild_summary()
     evidence = summary["completed_cases"][0]["result_summary"]
     assert evidence["valid_completed_case"] is True
+    assert evidence["terminal_semantics_version"] == 1
+    assert evidence["terminal_parking_policy"] == "fixed_home_bay"
+    assert evidence["execution_runtime_narrow_aisle_capacity_events"] == 0
     assert evidence["llm_invoked"] is False
     assert evidence["plan_fingerprint"]
     assert (
@@ -625,6 +630,23 @@ def test_missing_required_runtime_metric_is_invalid_not_zero(
     assert (
         "missing_runtime_metric:"
         "execution.runtime_conflict_report.proximity_warnings"
+    ) in summary["integrity_failures"]
+
+
+def test_terminal_contract_requires_execution_lifecycle_metrics(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    scheduling["best_plan"]["metrics"]["terminal_egress_contract_version"] = 1
+    scheduling["best_plan"]["metrics"]["terminal_egress_required"] = True
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["valid_completed_case"] is False
+    assert summary["execution_completed_terminal_egress_count"] is None
+    assert (
+        "missing_runtime_metric:"
+        "execution.metrics.completed_terminal_egress_count"
     ) in summary["integrity_failures"]
 
 

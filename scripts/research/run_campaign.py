@@ -2137,6 +2137,8 @@ def build_result_summary(
     required_conflict_names = (
         "runtime_collision_events",
         "edge_swap_events",
+        "runtime_narrow_aisle_capacity_events",
+        "narrow_aisle_capacity_samples",
         "shared_resource_waits",
         "congestion_exposure_samples",
         "proximity_warnings",
@@ -2185,6 +2187,47 @@ def build_result_summary(
             integrity_failures,
         )
         for name in required_conflict_names
+    }
+    terminal_contract_required = bool(
+        _number_or_none(
+            plan_metrics.get("terminal_egress_contract_version")
+        )
+        or plan_metrics.get("terminal_egress_required") is True
+    )
+    terminal_metric_names = (
+        "planned_terminal_egress_count",
+        "completed_terminal_egress_count",
+        "failed_terminal_egress_count",
+        "terminal_egress_completion_rate",
+        "terminal_egress_movement_edges",
+        "terminal_egress_plan_version_count",
+        "terminal_egress_replan_count",
+        "parked_robot_count",
+        "legacy_hold_in_place_robot_count",
+    )
+    execution_terminal_fields = {
+        f"execution_{name}": (
+            _required_number(
+                simulation_metrics,
+                name,
+                f"execution.metrics.{name}",
+                integrity_failures,
+            )
+            if terminal_contract_required
+            else _number_or_none(simulation_metrics.get(name))
+        )
+        for name in terminal_metric_names
+    }
+    execution_runtime_fields = {
+        "execution_total_time_steps": _number_or_none(
+            simulation_metrics.get("total_time_steps")
+        ),
+        "execution_effective_end_time": _number_or_none(
+            simulation_metrics.get("effective_end_time")
+        ),
+        "execution_early_stop_reason": simulation_metrics.get(
+            "early_stop_reason"
+        ),
     }
     execution_quality_fields = {
         f"execution_quality_{name}": _required_number(
@@ -2313,6 +2356,10 @@ def build_result_summary(
         "case_id": case.get("case_id"),
         "scenario_id": parameters.get("scenario_id"),
         "dataset_hash": parameters.get("dataset_hash"),
+        "terminal_semantics_version": parameters.get(
+            "terminal_semantics_version"
+        ),
+        "terminal_parking_policy": parameters.get("terminal_parking_policy"),
         "layout_id": parameters.get("layout_id"),
         "layout_hash": parameters.get("layout_hash"),
         "topology_id": parameters.get("topology_id"),
@@ -2497,6 +2544,8 @@ def build_result_summary(
         **execution_deadline_fields,
         **execution_energy_fields,
         **execution_conflict_fields,
+        **execution_terminal_fields,
+        **execution_runtime_fields,
         **execution_quality_fields,
         **dynamic_event_evidence,
         **required_replan_metrics,
@@ -2519,6 +2568,11 @@ def build_result_summary(
         ),
         "edge_swap_events": _integer_or_none(
             execution_conflict_fields["execution_edge_swap_events"]
+        ),
+        "runtime_narrow_aisle_capacity_events": _integer_or_none(
+            execution_conflict_fields[
+                "execution_runtime_narrow_aisle_capacity_events"
+            ]
         ),
         "shared_resource_waits": _integer_or_none(
             execution_conflict_fields["execution_shared_resource_waits"]
