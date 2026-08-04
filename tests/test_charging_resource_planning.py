@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import pytest
+
 from hmars.algorithms.hard_constraint_validator import HardConstraintValidator
 from hmars.algorithms.mapf_prioritized import PrioritizedMAPFPlanner
 from hmars.algorithms.task_allocator import TaskAllocationConfig, TaskAllocator
 from hmars.core.enums import RobotStatus, TaskStatus
+from hmars.core.exceptions import PathPlanningError
 from hmars.core.models import (
+    BatteryPoint,
     Charger,
     ChargingAction,
     GlobalSchedulePlan,
@@ -394,6 +398,123 @@ def test_charging_binding_survives_cleared_replan_assignment_times() -> None:
     assert by_task == {"t1": [action]}
     assert plan.robot_schedules[0].charging_actions == [action]
     assert bindings["r1"][0]["task_id"] == "t1"
+    assert bindings["r1"][0]["binding_source"] == "preserved_mapping"
+
+
+def test_explicit_charge_anchor_overrides_legacy_mapping_and_time() -> None:
+    action = ChargingAction(
+        planned_start_time=29,
+        planned_end_time=30,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+        anchor_task_id="t1",
+    )
+    plan = SchedulePlan(
+        plan_id="explicit-anchor",
+        strategy_name="test",
+        assignments=[
+            ScheduleAssignment(
+                task_id="t1",
+                order_id="o1",
+                robot_id="r1",
+                planned_start_time=10,
+                planned_end_time=20,
+            ),
+            ScheduleAssignment(
+                task_id="t2",
+                order_id="o2",
+                robot_id="r1",
+                planned_start_time=30,
+                planned_end_time=40,
+            ),
+        ],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                task_sequence=["t1", "t2"],
+                charging_actions=[action],
+            )
+        ],
+        metrics={
+            "charging_action_task_bindings": {
+                "r1": [{"action_index": 0, "task_id": "t2"}]
+            }
+        },
+    )
+
+    by_task, orphaned, bindings = PrioritizedMAPFPlanner._bind_charging_actions(
+        plan
+    )
+
+    assert orphaned == 0
+    assert by_task == {"t1": [action]}
+    assert bindings == {
+        "r1": [
+            {
+                "action_index": 0,
+                "task_id": "t1",
+                "binding_source": "explicit_anchor_task_id",
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ("assignments", "anchor"),
+    [
+        (
+            [
+                ScheduleAssignment(
+                    task_id="t1",
+                    order_id="o1",
+                    robot_id="r1",
+                    planned_start_time=10,
+                )
+            ],
+            "missing",
+        ),
+        (
+            [
+                ScheduleAssignment(
+                    task_id="t1",
+                    order_id="o1",
+                    robot_id="r2",
+                    planned_start_time=10,
+                )
+            ],
+            "t1",
+        ),
+    ],
+)
+def test_invalid_explicit_charge_anchor_never_falls_back(
+    assignments: list[ScheduleAssignment],
+    anchor: str,
+) -> None:
+    plan = SchedulePlan(
+        plan_id="invalid-anchor",
+        strategy_name="test",
+        assignments=assignments,
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                task_sequence=[assignment.task_id for assignment in assignments],
+                charging_actions=[
+                    ChargingAction(
+                        planned_start_time=9,
+                        planned_end_time=10,
+                        battery_before=20,
+                        battery_after=40,
+                        charging_position=Position(x=0, y=0),
+                        anchor_task_id=anchor,
+                    )
+                ],
+            )
+        ],
+    )
+
+    with pytest.raises(PathPlanningError, match="Explicit charging anchor"):
+        PrioritizedMAPFPlanner._bind_charging_actions(plan)
 
 
 def test_robot_must_have_energy_to_reach_planned_charger() -> None:
@@ -483,7 +604,13 @@ def test_robot_must_have_energy_to_reach_planned_charger() -> None:
     assert "charging_approach_energy_infeasible" in codes
 
 
-def test_post_tick_replan_shifts_charge_to_first_unexecuted_tick() -> None:
+@pytest.mark.parametrize(
+    "battery_source",
+    ["planned_charge", "agent_validated_charge"],
+)
+def test_post_tick_replan_shifts_charge_and_battery_evidence(
+    battery_source: str,
+) -> None:
     """A plan created after tick zero must begin charging at tick one."""
 
     charger_position = Position(x=0, y=0)
@@ -496,6 +623,7 @@ def test_post_tick_replan_shifts_charge_to_first_unexecuted_tick() -> None:
         battery_before=20,
         battery_after=40,
         charging_position=charger_position,
+        anchor_task_id="t1",
     )
     plan = SchedulePlan(
         plan_id="post-tick-charge",
@@ -512,6 +640,13 @@ def test_post_tick_replan_shifts_charge_to_first_unexecuted_tick() -> None:
             RobotTaskSequence(
                 robot_id="r1",
                 task_sequence=["t1"],
+                battery_curve=[
+                    BatteryPoint(
+                        time_step=2,
+                        battery=40,
+                        source=battery_source,
+                    )
+                ],
                 charging_actions=[action],
             )
         ],
@@ -525,6 +660,11 @@ def test_post_tick_replan_shifts_charge_to_first_unexecuted_tick() -> None:
 
     shifted = planned.robot_schedules[0].charging_actions[0]
     assert (shifted.planned_start_time, shifted.planned_end_time) == (1, 3)
+    assert [
+        (point.time_step, point.source)
+        for point in planned.robot_schedules[0].battery_curve
+        if point.source == battery_source
+    ] == [(3, battery_source)]
     assert planned.metrics["task_service_start_times"]["t1"] >= 3
 
 

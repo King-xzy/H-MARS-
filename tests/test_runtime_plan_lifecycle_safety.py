@@ -348,6 +348,7 @@ def test_runtime_merge_preserves_retained_future_charging_binding() -> None:
         battery_before=20,
         battery_after=60,
         charging_position=Position(x=0, y=0),
+        anchor_task_id="keep",
         reason="retained",
     )
     local_action = ChargingAction(
@@ -356,6 +357,7 @@ def test_runtime_merge_preserves_retained_future_charging_binding() -> None:
         battery_before=15,
         battery_after=55,
         charging_position=Position(x=0, y=0),
+        anchor_task_id="affected",
         reason="local",
     )
     current = SchedulePlan(
@@ -374,7 +376,7 @@ def test_runtime_merge_preserves_retained_future_charging_binding() -> None:
         ],
         metrics={
             "charging_action_task_bindings": {
-                "r1": [{"action_index": 0, "task_id": "keep"}]
+                "r1": [{"action_index": 0, "task_id": "affected"}]
             }
         },
     )
@@ -393,7 +395,7 @@ def test_runtime_merge_preserves_retained_future_charging_binding() -> None:
         ],
         metrics={
             "charging_action_task_bindings": {
-                "r1": [{"action_index": 0, "task_id": "affected"}]
+                "r1": [{"action_index": 0, "task_id": "keep"}]
             }
         },
     )
@@ -411,6 +413,70 @@ def test_runtime_merge_preserves_retained_future_charging_binding() -> None:
         for item in merged.metrics["charging_action_task_bindings"]["r1"]
     }
     assert bindings == {0: "keep", 1: "affected"}
+    assert {
+        item["binding_source"]
+        for item in merged.metrics["charging_action_task_bindings"]["r1"]
+    } == {"explicit_anchor_task_id"}
+
+
+def test_runtime_merge_does_not_deduplicate_distinct_explicit_anchors() -> None:
+    def charge(anchor_task_id: str) -> ChargingAction:
+        return ChargingAction(
+            planned_start_time=15,
+            planned_end_time=20,
+            battery_before=20,
+            battery_after=60,
+            charging_position=Position(x=0, y=0),
+            anchor_task_id=anchor_task_id,
+            reason=f"charge before {anchor_task_id}",
+        )
+
+    current = SchedulePlan(
+        plan_id="current-distinct-anchor",
+        strategy_name="test",
+        assignments=[
+            _assignment("keep", "r1", [(20, 0, 0), (21, 1, 0)]),
+            _assignment("affected", "r1", [(35, 1, 0), (36, 2, 0)]),
+        ],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                task_sequence=["keep", "affected"],
+                charging_actions=[charge("keep")],
+            )
+        ],
+    )
+    local = SchedulePlan(
+        plan_id="local-distinct-anchor",
+        strategy_name="test",
+        assignments=[
+            _assignment("affected", "r1", [(30, 1, 0), (31, 2, 0)])
+        ],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                task_sequence=["affected"],
+                charging_actions=[charge("affected")],
+            )
+        ],
+    )
+
+    merged = _merge_local_plan(
+        current,
+        local,
+        {"affected"},
+        10,
+        paths_are_absolute=True,
+    )
+    actions = merged.robot_schedules[0].charging_actions
+
+    assert len(actions) == 2
+    assert {action.anchor_task_id for action in actions} == {
+        "keep",
+        "affected",
+    }
+    bindings = merged.metrics["charging_action_task_bindings"]["r1"]
+    assert {item["task_id"] for item in bindings} == {"keep", "affected"}
 
 
 def test_runtime_merge_preserves_ongoing_charge_without_remaining_assignment() -> None:

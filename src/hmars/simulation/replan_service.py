@@ -1397,7 +1397,9 @@ def _merge_charging_actions(
     current_actions = list(current_schedule.charging_actions) if current_schedule else []
     current_targets = _binding_targets(current_plan, robot_id)
     for index, action in enumerate(current_actions):
-        target = current_targets.get(index)
+        target = str(action.anchor_task_id or "").strip() or current_targets.get(
+            index
+        )
         if (
             not locally_replanned
             or int(action.planned_end_time) <= int(current_time)
@@ -1409,15 +1411,7 @@ def _merge_charging_actions(
 
     deduplicated = {}
     for action in selected:
-        position = action.charging_position
-        key = (
-            int(action.planned_start_time),
-            int(action.planned_end_time),
-            int(position.x) if position is not None else None,
-            int(position.y) if position is not None else None,
-            round(float(action.battery_before), 4),
-            round(float(action.battery_after), 4),
-        )
+        key = _charging_action_key(action)
         deduplicated.setdefault(key, action)
     return sorted(
         deduplicated.values(),
@@ -1458,14 +1452,16 @@ def _binding_targets(
     plan: SchedulePlan | None,
     robot_id: str,
 ) -> dict[int, str]:
-    if plan is None or not isinstance(plan.metrics, dict):
+    if plan is None:
         return {}
-    payload = plan.metrics.get("charging_action_task_bindings", {})
-    if not isinstance(payload, dict):
-        return {}
-    rows = payload.get(robot_id, [])
+    payload = (
+        plan.metrics.get("charging_action_task_bindings", {})
+        if isinstance(plan.metrics, dict)
+        else {}
+    )
+    rows = payload.get(robot_id, []) if isinstance(payload, dict) else []
     if not isinstance(rows, list):
-        return {}
+        rows = []
     result = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -1474,6 +1470,19 @@ def _binding_targets(
             result[int(row.get("action_index"))] = str(row.get("task_id"))
         except (TypeError, ValueError):
             continue
+    schedule = next(
+        (
+            item
+            for item in plan.robot_schedules
+            if item.robot_id == robot_id
+        ),
+        None,
+    )
+    if schedule is not None:
+        for index, action in enumerate(schedule.charging_actions):
+            explicit_anchor = str(action.anchor_task_id or "").strip()
+            if explicit_anchor:
+                result[index] = explicit_anchor
     return result
 
 
@@ -1498,24 +1507,32 @@ def _merged_charging_bindings(
             key = (schedule.robot_id, _charging_action_key(action))
             retained_target = current_targets.get(key)
             local_target = local_targets.get(key)
-            target = None
-            if retained_target is not None and retained_target not in affected_task_ids:
+            explicit_anchor = str(action.anchor_task_id or "").strip()
+            target = explicit_anchor or None
+            if target is not None:
+                binding_source = "explicit_anchor_task_id"
+            elif retained_target is not None and retained_target not in affected_task_ids:
                 target = retained_target
+                binding_source = "runtime_merge"
             elif local_target is not None:
                 target = local_target
+                binding_source = "runtime_merge"
             elif retained_target is not None:
                 target = retained_target
+                binding_source = "runtime_merge"
             if target is None and fallback_tasks:
                 target = fallback_tasks[min(index, len(fallback_tasks) - 1)]
+                binding_source = "runtime_merge"
             if target is None and schedule.task_sequence:
                 target = schedule.task_sequence[0]
+                binding_source = "runtime_merge"
             if target is None:
                 continue
             result.setdefault(schedule.robot_id, []).append(
                 {
                     "action_index": index,
                     "task_id": target,
-                    "binding_source": "runtime_merge",
+                    "binding_source": binding_source,
                 }
             )
     return result
@@ -1533,9 +1550,12 @@ def _action_target_by_key(
         for robot_id in schedules
     ):
         actions = schedules[robot_id].charging_actions
-        for index, task_id in targets.items():
-            if 0 <= index < len(actions):
-                result[(robot_id, _charging_action_key(actions[index]))] = task_id
+        for index, action in enumerate(actions):
+            task_id = str(action.anchor_task_id or "").strip() or targets.get(
+                index
+            )
+            if task_id:
+                result[(robot_id, _charging_action_key(action))] = str(task_id)
     return result
 
 
@@ -1548,4 +1568,5 @@ def _charging_action_key(action) -> tuple[object, ...]:
         int(position.y) if position is not None else None,
         round(float(action.battery_before), 4),
         round(float(action.battery_after), 4),
+        str(action.anchor_task_id or "").strip() or None,
     )

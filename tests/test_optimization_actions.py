@@ -179,6 +179,7 @@ def test_swap_charge_and_mapf_priority_change_only_whitelisted_structures() -> N
     assert result.changed is True
     assert schedule.task_sequence == ["t2", "t1"]
     assert len(schedule.charging_actions) == 1
+    assert schedule.charging_actions[0].anchor_task_id == "t1"
     assert result.plan.metrics["mapf_priority_overrides"] == {"r1": 20}
     swapped = {item.task_id: item for item in result.plan.assignments}
     assert (swapped["t2"].planned_start_time, swapped["t2"].planned_end_time) == (
@@ -265,6 +266,56 @@ def test_charge_anchor_is_recomputed_after_task_order_mutation() -> None:
         item for item in result.plan.robot_schedules if item.robot_id == "r1"
     )
     assert schedule.charging_actions[0].planned_start_time == 19
+    assert schedule.charging_actions[0].anchor_task_id == "t1"
+
+
+def test_insert_charge_requires_and_persists_exact_task_anchor() -> None:
+    missing = OptimizationActionExecutor().apply(
+        _plan(),
+        [
+            {
+                "agent": "ChargingResourceAgent",
+                "action_type": "INSERT_CHARGE",
+                "target_plan_id": "p1",
+                "robot_id": "r1",
+                "charging_position": {"x": 0, "y": 1},
+                "target_battery": 95,
+                "reason": "This proposal has no task boundary.",
+            }
+        ],
+        _context(),
+        validate_hard_constraints=False,
+    )
+
+    assert missing.changed is False
+    assert missing.accepted == ()
+    assert missing.rejected[0]["rejected_reason"] == (
+        "charge_anchor_task_required"
+    )
+
+    anchored = OptimizationActionExecutor().apply(
+        _plan(),
+        [
+            {
+                "agent": "ChargingResourceAgent",
+                "action_type": "INSERT_CHARGE",
+                "target_plan_id": "p1",
+                "task_id": "t2",
+                "robot_id": "r1",
+                "charging_position": {"x": 0, "y": 1},
+                "target_battery": 95,
+                "reason": "Restore reserve before the exact task.",
+            }
+        ],
+        _context(),
+        validate_hard_constraints=False,
+    )
+    schedule = next(
+        item for item in anchored.plan.robot_schedules if item.robot_id == "r1"
+    )
+
+    assert anchored.changed is True
+    assert schedule.charging_actions[0].anchor_task_id == "t2"
 
 
 def test_overlapping_reassign_and_swap_fail_closed_in_both_input_orders() -> None:
@@ -392,6 +443,43 @@ def test_multiple_charge_actions_are_canonical_across_reverse_input_order() -> N
         == [item.model_dump(mode="json") for item in reverse_schedule.charging_actions]
     )
     assert forward.after_fingerprint == reverse.after_fingerprint
+
+
+def test_distinct_task_anchors_do_not_conflict_at_same_provisional_time() -> None:
+    plan = _plan()
+    for assignment in plan.assignments:
+        assignment.planned_start_time = 10
+    actions = [
+        {
+            "agent": "ChargingResourceAgent",
+            "action_type": "INSERT_CHARGE",
+            "target_plan_id": "p1",
+            "task_id": task_id,
+            "robot_id": "r1",
+            "charging_position": {"x": 0, "y": 1},
+            "target_battery": target,
+            "reason": f"Restore reserve before {task_id}.",
+            "evidence": {"proposal_id": f"charge_{task_id}"},
+        }
+        for task_id, target in (("t1", 90), ("t2", 95))
+    ]
+
+    result = OptimizationActionExecutor().apply(
+        plan,
+        actions,
+        _context(),
+        validate_hard_constraints=False,
+    )
+
+    assert len(result.accepted) == 2
+    assert result.rejected == ()
+    schedule = next(
+        item for item in result.plan.robot_schedules if item.robot_id == "r1"
+    )
+    assert {action.anchor_task_id for action in schedule.charging_actions} == {
+        "t1",
+        "t2",
+    }
 
 
 def test_same_robot_same_charge_anchor_conflict_fails_closed_both_orders() -> None:

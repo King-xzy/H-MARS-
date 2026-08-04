@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from hmars.core.enums import (
     AgentRole,
@@ -160,7 +160,23 @@ class ChargingAction(HmarsBaseModel):
     battery_before: float
     battery_after: float
     charging_position: Position | None = None
+    # New agent-authored charges bind to one exact task boundary.  ``None``
+    # deliberately preserves legacy plans whose binding lived only in plan
+    # metrics or was inferred from the declared time interval.
+    anchor_task_id: str | None = Field(default=None, min_length=1)
     reason: str = ""
+
+    @field_validator("anchor_task_id")
+    @classmethod
+    def normalize_anchor_task_id(cls, value: str | None) -> str | None:
+        """Keep explicit anchors non-empty while preserving legacy ``None``."""
+
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("anchor_task_id must contain non-whitespace text")
+        return normalized
 
 
 class TerminalEgressPlan(HmarsBaseModel):

@@ -284,3 +284,67 @@ def test_authoritative_execution_fields_each_change_fingerprint() -> None:
         egress_timing_changed,
     ):
         assert compare_execution_fingerprints(plan, changed) == "changed"
+
+
+def test_charge_anchor_changes_semantics_without_changing_legacy_hash() -> None:
+    legacy = _plan_with_robot_schedule()
+    legacy.robot_schedules[0].charging_actions.append(
+        ChargingAction(
+            planned_start_time=4,
+            planned_end_time=6,
+            battery_before=84.0,
+            battery_after=96.0,
+            charging_position=Position(x=3, y=0),
+            reason="reserve restoration",
+        )
+    )
+    legacy_payload_with_null = legacy.model_dump(mode="json")
+    legacy_payload_without_field = deepcopy(legacy_payload_with_null)
+    legacy_payload_without_field["robot_schedules"][0]["charging_actions"][
+        0
+    ].pop("anchor_task_id")
+
+    expected_legacy_hash = (
+        "ed9a1dd3d32f42c420af3852d8b91a0ac8a16845089adbeb27693fd5f6a91d96"
+    )
+    assert build_schedule_fingerprint(legacy) == expected_legacy_hash
+    assert (
+        build_schedule_fingerprint(legacy_payload_with_null)
+        == expected_legacy_hash
+    )
+    assert (
+        build_schedule_fingerprint(legacy_payload_without_field)
+        == expected_legacy_hash
+    )
+
+    anchor_a = deepcopy(legacy)
+    anchor_a.robot_schedules[0].charging_actions[0].anchor_task_id = "task"
+    anchor_b = deepcopy(legacy)
+    anchor_b.robot_schedules[0].charging_actions[0].anchor_task_id = "task-2"
+
+    assert build_schedule_fingerprint(anchor_a) != expected_legacy_hash
+    assert build_schedule_fingerprint(anchor_b) != expected_legacy_hash
+    assert build_schedule_fingerprint(anchor_a) != build_schedule_fingerprint(
+        anchor_b
+    )
+
+
+def test_invalid_external_charge_anchor_fails_fingerprint_validation() -> None:
+    plan = _plan_with_robot_schedule()
+    plan.robot_schedules[0].charging_actions.append(
+        ChargingAction(
+            planned_start_time=4,
+            planned_end_time=6,
+            battery_before=84.0,
+            battery_after=96.0,
+            charging_position=Position(x=3, y=0),
+        )
+    )
+    payload = plan.model_dump(mode="json")
+
+    for invalid_anchor in ("", 42):
+        malformed = deepcopy(payload)
+        malformed["robot_schedules"][0]["charging_actions"][0][
+            "anchor_task_id"
+        ] = invalid_anchor
+        assert build_schedule_fingerprint(malformed) is None

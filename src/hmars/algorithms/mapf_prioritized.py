@@ -525,11 +525,12 @@ class PrioritizedMAPFPlanner:
         int,
         dict[str, list[dict[str, object]]],
     ]:
-        """Bind each planned charge to the next task on the same robot.
+        """Bind each planned charge to one task on the same robot.
 
-        A charging action without a following task is not part of an
-        executable transport schedule and is removed rather than left as an
-        unreachable paper action.
+        New actions carry an authoritative ``anchor_task_id``.  A missing or
+        robot-mismatched explicit anchor fails closed and is never rebound by
+        time.  Legacy actions without an anchor retain the historical metrics,
+        time-boundary, then task-sequence fallback for artifact compatibility.
         """
 
         assignments_by_robot: dict[str, list[ScheduleAssignment]] = {}
@@ -572,6 +573,25 @@ class PrioritizedMAPFPlanner:
                 if task_id in assignments_by_id
             ]
             for action_index, action in enumerate(actions):
+                explicit_anchor = str(action.anchor_task_id or "").strip()
+                if explicit_anchor:
+                    target = assignments_by_id.get(explicit_anchor)
+                    if target is None:
+                        raise PathPlanningError(
+                            "Explicit charging anchor is missing or belongs "
+                            "to another robot:"
+                            f"{schedule.robot_id}:{explicit_anchor}"
+                        )
+                    by_task.setdefault(target.task_id, []).append(action)
+                    retained.append(action)
+                    bindings.setdefault(schedule.robot_id, []).append(
+                        {
+                            "action_index": len(retained) - 1,
+                            "task_id": target.task_id,
+                            "binding_source": "explicit_anchor_task_id",
+                        }
+                    )
+                    continue
                 prior_task_id = next(
                     (
                         str(item.get("task_id"))
@@ -1188,9 +1208,13 @@ def _move_planned_charge_battery_point(
     matching_points = [
         point
         for point in schedule.battery_curve
-        if point.source == "planned_charge"
+        if point.source in {"planned_charge", "agent_validated_charge"}
         and int(point.time_step) == int(old_end_time)
         and abs(float(point.battery) - float(battery_after)) < 1e-6
     ]
+    for point in matching_points:
+        point.time_step = int(new_end_time)
     if matching_points:
-        matching_points[0].time_step = int(new_end_time)
+        schedule.battery_curve.sort(
+            key=lambda point: (int(point.time_step), str(point.source))
+        )

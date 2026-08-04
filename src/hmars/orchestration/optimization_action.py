@@ -168,9 +168,11 @@ class OptimizationActionValidator:
             robot = robots[robot_id]
             if RobotStatus(robot.status) in {RobotStatus.FAULT, RobotStatus.OFFLINE}:
                 return ActionValidation(False, "charging_robot_unavailable")
-            if action.task_id and action.task_id not in assignments:
+            if not str(action.task_id or "").strip():
+                return ActionValidation(False, "charge_anchor_task_required")
+            if action.task_id not in assignments:
                 return ActionValidation(False, "charge_anchor_task_not_assigned")
-            if action.task_id and assignments[action.task_id].robot_id != robot_id:
+            if assignments[action.task_id].robot_id != robot_id:
                 return ActionValidation(False, "charge_anchor_robot_mismatch")
             if action.target_battery is None:
                 return ActionValidation(False, "target_battery_required")
@@ -419,6 +421,7 @@ class OptimizationActionExecutor:
                     battery_before=round(before, 4),
                     battery_after=round(target, 4),
                     charging_position=action.charging_position,
+                    anchor_task_id=str(action.task_id),
                     reason=f"Validated charge insertion by {action.agent}: {action.reason}",
                 )
             )
@@ -625,14 +628,15 @@ def _normalize_resource_actions(
     rejected_indices: set[int] = set()
     duplicate_priority_indices: set[int] = set()
 
-    charge_groups: dict[tuple[str, int | None], list[int]] = {}
+    charge_groups: dict[tuple[str, str], list[int]] = {}
     priority_groups: dict[str, list[tuple[int, OptimizationAction]]] = {}
     for requested_index, action in actions:
         if action.action_type == OptimizationActionType.INSERT_CHARGE:
             robot_id = str(action.robot_id or "")
-            if robot_id:
+            anchor_task_id = str(action.task_id or "").strip()
+            if robot_id and anchor_task_id:
                 charge_groups.setdefault(
-                    (robot_id, _charge_anchor_planned_start(action, plan)),
+                    (robot_id, anchor_task_id),
                     [],
                 ).append(requested_index)
         elif action.action_type == OptimizationActionType.SET_MAPF_PRIORITY:
