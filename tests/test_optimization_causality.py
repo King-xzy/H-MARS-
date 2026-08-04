@@ -9,11 +9,15 @@ from hmars.agents.candidate_evaluation import (
 )
 from hmars.orchestration.optimization_coordinator import (
     _bind_compromise_proposals,
+    _capture_pre_reconciliation_derived_snapshots,
     _finalize_compromise_execution,
     _finalize_judge_execution_guidance_audit,
+    _inject_reconciliation_rejections_into_optimization_trace,
+    _merge_reconciliation_rejections_into_registry,
     _optimization_session_context,
     _project_reconciled_child_causality_to_source_ids,
     _materialize_candidate_bound_specialist_actions,
+    _refresh_derived_candidate_bound_snapshots,
     _reground_parameter_evidence,
     _reconciled_judge_guidance,
     _reconcile_compromise_execution_targets,
@@ -358,6 +362,11 @@ def test_proposal_identity_ignores_untrusted_upstream_ids_and_namespaces_origin(
         for envelope in (round2, judge)
         for key in ("compromise_directives", "compromise_actions")
         for proposal in envelope[key]
+    )
+    assert all(
+        row["upstream_proposal_id"] == "shared"
+        for envelope in (round2, judge)
+        for row in envelope["compromise_proposal_registry"]
     )
 
 
@@ -804,6 +813,278 @@ def test_candidate_bound_specialist_actions_enter_compromise_before_registry() -
         for item in debate["compromise_actions"]
     )
     assert len(debate["compromise_proposal_registry"]) == 2
+
+
+def test_derived_snapshots_follow_post_reconciliation_execution_identity() -> None:
+    debate = {
+        "treatment_id": "G5",
+        "plan_version": "candidate:v0",
+        "recommended_candidate_id": "judge-plan",
+        "compromise_status": "proposed_not_executed",
+        "compromise_directives": [],
+        "compromise_actions": [
+            {
+                "agent": "OrderPriorityAgent",
+                "action_type": "SWAP_TASK_ORDER",
+                "target_plan_id": "judge-plan",
+                "task_id": "task-1",
+                "other_task_id": "task-2",
+                "robot_id": "robot-1",
+                "reason": "Repair the selected candidate's deadline order.",
+                "evidence": {
+                    "selected_plan_id": "judge-plan",
+                    "proposal_origin": (
+                        "post_judge_candidate_bound_builder"
+                    ),
+                    "debate_provenance": {
+                        "materialization_stage": (
+                            "post_judge_candidate_bound_action_builder"
+                        )
+                    },
+                },
+            }
+        ],
+    }
+    target_plan = {
+        "plan_id": "judge-plan",
+        "assignments": [
+            {"task_id": "task-1", "robot_id": "robot-1"},
+            {"task_id": "task-2", "robot_id": "robot-1"},
+        ],
+    }
+
+    _bind_compromise_proposals(debate, default_origin="native_round2")
+    _capture_pre_reconciliation_derived_snapshots(debate)
+    source_id = debate[
+        "pre_reconciliation_derived_candidate_bound_proposals"
+    ][0]["proposal_id"]
+    _reconcile_compromise_execution_targets(
+        debate,
+        judge_selected_candidate_id="judge-plan",
+        opinions=[],
+        candidate_plans=[target_plan],
+    )
+    _bind_compromise_proposals(debate, default_origin="native_round2")
+    _merge_reconciliation_rejections_into_registry(debate)
+    _refresh_derived_candidate_bound_snapshots(debate)
+
+    execution_id = debate["compromise_actions"][0]["proposal_id"]
+    assert execution_id != source_id
+    assert debate["compromise_actions"][0]["parent_proposal_id"] == source_id
+    assert debate["compromise_actions"][0]["evidence"][
+        "parent_proposal_id"
+    ] == source_id
+    assert debate["compromise_proposal_registry"][0][
+        "parent_proposal_id"
+    ] == source_id
+    assert {
+        item["proposal_id"]
+        for item in debate[
+            "pre_reconciliation_derived_candidate_bound_proposals"
+        ]
+    } == {source_id}
+    assert {
+        item["proposal_id"]
+        for item in debate[
+            "pre_reconciliation_derived_candidate_bound_proposal_registry"
+        ]
+    } == {source_id}
+    assert {
+        item["proposal_id"]
+        for item in debate["derived_candidate_bound_proposals"]
+    } == {execution_id}
+    assert {
+        item["proposal_id"]
+        for item in debate[
+            "derived_candidate_bound_proposal_registry"
+        ]
+    } == {execution_id}
+
+    trace = {
+        "rounds": [
+            {
+                "round": 1,
+                "proposal_causality": [
+                    {
+                        "proposal_id": execution_id,
+                        "accepted": True,
+                        "consumed": True,
+                        "change_observed": True,
+                        "adopted": False,
+                        "causal_status": "observed_direct_change_not_adopted",
+                    }
+                ],
+            }
+        ]
+    }
+    _finalize_compromise_execution(
+        debate,
+        {"best_plan": target_plan, "optimization_trace": trace},
+    )
+    _refresh_derived_candidate_bound_snapshots(debate)
+
+    assert debate["compromise_status"] == "executed_not_adopted"
+    assert debate["derived_candidate_bound_proposal_registry"][0][
+        "final_causal_status"
+    ] == "observed_joint_change_not_adopted"
+    assert debate["derived_candidate_bound_proposals"][0][
+        "proposal_id"
+    ] == execution_id
+
+
+def test_native_binding_projects_to_immediate_source_not_untrusted_upstream() -> None:
+    debate = {
+        "treatment_id": "G4",
+        "plan_version": "candidate:v0",
+        "recommended_candidate_id": "judge-plan",
+        "compromise_directives": [],
+        "compromise_actions": [
+            {
+                "agent": "TrafficSafetyAgent",
+                "proposal_id": "untrusted-llm-id",
+                "action_type": "SET_MAPF_PRIORITY",
+                "target_plan_id": "judge-plan",
+                "robot_id": "robot-1",
+                "priority": 5,
+                "evidence": {
+                    "selected_plan_id": "judge-plan",
+                    "proposal_origin": "native_round2",
+                },
+            }
+        ],
+    }
+    target_plan = {
+        "plan_id": "judge-plan",
+        "assignments": [{"task_id": "task-1", "robot_id": "robot-1"}],
+        "robot_schedules": [{"robot_id": "robot-1"}],
+    }
+
+    _bind_compromise_proposals(debate, default_origin="native_round2")
+    source_id = debate["compromise_actions"][0]["proposal_id"]
+    assert source_id != "untrusted-llm-id"
+    _reconcile_compromise_execution_targets(
+        debate,
+        judge_selected_candidate_id="judge-plan",
+        opinions=[],
+        candidate_plans=[target_plan],
+    )
+    _bind_compromise_proposals(debate, default_origin="native_round2")
+    child_id = debate["compromise_actions"][0]["proposal_id"]
+    registry = debate["compromise_proposal_registry"][0]
+    assert child_id != source_id
+    assert registry["parent_proposal_id"] == source_id
+    assert registry["upstream_proposal_id"] == "untrusted-llm-id"
+
+    trace = {
+        "rounds": [
+            {
+                "round": 1,
+                "proposal_causality": [
+                    {
+                        "proposal_id": child_id,
+                        "accepted": True,
+                        "consumed": True,
+                        "change_observed": True,
+                        "adopted": False,
+                        "causal_status": "observed_direct_change_not_adopted",
+                    }
+                ],
+            }
+        ]
+    }
+    _project_reconciled_child_causality_to_source_ids(debate, trace)
+
+    projected_ids = {
+        item["proposal_id"]
+        for item in trace["rounds"][0]["proposal_causality"]
+    }
+    assert projected_ids == {source_id, child_id}
+    assert "untrusted-llm-id" not in projected_ids
+
+
+def test_rejected_derived_snapshot_keeps_declaration_and_terminal_registry() -> None:
+    debate = {
+        "treatment_id": "G5",
+        "plan_version": "candidate:v0",
+        "recommended_candidate_id": "judge-plan",
+        "compromise_status": "proposed_not_executed",
+        "compromise_directives": [],
+        "compromise_actions": [
+            {
+                "agent": "RobotResourceAgent",
+                "action_type": "SET_MAPF_PRIORITY",
+                "target_plan_id": "source-plan",
+                "robot_id": "robot-1",
+                "priority": 5,
+                "reason": "Candidate-specific priority proposal.",
+                "evidence": {
+                    "selected_plan_id": "source-plan",
+                    "proposal_origin": (
+                        "post_judge_candidate_bound_builder"
+                    ),
+                    "debate_provenance": {
+                        "materialization_stage": (
+                            "post_judge_candidate_bound_action_builder"
+                        )
+                    },
+                },
+            }
+        ],
+    }
+    target_plan = {
+        "plan_id": "judge-plan",
+        "assignments": [{"task_id": "task-1", "robot_id": "robot-1"}],
+        "robot_schedules": [{"robot_id": "robot-1"}],
+    }
+
+    _bind_compromise_proposals(debate, default_origin="native_round2")
+    _capture_pre_reconciliation_derived_snapshots(debate)
+    source_id = debate[
+        "pre_reconciliation_derived_candidate_bound_proposals"
+    ][0]["proposal_id"]
+    _reconcile_compromise_execution_targets(
+        debate,
+        judge_selected_candidate_id="judge-plan",
+        opinions=[],
+        candidate_plans=[target_plan],
+    )
+    _bind_compromise_proposals(debate, default_origin="native_round2")
+    _merge_reconciliation_rejections_into_registry(debate)
+    _refresh_derived_candidate_bound_snapshots(debate)
+
+    assert debate["compromise_actions"] == []
+    assert {
+        item["proposal_id"]
+        for item in debate[
+            "derived_candidate_bound_proposal_registry"
+        ]
+    } == {source_id}
+    assert {
+        item["proposal_id"]
+        for item in debate["derived_candidate_bound_proposals"]
+    } == {source_id}
+    assert debate["derived_candidate_bound_proposal_registry"][0][
+        "final_causal_status"
+    ] == "rejected_target_reconciliation"
+    assert debate["derived_candidate_bound_proposals"][0][
+        "binding_status"
+    ].startswith("rejected:")
+
+    trace: dict = {"rounds": []}
+    _inject_reconciliation_rejections_into_optimization_trace(debate, trace)
+    _finalize_compromise_execution(
+        debate,
+        {"best_plan": target_plan, "optimization_trace": trace},
+    )
+    _refresh_derived_candidate_bound_snapshots(debate)
+
+    assert debate["compromise_status"] == "rejected_before_execution"
+    assert debate["derived_candidate_bound_proposal_registry"][0][
+        "final_causal_status"
+    ] == "rejected_target_reconciliation"
+    assert trace["rounds"][0]["proposal_causality"][0][
+        "proposal_id"
+    ] == source_id
 
 
 def test_judge_structural_guidance_cannot_bypass_guarded_candidate_binding() -> None:

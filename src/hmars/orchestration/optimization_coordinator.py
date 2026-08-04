@@ -93,21 +93,7 @@ class OptimizationCoordinator:
         debate["pre_reconciliation_proposal_registry"] = deepcopy(
             debate.get("compromise_proposal_registry", [])
         )
-        debate["derived_candidate_bound_proposal_registry"] = [
-            deepcopy(item)
-            for item in debate.get("compromise_proposal_registry", [])
-            if isinstance(item, dict)
-            and item.get("proposal_origin")
-            == "post_judge_candidate_bound_builder"
-        ]
-        debate["derived_candidate_bound_proposals"] = [
-            deepcopy(item)
-            for item in debate.get("compromise_actions", [])
-            if isinstance(item, dict)
-            and isinstance(item.get("evidence"), dict)
-            and item["evidence"].get("proposal_origin")
-            == "post_judge_candidate_bound_builder"
-        ]
+        _capture_pre_reconciliation_derived_snapshots(debate)
         _reconcile_compromise_execution_targets(
             debate,
             judge_selected_candidate_id=state.get("judge_selected_candidate_id"),
@@ -119,6 +105,7 @@ class OptimizationCoordinator:
             default_origin="native_round2",
         )
         _merge_reconciliation_rejections_into_registry(debate)
+        _refresh_derived_candidate_bound_snapshots(debate)
         treatment = normalize_experiment_treatment(
             state.get("metadata", {}).get("experiment_treatment")
             if isinstance(state.get("metadata"), dict)
@@ -221,6 +208,14 @@ class OptimizationCoordinator:
             or debate.get("compromise_proposal_registry")
         ):
             _finalize_compromise_execution(debate, result)
+            _refresh_derived_candidate_bound_snapshots(debate)
+        artifact_paths = result.setdefault("artifact_paths", {})
+        artifact_paths["optimization_trace_path"] = (
+            self.loop.persist_optimization_trace(
+                result.get("optimization_trace", {}),
+                path=artifact_paths.get("optimization_trace_path"),
+            )
+        )
         best_plan = result.get("best_plan") or state.get("best_plan")
         state["initial_best_plan"] = state.get("algorithmic_best_plan") or state.get("best_plan")
         state["best_plan"] = best_plan
@@ -591,6 +586,8 @@ def _remove_stale_candidate_bound_actions_for_g4(
         "compromise_proposal_registry",
         "round2_compromise_proposal_registry",
         "round2_compromise_proposals",
+        "pre_reconciliation_derived_candidate_bound_proposal_registry",
+        "pre_reconciliation_derived_candidate_bound_proposals",
         "derived_candidate_bound_proposal_registry",
         "derived_candidate_bound_proposals",
         "candidate_bound_action_proposals",
@@ -736,14 +733,21 @@ def _project_reconciled_child_causality_to_source_ids(
 
     if not isinstance(trace, dict):
         return
-    parent_by_child = {
-        str(item.get("proposal_id")): str(item.get("parent_proposal_id"))
+    source_by_child = {
+        str(item.get("proposal_id")): str(
+            item.get("parent_proposal_id")
+            or item.get("upstream_proposal_id")
+        )
         for item in debate.get("compromise_proposal_registry", [])
         if isinstance(item, dict)
         and item.get("proposal_id")
-        and item.get("parent_proposal_id")
+        and item.get("proposal_origin") == "native_round2"
+        and (
+            item.get("parent_proposal_id")
+            or item.get("upstream_proposal_id")
+        )
     }
-    if not parent_by_child:
+    if not source_by_child:
         return
     rounds = trace.get("rounds", [])
     if not isinstance(rounds, list):
@@ -763,13 +767,13 @@ def _project_reconciled_child_causality_to_source_ids(
             if not isinstance(row, dict):
                 continue
             child_id = str(row.get("proposal_id") or "")
-            parent_id = parent_by_child.get(child_id)
-            if not parent_id or parent_id in existing:
+            source_id = source_by_child.get(child_id)
+            if not source_id or source_id in existing:
                 continue
             aliases.append(
                 {
                     **deepcopy(row),
-                    "proposal_id": parent_id,
+                    "proposal_id": source_id,
                     "execution_child_proposal_id": child_id,
                     "parent_proposal_id": None,
                     "proposal_origin": "native_round2",
@@ -778,7 +782,7 @@ def _project_reconciled_child_causality_to_source_ids(
                     ),
                 }
             )
-            existing.add(parent_id)
+            existing.add(source_id)
         if aliases:
             round_item["proposal_causality"] = [*rows, *aliases]
     trace["proposal_causality"] = [
@@ -1101,6 +1105,8 @@ def _bind_compromise_proposals(
                     "binding_status": raw.get("binding_status"),
                     "parent_proposal_id": raw.get("parent_proposal_id")
                     or evidence.get("parent_proposal_id"),
+                    "upstream_proposal_id": raw.get("upstream_proposal_id")
+                    or evidence.get("upstream_proposal_id"),
                     "proposal_origin": proposal_origin,
                     "authorship": authorship,
                     "llm_authored": evidence.get("llm_authored"),
@@ -1158,6 +1164,133 @@ def _merge_reconciliation_rejections_into_registry(
         if proposal_id:
             seen.add(proposal_id)
     debate["compromise_proposal_registry"] = registry
+
+
+def _capture_pre_reconciliation_derived_snapshots(
+    debate: dict[str, Any],
+) -> None:
+    """Preserve post-Judge builder proposals before candidate reconciliation.
+
+    These fields are immutable audit snapshots.  They are deliberately named
+    ``pre_reconciliation_*`` so research consumers cannot confuse their source
+    identities with the proposal identities that actually enter validation and
+    optimization after candidate binding.
+    """
+
+    debate[
+        "pre_reconciliation_derived_candidate_bound_proposal_registry"
+    ] = [
+        deepcopy(item)
+        for item in (
+            debate.get("compromise_proposal_registry", [])
+            if isinstance(
+                debate.get("compromise_proposal_registry"), list
+            )
+            else []
+        )
+        if _is_post_judge_candidate_bound_proposal(item)
+    ]
+    debate["pre_reconciliation_derived_candidate_bound_proposals"] = [
+        deepcopy(item)
+        for collection in ("compromise_directives", "compromise_actions")
+        for item in (
+            debate.get(collection, [])
+            if isinstance(debate.get(collection), list)
+            else []
+        )
+        if _is_post_judge_candidate_bound_proposal(item)
+    ]
+
+
+def _refresh_derived_candidate_bound_snapshots(
+    debate: dict[str, Any],
+) -> None:
+    """Publish the authoritative post-reconciliation derived proposal split.
+
+    Reconciliation can change candidate-bound proposal content and therefore
+    its stable ID.  Only the final execution registry and the corresponding
+    executable or fail-closed declaration belong in the authoritative split.
+    The earlier identities remain available solely in the explicitly named
+    pre-reconciliation audit snapshots.
+    """
+
+    derived_registry = [
+        deepcopy(item)
+        for item in (
+            debate.get("compromise_proposal_registry", [])
+            if isinstance(
+                debate.get("compromise_proposal_registry"), list
+            )
+            else []
+        )
+        if _is_post_judge_candidate_bound_proposal(item)
+    ]
+    proposals_by_id: dict[str, dict[str, Any]] = {}
+    executable_derived_actions: list[dict[str, Any]] = []
+    for collection in ("compromise_directives", "compromise_actions"):
+        values = debate.get(collection, [])
+        for item in values if isinstance(values, list) else []:
+            if not _is_post_judge_candidate_bound_proposal(item):
+                continue
+            proposal_id = str(item.get("proposal_id") or "")
+            if proposal_id:
+                proposals_by_id[proposal_id] = deepcopy(item)
+                if collection == "compromise_actions":
+                    executable_derived_actions.append(deepcopy(item))
+    rejections = debate.get("compromise_rejections", [])
+    for rejection in rejections if isinstance(rejections, list) else []:
+        if not isinstance(rejection, dict):
+            continue
+        proposal = rejection.get("proposal")
+        if not isinstance(proposal, dict):
+            continue
+        if not (
+            _is_post_judge_candidate_bound_proposal(rejection)
+            or _is_post_judge_candidate_bound_proposal(proposal)
+        ):
+            continue
+        proposal_id = str(
+            rejection.get("proposal_id") or proposal.get("proposal_id") or ""
+        )
+        if not proposal_id:
+            continue
+        declaration = deepcopy(proposal)
+        declaration["proposal_id"] = proposal_id
+        evidence = declaration.get("evidence")
+        if isinstance(evidence, dict):
+            evidence["proposal_id"] = proposal_id
+        proposals_by_id.setdefault(proposal_id, declaration)
+
+    debate["derived_candidate_bound_proposal_registry"] = derived_registry
+    debate["derived_candidate_bound_proposals"] = [
+        proposals_by_id[proposal_id]
+        for proposal_id in (
+            str(item.get("proposal_id") or "") for item in derived_registry
+        )
+        if proposal_id in proposals_by_id
+    ]
+    # This legacy-named field is consumed by diagnostics and must describe the
+    # same post-binding actions that actually enter OptimizationLoop.
+    debate["candidate_bound_actions"] = executable_derived_actions
+
+
+def _is_post_judge_candidate_bound_proposal(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    evidence = item.get("evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    provenance = item.get("debate_provenance")
+    if not isinstance(provenance, dict):
+        provenance = evidence.get("debate_provenance")
+    provenance = provenance if isinstance(provenance, dict) else {}
+    return bool(
+        item.get("proposal_origin")
+        == "post_judge_candidate_bound_builder"
+        or evidence.get("proposal_origin")
+        == "post_judge_candidate_bound_builder"
+        or provenance.get("materialization_stage")
+        == "post_judge_candidate_bound_action_builder"
+    )
 
 
 def _reconcile_compromise_execution_targets(
@@ -1224,6 +1357,7 @@ def _reconcile_compromise_execution_targets(
                 continue
             proposal = deepcopy(raw)
             source_proposal_id = str(proposal.get("proposal_id") or "")
+            source_identity_content = _stable_proposal_content(proposal)
             source_opinion = _source_opinion_for_proposal(proposal, opinion_rows)
             source_target = _source_target_plan_id(proposal, source_opinion)
             target_evaluation = _candidate_evaluation(
@@ -1335,9 +1469,18 @@ def _reconcile_compromise_execution_targets(
                 )
                 continue
 
-            # Proposal identity must bind the reconstructed, candidate-specific
-            # content rather than an earlier source-candidate payload.
-            if content_reconstructed:
+            # Proposal identity must bind the final candidate-specific content
+            # rather than an earlier source payload.  Binding metadata itself
+            # is part of that auditable identity, so even a same-candidate
+            # action receives an execution child when reconciliation changes
+            # its stable content.  The immediate source ID is retained as the
+            # parent; an older, untrusted upstream ID must never replace it.
+            identity_content_changed = (
+                _stable_proposal_content(proposal) != source_identity_content
+            )
+            if source_proposal_id and (
+                content_reconstructed or identity_content_changed
+            ):
                 proposal["parent_proposal_id"] = source_proposal_id or None
                 proposal.pop("proposal_id", None)
                 evidence = proposal.get("evidence")

@@ -497,7 +497,7 @@ class OptimizationLoop:
 
         artifact_paths = {
             "plan_quality_gate_path": self._save("plan_quality_gate", {"run_id": run_id, **final_gate}),
-            "optimization_trace_path": self._save("optimization_trace", trace),
+            "optimization_trace_path": self.persist_optimization_trace(trace),
             "llm_optimization_advice_path": self._save("llm_optimization_advice", {"run_id": run_id, **latest_advice}),
             "llm_score_adjustments_path": self._save(
                 "llm_score_adjustments",
@@ -520,6 +520,28 @@ class OptimizationLoop:
             "optimization_trace": trace,
             "artifact_paths": artifact_paths,
         }
+
+    def persist_optimization_trace(
+        self,
+        trace: dict[str, Any],
+        *,
+        path: str | Path | None = None,
+    ) -> str:
+        """Persist the authoritative trace, optionally replacing its draft.
+
+        ``OptimizationLoop`` first records its algorithm-local trace.  The
+        coordinator subsequently appends target-reconciliation failures and
+        source/child proposal lineage.  Reusing the original path prevents a
+        stale standalone artifact from diverging from the workflow state.
+        """
+
+        if path is None:
+            return self._save("optimization_trace", trace)
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("w", encoding="utf-8") as file:
+            json.dump(to_jsonable(trace), file, ensure_ascii=False, indent=2)
+        return str(target)
 
     def _save(self, kind: str, payload: dict[str, Any]) -> str:
         target_dir = resolve_output_path(self.output_dir)

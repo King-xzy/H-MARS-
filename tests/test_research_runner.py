@@ -1930,6 +1930,346 @@ def test_m4_compromise_registry_requires_complete_causal_evidence() -> None:
     )
 
 
+def test_m4_runner_uses_post_reconciliation_derived_ids_only() -> None:
+    source_id = "derived-before-reconciliation"
+    execution_id = "derived-after-reconciliation"
+    execution_proposal = {
+        "agent": "OrderPriorityAgent",
+        "proposal_id": execution_id,
+        "action_type": "SWAP_TASK_ORDER",
+        "target_plan_id": "judge-plan",
+        "task_id": "task-1",
+        "other_task_id": "task-2",
+        "evidence": {
+            "proposal_id": execution_id,
+            "upstream_proposal_id": source_id,
+            "proposal_origin": "post_judge_candidate_bound_builder",
+            "debate_provenance": {
+                "materialization_stage": (
+                    "post_judge_candidate_bound_action_builder"
+                )
+            },
+        },
+    }
+    execution_registry = {
+        "proposal_id": execution_id,
+        "proposal_kind": "structural_action",
+        "proposal_origin": "post_judge_candidate_bound_builder",
+        "upstream_proposal_id": source_id,
+    }
+    source_proposal = deepcopy(execution_proposal)
+    source_proposal["proposal_id"] = source_id
+    source_proposal["evidence"]["proposal_id"] = source_id
+    source_proposal["evidence"].pop("upstream_proposal_id")
+    source_registry = {
+        **execution_registry,
+        "proposal_id": source_id,
+        "upstream_proposal_id": None,
+    }
+    debate = {
+        "compromise_status": "executed_not_adopted",
+        "compromise_directives": [],
+        "compromise_actions": [execution_proposal],
+        "compromise_proposal_registry": [execution_registry],
+        "round2_compromise_proposals": [],
+        "round2_compromise_proposal_registry": [],
+        "derived_candidate_bound_proposals": [
+            deepcopy(execution_proposal)
+        ],
+        "derived_candidate_bound_proposal_registry": [
+            deepcopy(execution_registry)
+        ],
+        # These audit-only fields preserve the source ID and must never be
+        # promoted back into the executable proposal partition.
+        "pre_reconciliation_derived_candidate_bound_proposals": [
+            source_proposal
+        ],
+        "pre_reconciliation_derived_candidate_bound_proposal_registry": [
+            source_registry
+        ],
+    }
+    trace = {
+        "executable_agent_guidance_present": True,
+        "completed_optimization_rounds": 1,
+        "regeneration_integrity_failures": [],
+        "rounds": [
+            {
+                "round": 1,
+                "regenerated_candidate_count": 0,
+                "proposal_causality": [
+                    {
+                        "proposal_id": execution_id,
+                        "accepted": True,
+                        "consumed": True,
+                        "change_observed": True,
+                        "adopted": False,
+                        "causal_status": (
+                            "observed_direct_change_not_adopted"
+                        ),
+                    }
+                ],
+            }
+        ],
+    }
+
+    partitions = campaign_runner._compromise_proposal_partitions(debate)
+    assert {
+        item["proposal_id"]
+        for item in partitions["post_judge_derived_registry"]
+    } == {execution_id}
+    assert {
+        item["proposal_id"]
+        for item in partitions["post_judge_derived_proposals"]
+    } == {execution_id}
+    assert source_id not in {
+        item["proposal_id"] for item in partitions["registry"]
+    }
+
+    failures: list[str] = []
+    _validate_optimization_treatment_contract(
+        "M4",
+        debate,
+        trace,
+        failures,
+    )
+
+    assert failures == []
+
+
+def test_m4_runner_still_rejects_stale_authoritative_derived_snapshot() -> None:
+    source_id = "derived-before-reconciliation"
+    execution_id = "derived-after-reconciliation"
+    execution_proposal = {
+        "agent": "RobotResourceAgent",
+        "proposal_id": execution_id,
+        "action_type": "REASSIGN_TASK",
+        "proposal_origin": "post_judge_candidate_bound_builder",
+    }
+    stale_proposal = {
+        **execution_proposal,
+        "proposal_id": source_id,
+    }
+    debate = {
+        "compromise_status": "executed_not_adopted",
+        "compromise_directives": [],
+        "compromise_actions": [execution_proposal],
+        "compromise_proposal_registry": [
+            {
+                "proposal_id": execution_id,
+                "proposal_kind": "structural_action",
+                "proposal_origin": "post_judge_candidate_bound_builder",
+                "upstream_proposal_id": source_id,
+            }
+        ],
+        "round2_compromise_proposals": [],
+        "round2_compromise_proposal_registry": [],
+        # This reproduces the v6 bug: a pre-reconciliation source identity was
+        # incorrectly published as the authoritative derived split.
+        "derived_candidate_bound_proposals": [stale_proposal],
+        "derived_candidate_bound_proposal_registry": [
+            {
+                "proposal_id": source_id,
+                "proposal_kind": "structural_action",
+                "proposal_origin": "post_judge_candidate_bound_builder",
+            }
+        ],
+    }
+    trace = {
+        "executable_agent_guidance_present": True,
+        "completed_optimization_rounds": 1,
+        "regeneration_integrity_failures": [],
+        "rounds": [
+            {
+                "round": 1,
+                "regenerated_candidate_count": 0,
+                "proposal_causality": [
+                    {
+                        "proposal_id": execution_id,
+                        "accepted": True,
+                        "consumed": True,
+                        "change_observed": True,
+                        "adopted": False,
+                        "causal_status": (
+                            "observed_direct_change_not_adopted"
+                        ),
+                    }
+                ],
+            }
+        ],
+    }
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "M4",
+        debate,
+        trace,
+        failures,
+    )
+
+    assert (
+        f"M4_compromise_causality_incomplete:{source_id}"
+        in failures
+    )
+
+
+def _native_reconciled_lineage_fixture() -> tuple[dict, dict, str, str]:
+    source_id = "native-round2-source"
+    child_id = "native-execution-child"
+    source_proposal = {
+        "agent": "ChargingResourceAgent",
+        "proposal_id": source_id,
+        "action_type": "INSERT_CHARGE",
+        "proposal_origin": "native_round2",
+    }
+    child_proposal = {
+        **source_proposal,
+        "proposal_id": child_id,
+        "parent_proposal_id": source_id,
+    }
+    child_registry = {
+        "proposal_id": child_id,
+        "proposal_kind": "structural_action",
+        "proposal_origin": "native_round2",
+        "parent_proposal_id": source_id,
+    }
+    source_registry = {
+        "proposal_id": source_id,
+        "proposal_kind": "structural_action",
+        "proposal_origin": "native_round2",
+    }
+    child_causal = {
+        "proposal_id": child_id,
+        "round": 1,
+        "accepted": True,
+        "consumed": True,
+        "change_observed": True,
+        "adopted": False,
+        "causal_status": "observed_direct_change_not_adopted",
+        "proposed_plan_id": "candidate-opt-r1",
+        "adopted_plan_id": None,
+    }
+    source_alias = {
+        **child_causal,
+        "proposal_id": source_id,
+        "execution_child_proposal_id": child_id,
+        "parent_proposal_id": None,
+    }
+    debate = {
+        "compromise_status": "executed_not_adopted",
+        "compromise_directives": [],
+        "compromise_actions": [child_proposal],
+        "compromise_proposal_registry": [child_registry],
+        "round2_compromise_proposals": [source_proposal],
+        "round2_compromise_proposal_registry": [source_registry],
+        "derived_candidate_bound_proposals": [],
+        "derived_candidate_bound_proposal_registry": [],
+    }
+    trace = {
+        "executable_agent_guidance_present": True,
+        "completed_optimization_rounds": 1,
+        "regeneration_integrity_failures": [],
+        "rounds": [
+            {
+                "round": 1,
+                "regenerated_candidate_count": 0,
+                "proposal_causality": [child_causal, source_alias],
+            }
+        ],
+    }
+    return debate, trace, source_id, child_id
+
+
+def test_m4_reconciled_native_alias_is_bound_to_real_execution_child() -> None:
+    debate, trace, _, _ = _native_reconciled_lineage_fixture()
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "M4",
+        debate,
+        trace,
+        failures,
+    )
+
+    assert failures == []
+
+
+def test_m4_reconciled_native_alias_cannot_replace_a_missing_child() -> None:
+    debate, trace, source_id, child_id = _native_reconciled_lineage_fixture()
+    debate["compromise_actions"] = []
+    debate["compromise_proposal_registry"] = []
+    trace["rounds"][0]["proposal_causality"] = [
+        trace["rounds"][0]["proposal_causality"][1]
+    ]
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "M4",
+        debate,
+        trace,
+        failures,
+    )
+
+    prefix = f"M4_reconciled_lineage:{source_id}:{child_id}"
+    assert f"{prefix}:missing_execution_registry" in failures
+    assert f"{prefix}:missing_execution_declaration" in failures
+    assert f"{prefix}:missing_execution_causality" in failures
+
+
+def test_m4_reconciled_child_rejects_contradictory_same_round_rows() -> None:
+    debate, trace, source_id, child_id = _native_reconciled_lineage_fixture()
+    contradictory = {
+        **trace["rounds"][0]["proposal_causality"][0],
+        "adopted": True,
+        "causal_status": "adopted_with_observed_change",
+        "adopted_plan_id": "candidate-opt-r1",
+    }
+    trace["rounds"][0]["proposal_causality"].append(contradictory)
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "M4",
+        debate,
+        trace,
+        failures,
+    )
+
+    prefix = f"M4_reconciled_lineage:{source_id}:{child_id}"
+    assert f"{prefix}:duplicate_execution_causality" in failures
+    assert f"{prefix}:lifecycle_mismatch" in failures
+
+
+def test_m4_reconciled_child_requires_source_alias_in_every_round() -> None:
+    debate, trace, source_id, child_id = _native_reconciled_lineage_fixture()
+    second_round_child = {
+        **trace["rounds"][0]["proposal_causality"][0],
+        "round": 2,
+        "change_observed": False,
+        "causal_status": "accepted_consumed_no_observed_change",
+        "proposed_plan_id": "candidate-opt-r2",
+    }
+    trace["rounds"].append(
+        {
+            "round": 2,
+            "regenerated_candidate_count": 0,
+            "proposal_causality": [second_round_child],
+        }
+    )
+    trace["completed_optimization_rounds"] = 2
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "M4",
+        debate,
+        trace,
+        failures,
+    )
+
+    assert (
+        f"M4_reconciled_lineage:{source_id}:{child_id}:"
+        "missing_source_alias:r2"
+    ) in failures
+
+
 def test_g4_consumed_compromise_contract_is_causally_complete() -> None:
     proposal_id = "cmp-traffic"
     failures: list[str] = []

@@ -5817,6 +5817,147 @@ def _validate_round2_no_compromise_contract(
     return True
 
 
+def _validate_reconciled_proposal_lineage(
+    treatment_id: str,
+    debate: Mapping[str, Any],
+    trace: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    """Cross-bind projected Round-2 source rows to execution children.
+
+    A source alias supports treatment-level attribution, but it is not valid
+    evidence when the child proposal is absent from the execution registry,
+    declaration set, or causal trace.  Source and child remain one proposal
+    lineage and are therefore not double-counted.
+    """
+
+    def rows(field: str) -> list[dict[str, Any]]:
+        values = debate.get(field, [])
+        return [
+            dict(item) for item in values if isinstance(item, Mapping)
+        ] if isinstance(values, list) else []
+
+    registry = rows("compromise_proposal_registry")
+    declarations = [
+        item
+        for field in ("compromise_directives", "compromise_actions")
+        for item in rows(field)
+    ]
+    registry_by_id = {
+        str(item.get("proposal_id")): item
+        for item in registry
+        if item.get("proposal_id")
+    }
+    declaration_ids = {
+        str(item.get("proposal_id"))
+        for item in declarations
+        if item.get("proposal_id")
+    }
+    native_source_ids = {
+        str(item.get("proposal_id"))
+        for item in rows("round2_compromise_proposal_registry")
+        if item.get("proposal_id")
+    }
+    raw_rounds = trace.get("rounds", [])
+    trace_rows = [
+        dict(item)
+        for round_item in raw_rounds
+        if isinstance(round_item, Mapping)
+        and isinstance(round_item.get("proposal_causality"), list)
+        for item in round_item.get("proposal_causality", [])
+        if isinstance(item, Mapping)
+    ] if isinstance(raw_rounds, list) else []
+
+    def causal_round(item: Mapping[str, Any]) -> int:
+        value = _integer_or_none(item.get("optimization_round"))
+        if value is None:
+            value = _integer_or_none(item.get("round"))
+        return int(value or 0)
+
+    trace_by_id: dict[str, list[dict[str, Any]]] = {}
+    for item in trace_rows:
+        proposal_id = str(item.get("proposal_id") or "")
+        if proposal_id:
+            trace_by_id.setdefault(proposal_id, []).append(item)
+
+    alias_pairs: set[tuple[str, str, int]] = set()
+    lifecycle_fields = (
+        "accepted",
+        "consumed",
+        "change_observed",
+        "adopted",
+        "causal_status",
+        "proposed_plan_id",
+        "adopted_plan_id",
+    )
+    for alias in trace_rows:
+        child_id = str(alias.get("execution_child_proposal_id") or "")
+        if not child_id:
+            continue
+        source_id = str(alias.get("proposal_id") or "")
+        alias_pairs.add((source_id, child_id, causal_round(alias)))
+        prefix = f"{treatment_id}_reconciled_lineage:{source_id}:{child_id}"
+        child_registry = registry_by_id.get(child_id)
+        if child_registry is None:
+            failures.append(f"{prefix}:missing_execution_registry")
+        else:
+            lineage_source = str(
+                child_registry.get("parent_proposal_id")
+                or child_registry.get("upstream_proposal_id")
+                or ""
+            )
+            if lineage_source != source_id:
+                failures.append(f"{prefix}:registry_parent_mismatch")
+        if child_id not in declaration_ids:
+            failures.append(f"{prefix}:missing_execution_declaration")
+        matching_children = [
+            item
+            for item in trace_by_id.get(child_id, [])
+            if causal_round(item) == causal_round(alias)
+        ]
+        if not matching_children:
+            failures.append(f"{prefix}:missing_execution_causality")
+            continue
+        if len(matching_children) != 1:
+            failures.append(f"{prefix}:duplicate_execution_causality")
+        if any(
+            any(
+                alias.get(field) != child.get(field)
+                for field in lifecycle_fields
+            )
+            for child in matching_children
+        ):
+            failures.append(f"{prefix}:lifecycle_mismatch")
+
+    for child_id, child_registry in registry_by_id.items():
+        source_id = str(
+            child_registry.get("parent_proposal_id")
+            or child_registry.get("upstream_proposal_id")
+            or ""
+        )
+        if not (
+            source_id in native_source_ids
+            and child_id != source_id
+            and not str(child_registry.get("binding_status") or "").startswith(
+                "rejected:"
+            )
+        ):
+            continue
+        child_rows = trace_by_id.get(child_id, [])
+        if not child_rows:
+            failures.append(
+                f"{treatment_id}_reconciled_lineage:{source_id}:{child_id}:"
+                "missing_execution_causality"
+            )
+            continue
+        for round_number in sorted({causal_round(item) for item in child_rows}):
+            if (source_id, child_id, round_number) not in alias_pairs:
+                failures.append(
+                    f"{treatment_id}_reconciled_lineage:{source_id}:{child_id}:"
+                    f"missing_source_alias:r{round_number}"
+                )
+
+
 def _validate_optimization_treatment_contract(
     treatment_id: str,
     debate: Mapping[str, Any],
@@ -5837,6 +5978,12 @@ def _validate_optimization_treatment_contract(
 
     if treatment_id not in {"M4", "G4"}:
         return
+    _validate_reconciled_proposal_lineage(
+        treatment_id,
+        debate,
+        trace,
+        failures,
+    )
     proposal_scope = "native_round2" if treatment_id == "G4" else "all"
     evidence = _compromise_proposal_evidence(
         debate,

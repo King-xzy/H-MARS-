@@ -1,5 +1,6 @@
 """Tests for LLM-guided optimization loop."""
 
+import json
 from pathlib import Path
 
 from hmars.a2a.debate import A2ADebateCoordinator
@@ -55,6 +56,32 @@ def test_optimization_loop_saves_artifacts_and_keeps_algorithm_boundary(tmp_path
     assert result["artifact_paths"]["optimization_trace_path"]
     assert Path(result["artifact_paths"]["optimization_trace_path"]).exists()
     assert result["llm_optimization_advice"]["advisor_source"] == "algorithmic_advisor"
+
+
+def test_finalized_optimization_trace_replaces_the_draft_artifact(
+    tmp_path: Path,
+) -> None:
+    loop = OptimizationLoop(output_dir=str(tmp_path))
+    draft = {
+        "run_id": "run-trace-finalization",
+        "proposal_causality": [{"proposal_id": "execution-child"}],
+    }
+    path = loop.persist_optimization_trace(draft)
+    finalized = {
+        **draft,
+        "proposal_causality": [
+            {"proposal_id": "execution-child"},
+            {
+                "proposal_id": "round2-source",
+                "execution_child_proposal_id": "execution-child",
+            },
+        ],
+    }
+
+    persisted_path = loop.persist_optimization_trace(finalized, path=path)
+
+    assert persisted_path == path
+    assert json.loads(Path(path).read_text(encoding="utf-8")) == finalized
 
 
 class _StableQualityGate:
