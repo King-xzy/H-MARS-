@@ -53,16 +53,21 @@ class LLMOptimizationAdvisor:
                 normalized = _normalize_advice(parsed.data, target_plan, quality_gate)
                 normalized["advisor_source"] = _advisor_source(response)
                 normalized["llm_success"] = True
+                normalized["real_api_success"] = (
+                    normalized["advisor_source"] == "real_api"
+                )
                 normalized["llm_model"] = response.model
                 normalized["llm_error"] = None
                 normalized["algorithmic_fallback"] = fallback
                 return normalized
             fallback["advisor_source"] = "algorithmic_advisor"
+            fallback["real_api_success"] = False
             fallback["llm_error"] = parsed.error or "LLM advisor JSON parsing failed"
             fallback["llm_model"] = response.model
             return fallback
 
         fallback["advisor_source"] = _advisor_source(response)
+        fallback["real_api_success"] = False
         fallback["llm_error"] = response.error or "LLM optimization advice unavailable"
         fallback["llm_model"] = response.model
         return fallback
@@ -188,6 +193,8 @@ def _algorithmic_advice(user_goal: str, target_plan: dict[str, Any], quality_gat
 
 
 def _normalize_advice(data: dict[str, Any], target_plan: dict[str, Any], quality_gate: dict[str, Any]) -> dict[str, Any]:
+    execution_target_plan_id = target_plan.get("plan_id")
+    llm_requested_target_plan_id = data.get("target_plan_id")
     directives = []
     for item in data.get("directives", []) if isinstance(data.get("directives"), list) else []:
         if not isinstance(item, dict):
@@ -212,7 +219,19 @@ def _normalize_advice(data: dict[str, Any], target_plan: dict[str, Any], quality
     )
     return {
         "advisor_source": data.get("advisor_source", "unknown"),
-        "target_plan_id": data.get("target_plan_id") or target_plan.get("plan_id"),
+        # The Advisor may recommend a target, but it cannot redirect execution
+        # away from the plan version supplied by OptimizationLoop.  Preserve
+        # the requested ID for audit and bind execution to the current plan.
+        "target_plan_id": execution_target_plan_id,
+        "execution_target_plan_id": execution_target_plan_id,
+        "llm_requested_target_plan_id": llm_requested_target_plan_id,
+        "target_binding_status": (
+            "bound_to_current_plan"
+            if not llm_requested_target_plan_id
+            or str(llm_requested_target_plan_id)
+            == str(execution_target_plan_id)
+            else "llm_target_rebound_to_current_plan"
+        ),
         "quality_problem": data.get("quality_problem") or _quality_problem(quality_gate),
         "optimization_goal": data.get("optimization_goal") or "提升综合调度质量",
         "directives": directives,
@@ -221,6 +240,7 @@ def _normalize_advice(data: dict[str, Any], target_plan: dict[str, Any], quality
         "optimization_directives": parameter_directives,
         "explanation": data.get("explanation") or "优化建议已规范化为受控指令。",
         "llm_success": bool(data.get("llm_success", False)),
+        "real_api_success": bool(data.get("real_api_success", False)),
     }
 
 

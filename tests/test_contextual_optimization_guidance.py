@@ -79,6 +79,97 @@ def test_zero_observed_traffic_risk_rejects_detector_parameter() -> None:
     assert row["applicability"] == "rejected"
 
 
+def test_llm_evidence_cannot_override_authoritative_traffic_metric() -> None:
+    candidate = {
+        "plan_id": "candidate",
+        "strategy_name": "game_balanced",
+        "metrics": {"traffic_conflict_count": 0},
+    }
+    directive = OptimizationDirective(
+        agent="LLMOptimizationAdvisor",
+        target="traffic",
+        parameter="critical_conflict_threshold",
+        operation="decrease",
+        value=1,
+        reason="Self-reported conflict evidence must not override the plan.",
+        evidence={
+            "selected_plan_id": "candidate",
+            "traffic_conflict_count": 3,
+        },
+        confidence=0.8,
+    )
+
+    result = _apply(
+        directive,
+        {"traffic.critical_conflict_threshold": 3.0},
+        candidate,
+    )
+
+    assert result["accepted"] == []
+    row = result["rejected"][0]
+    assert row["evidence_metric_conflicts"] == ["traffic_conflict_count"]
+    assert row["rejected_reason"] == (
+        "evidence_conflict_with_authoritative_metrics:traffic_conflict_count"
+    )
+
+
+def test_missing_system_risk_metric_fails_closed() -> None:
+    candidate = {
+        "plan_id": "candidate",
+        "strategy_name": "game_balanced",
+        "metrics": {},
+    }
+
+    result = _apply(
+        _directive(
+            target="traffic",
+            parameter="critical_conflict_threshold",
+            operation="decrease",
+            value=1,
+        ),
+        {"traffic.critical_conflict_threshold": 3.0},
+        candidate,
+    )
+
+    assert result["accepted"] == []
+    assert result["rejected"][0]["rejected_reason"] == (
+        "missing_authoritative_risk_metric:traffic_conflict"
+    )
+
+
+def test_directive_cannot_redirect_patch_to_different_candidate() -> None:
+    candidate = {
+        "plan_id": "executed-candidate",
+        "strategy_name": "game_balanced",
+        "metrics": {"traffic_conflict_count": 3},
+    }
+    directive = OptimizationDirective(
+        agent="LLMOptimizationAdvisor",
+        target="traffic",
+        parameter="critical_conflict_threshold",
+        operation="decrease",
+        value=1,
+        reason="The requested target is not the executed candidate.",
+        evidence={"selected_plan_id": "different-candidate"},
+        confidence=0.8,
+    )
+
+    result = _apply(
+        directive,
+        {"traffic.critical_conflict_threshold": 3.0},
+        candidate,
+    )
+
+    assert result["accepted"] == []
+    row = result["rejected"][0]
+    assert row["requested_target_plan_id"] == "different-candidate"
+    assert row["execution_target_plan_id"] == "executed-candidate"
+    assert row["rejected_reason"] == (
+        "directive_target_plan_mismatch:"
+        "different-candidate->executed-candidate"
+    )
+
+
 def test_zero_path_failure_rejects_mapf_search_horizon_change() -> None:
     candidate = {
         "plan_id": "candidate",

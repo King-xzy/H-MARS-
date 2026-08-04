@@ -180,6 +180,15 @@ def test_swap_charge_and_mapf_priority_change_only_whitelisted_structures() -> N
     assert schedule.task_sequence == ["t2", "t1"]
     assert len(schedule.charging_actions) == 1
     assert result.plan.metrics["mapf_priority_overrides"] == {"r1": 20}
+    swapped = {item.task_id: item for item in result.plan.assignments}
+    assert (swapped["t2"].planned_start_time, swapped["t2"].planned_end_time) == (
+        10,
+        19,
+    )
+    assert (swapped["t1"].planned_start_time, swapped["t1"].planned_end_time) == (
+        20,
+        30,
+    )
 
 
 def test_hard_constraint_failure_rolls_back_entire_action_transaction() -> None:
@@ -214,6 +223,284 @@ def test_hard_constraint_failure_rolls_back_entire_action_transaction() -> None:
     ).robot_id == "r1"
 
 
+def test_charge_anchor_is_recomputed_after_task_order_mutation() -> None:
+    result = OptimizationActionExecutor().apply(
+        _plan(),
+        [
+            {
+                "agent": "ChargingResourceAgent",
+                "action_type": "INSERT_CHARGE",
+                "target_plan_id": "p1",
+                "task_id": "t1",
+                "robot_id": "r1",
+                "charging_position": {"x": 0, "y": 1},
+                "target_battery": 95,
+                "reason": "Anchor after the final task ordering.",
+            },
+            {
+                "agent": "OrderPriorityAgent",
+                "action_type": "SWAP_TASK_ORDER",
+                "target_plan_id": "p1",
+                "task_id": "t1",
+                "other_task_id": "t2",
+                "robot_id": "r1",
+                "reason": "Advance the tighter deadline.",
+            },
+        ],
+        _context(),
+        validate_hard_constraints=False,
+    )
+
+    accepted = list(result.accepted)
+    assert [item["action_type"] for item in accepted] == [
+        "SWAP_TASK_ORDER",
+        "INSERT_CHARGE",
+    ]
+    assert [item["requested_action_index"] for item in accepted] == [1, 0]
+    assert all(
+        item["individual_plan_change_observed"] is True
+        for item in accepted
+    )
+    schedule = next(
+        item for item in result.plan.robot_schedules if item.robot_id == "r1"
+    )
+    assert schedule.charging_actions[0].planned_start_time == 19
+
+
+def test_overlapping_reassign_and_swap_fail_closed_in_both_input_orders() -> None:
+    reassign = {
+        "agent": "RobotResourceAgent",
+        "action_type": "REASSIGN_TASK",
+        "target_plan_id": "p1",
+        "task_id": "t1",
+        "from_robot_id": "r1",
+        "to_robot_id": "r2",
+        "reason": "Balance the robot queues.",
+    }
+    swap = {
+        "agent": "OrderPriorityAgent",
+        "action_type": "SWAP_TASK_ORDER",
+        "target_plan_id": "p1",
+        "task_id": "t1",
+        "other_task_id": "t2",
+        "robot_id": "r1",
+        "reason": "Advance the tighter deadline.",
+    }
+
+    forward = OptimizationActionExecutor().apply(
+        _plan(), [reassign, swap], _context(), validate_hard_constraints=False
+    )
+    reverse = OptimizationActionExecutor().apply(
+        _plan(), [swap, reassign], _context(), validate_hard_constraints=False
+    )
+
+    assert forward.accepted == reverse.accepted == ()
+    assert forward.changed is reverse.changed is False
+    assert forward.before_fingerprint == forward.after_fingerprint
+    assert reverse.before_fingerprint == reverse.after_fingerprint
+    assert forward.after_fingerprint == reverse.after_fingerprint
+    assert {
+        item["action_type"] for item in forward.rejected
+    } == {"REASSIGN_TASK", "SWAP_TASK_ORDER"}
+    assert {
+        item["rejected_reason"] for item in forward.rejected
+    } == {"overlapping_task_mutation_conflict"}
+    assert {
+        item["rejected_reason"] for item in reverse.rejected
+    } == {"overlapping_task_mutation_conflict"}
+    assert forward.plan.model_dump(mode="json") == reverse.plan.model_dump(mode="json")
+
+
+def test_public_transaction_fingerprint_tracks_schedule_not_only_assignment() -> None:
+    result = OptimizationActionExecutor().apply(
+        _plan(),
+        [
+            {
+                "agent": "OrderPriorityAgent",
+                "action_type": "SWAP_TASK_ORDER",
+                "target_plan_id": "p1",
+                "task_id": "t1",
+                "other_task_id": "t2",
+                "robot_id": "r1",
+                "reason": "Advance the tighter deadline.",
+            }
+        ],
+        _context(),
+        validate_hard_constraints=False,
+    )
+
+    assert result.changed is True
+    assert result.before_fingerprint != result.after_fingerprint
+    assert (
+        result.before_assignment_fingerprint
+        == result.after_assignment_fingerprint
+    )
+    payload = result.as_dict()
+    assert payload["before_fingerprint"] == result.before_fingerprint
+    assert payload["before_assignment_fingerprint"] == (
+        result.before_assignment_fingerprint
+    )
+
+
+def test_multiple_charge_actions_are_canonical_across_reverse_input_order() -> None:
+    early = {
+        "agent": "ChargingResourceAgent",
+        "action_type": "INSERT_CHARGE",
+        "target_plan_id": "p1",
+        "task_id": "t1",
+        "robot_id": "r1",
+        "charging_position": {"x": 0, "y": 1},
+        "target_battery": 90,
+        "reason": "Restore reserve before the first task.",
+        "evidence": {"proposal_id": "charge_early"},
+    }
+    late = {
+        "agent": "ChargingResourceAgent",
+        "action_type": "INSERT_CHARGE",
+        "target_plan_id": "p1",
+        "task_id": "t2",
+        "robot_id": "r1",
+        "charging_position": {"x": 0, "y": 1},
+        "target_battery": 95,
+        "reason": "Restore reserve before the second task.",
+        "evidence": {"proposal_id": "charge_late"},
+    }
+
+    forward = OptimizationActionExecutor().apply(
+        _plan(), [early, late], _context(), validate_hard_constraints=False
+    )
+    reverse = OptimizationActionExecutor().apply(
+        _plan(), [late, early], _context(), validate_hard_constraints=False
+    )
+
+    forward_schedule = next(
+        item for item in forward.plan.robot_schedules if item.robot_id == "r1"
+    )
+    reverse_schedule = next(
+        item for item in reverse.plan.robot_schedules if item.robot_id == "r1"
+    )
+    assert [item["evidence"]["proposal_id"] for item in forward.accepted] == [
+        "charge_early",
+        "charge_late",
+    ]
+    assert [item["evidence"]["proposal_id"] for item in reverse.accepted] == [
+        "charge_early",
+        "charge_late",
+    ]
+    assert (
+        [item.model_dump(mode="json") for item in forward_schedule.charging_actions]
+        == [item.model_dump(mode="json") for item in reverse_schedule.charging_actions]
+    )
+    assert forward.after_fingerprint == reverse.after_fingerprint
+
+
+def test_same_robot_same_charge_anchor_conflict_fails_closed_both_orders() -> None:
+    first = {
+        "agent": "ChargingResourceAgent",
+        "action_type": "INSERT_CHARGE",
+        "target_plan_id": "p1",
+        "task_id": "t1",
+        "robot_id": "r1",
+        "charging_position": {"x": 0, "y": 1},
+        "target_battery": 90,
+        "reason": "First incompatible proposal.",
+        "evidence": {"proposal_id": "charge_a"},
+    }
+    second = {
+        **first,
+        "target_battery": 95,
+        "reason": "Second incompatible proposal.",
+        "evidence": {"proposal_id": "charge_b"},
+    }
+
+    forward = OptimizationActionExecutor().apply(
+        _plan(), [first, second], _context(), validate_hard_constraints=False
+    )
+    reverse = OptimizationActionExecutor().apply(
+        _plan(), [second, first], _context(), validate_hard_constraints=False
+    )
+
+    assert forward.accepted == reverse.accepted == ()
+    assert forward.changed is reverse.changed is False
+    assert forward.after_fingerprint == reverse.after_fingerprint
+    assert {
+        item["rejected_reason"] for item in [*forward.rejected, *reverse.rejected]
+    } == {"conflicting_charge_anchor_actions"}
+
+
+def test_conflicting_mapf_priorities_fail_closed_both_orders() -> None:
+    low = {
+        "agent": "TrafficSafetyAgent",
+        "action_type": "SET_MAPF_PRIORITY",
+        "target_plan_id": "p1",
+        "robot_id": "r1",
+        "priority": 10,
+        "reason": "Lower priority proposal.",
+        "evidence": {"proposal_id": "priority_low"},
+    }
+    high = {
+        **low,
+        "priority": 20,
+        "reason": "Higher priority proposal.",
+        "evidence": {"proposal_id": "priority_high"},
+    }
+
+    forward = OptimizationActionExecutor().apply(
+        _plan(), [low, high], _context(), validate_hard_constraints=False
+    )
+    reverse = OptimizationActionExecutor().apply(
+        _plan(), [high, low], _context(), validate_hard_constraints=False
+    )
+
+    assert forward.accepted == reverse.accepted == ()
+    assert forward.plan.metrics.get("mapf_priority_overrides") is None
+    assert reverse.plan.metrics.get("mapf_priority_overrides") is None
+    assert forward.after_fingerprint == reverse.after_fingerprint
+    assert {
+        item["rejected_reason"] for item in [*forward.rejected, *reverse.rejected]
+    } == {"conflicting_mapf_priority_actions"}
+
+
+def test_duplicate_equal_mapf_priority_keeps_stable_proposal() -> None:
+    later_id = {
+        "agent": "TrafficSafetyAgent",
+        "action_type": "SET_MAPF_PRIORITY",
+        "target_plan_id": "p1",
+        "robot_id": "r1",
+        "priority": 20,
+        "reason": "Equivalent priority proposal B.",
+        "evidence": {"proposal_id": "priority_b"},
+    }
+    earlier_id = {
+        **later_id,
+        "reason": "Equivalent priority proposal A.",
+        "evidence": {"proposal_id": "priority_a"},
+    }
+
+    result = OptimizationActionExecutor().apply(
+        _plan(),
+        [later_id, earlier_id],
+        _context(),
+        validate_hard_constraints=False,
+    )
+    reverse = OptimizationActionExecutor().apply(
+        _plan(),
+        [earlier_id, later_id],
+        _context(),
+        validate_hard_constraints=False,
+    )
+
+    for observed in (result, reverse):
+        assert len(observed.accepted) == 1
+        assert observed.accepted[0]["evidence"]["proposal_id"] == "priority_a"
+        assert observed.plan.metrics["mapf_priority_overrides"] == {"r1": 20}
+        assert len(observed.rejected) == 1
+        assert observed.rejected[0]["rejected_reason"] == (
+            "duplicate_mapf_priority_action"
+        )
+    assert result.after_fingerprint == reverse.after_fingerprint
+
+
 def test_invalid_llm_action_never_mutates_plan() -> None:
     result = OptimizationActionExecutor().apply(
         _plan(),
@@ -234,4 +521,3 @@ def test_invalid_llm_action_never_mutates_plan() -> None:
     assert result.changed is False
     assert result.accepted == ()
     assert result.rejected[0]["rejected_reason"] == "task_not_assigned"
-

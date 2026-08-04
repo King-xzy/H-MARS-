@@ -13,7 +13,11 @@ class TrafficSafetyAgent(BaseAgent):
         super().__init__("TrafficSafetyAgent", AgentRole.TRAFFIC_SAFETY, llm_service, message_bus)
 
     def build_opinion(self, state):
-        evaluations = evaluate_candidate_plans(state.get("candidate_plans", []), "traffic_safety")
+        evaluations = evaluate_candidate_plans(
+            state.get("candidate_plans", []),
+            "traffic_safety",
+            tasks=state.get("tasks", []),
+        )
         best_plan = SchedulePlan(**selected_candidate(state, evaluations))
         opinion = self.opinion_builder.build_traffic_safety_opinion(best_plan)
         response = self.call_llm(

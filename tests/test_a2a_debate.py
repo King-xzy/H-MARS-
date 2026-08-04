@@ -299,9 +299,76 @@ def test_round2_proposes_actions_without_inventing_plan_id(
         item["payload"]["plan_version"] == "fast:v0"
         for item in result["messages"]
     )
-    assert all(
-        item.get("target_plan_id") in candidate_ids
+    # Round 2 occurs before Judge selection.  An action that omitted a target
+    # remains unbound rather than being relabelled as though it already applied
+    # to the debate recommendation.
+    assert any(
+        item.get("target_plan_id") is None
         for item in result["compromise_actions"]
+    )
+    round2 = [
+        item for item in result["messages"] if item["payload"]["round_id"] == 2
+    ]
+    assert round2[0]["metadata"]["execution_binding_status"] == (
+        "pending_judge_target_reconciliation"
+    )
+    assert "no proposal applies to the Judge selection" in (
+        round2[0]["payload"]["argument"]
+    )
+
+
+def test_round2_records_a_closed_auditable_no_compromise() -> None:
+    candidates = [_candidate("fast", 0.84), _candidate("safe", 0.76)]
+    opinions = [
+        _opinion(
+            "o-order-no-action",
+            "OrderPriorityAgent",
+            "order_priority",
+            "fast",
+            utilities={"fast": 0.8, "safe": 0.7},
+        ),
+        _opinion(
+            "o-traffic-no-action",
+            "TrafficSafetyAgent",
+            "traffic_safety",
+            "safe",
+            position="oppose",
+            utilities={"fast": 0.5, "safe": 0.9},
+        ),
+    ]
+
+    result = A2ADebateCoordinator().run(
+        candidates[0],
+        candidates,
+        opinions,
+        treatment_id="G4",
+    )
+
+    assert result["compromise_directives"] == []
+    assert result["compromise_actions"] == []
+    assert result["compromise_status"] == "no_compromise_proposed"
+    assert result["compromise_generation_status"] == (
+        "no_compromise_proposed"
+    )
+    assert result["status"] == "no_compromise_proposed"
+    audit = result["round2_no_compromise_audit"]
+    assert audit["lifecycle_closed"] is True
+    assert audit["eligible_opinion_ids"] == [
+        "o-order-no-action",
+        "o-traffic-no-action",
+    ]
+    assert len(audit["round0_message_ids"]) == 2
+    assert len(audit["round1_message_ids"]) == 2 * result["conflict_count"]
+    assert len(audit["round2_message_ids"]) == 1
+    assert audit["conflict_count"] == result["conflict_count"]
+    assert audit["response_count"] == result["response_count"]
+    assert audit["native_executable_proposal_count"] == 0
+    assert audit["native_accepted_count"] == 0
+    assert audit["native_consumed_count"] == 0
+    assert audit["native_changed_count"] == 0
+    assert audit["native_adopted_count"] == 0
+    assert audit["reason"] == (
+        "no_valid_native_round2_compromise_guidance"
     )
 
 

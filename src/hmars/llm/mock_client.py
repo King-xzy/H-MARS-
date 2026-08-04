@@ -24,7 +24,13 @@ class MockLLMClient(BaseLLMClient):
 
         agent_name = str(request.metadata.get("agent_name", "GenericAgent"))
         if request.response_format == "json" or agent_name == "JudgeAgent":
-            content = json.dumps(self._judge_json(request) if agent_name == "JudgeAgent" else self._generic_json(agent_name), ensure_ascii=False)
+            if agent_name == "JudgeAgent":
+                payload = self._judge_json(request)
+            elif agent_name == "LLMOptimizationAdvisor":
+                payload = self._optimization_advisor_json(request)
+            else:
+                payload = self._generic_json(agent_name)
+            content = json.dumps(payload, ensure_ascii=False)
         elif agent_name == "ReportAgent":
             content = self._report_markdown(request)
         elif agent_name == "RuleRAGAgent":
@@ -77,6 +83,37 @@ class MockLLMClient(BaseLLMClient):
             "confidence": 0.72,
             "evidence_used": ["prompt evidence"],
             "llm_source": "mock_fallback",
+        }
+
+    def _optimization_advisor_json(self, request: LLMRequest) -> dict:
+        """Return the advisor's real structured contract in offline mode.
+
+        Mock campaigns must remain analysis-only, but an intentionally empty
+        directive set is different from a malformed response.  Returning the
+        canonical schema prevents a deterministic mock run from being recorded
+        as an LLM JSON failure while still proving that no executable LLM patch
+        entered the optimization loop.
+        """
+
+        target_plan_id = request.metadata.get("target_plan_id")
+        return {
+            "advisor_source": "mock_fallback",
+            "target_plan_id": target_plan_id,
+            "quality_problem": "offline_mock_analysis",
+            "optimization_goal": (
+                "Preserve hard feasibility and expose deterministic specialist "
+                "evidence without issuing an LLM-authored algorithm patch."
+            ),
+            "optimization_directives": [],
+            "directives": [],
+            "score_adjustments": [],
+            "constraints": [
+                {"type": "preserve_hard_feasibility", "enabled": True}
+            ],
+            "explanation": (
+                "Offline Mock mode returned the OptimizationAdvisor schema; "
+                "no executable directive was proposed."
+            ),
         }
 
     def _report_markdown(self, request: LLMRequest) -> str:

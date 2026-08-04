@@ -100,6 +100,12 @@ SUPPORTED_PHASES = (
     "llm_matrix",
 )
 LLM_RUN_MODES = ("mock", "fast_real", "full_real")
+MECHANISM_STRESS_PROFILES = (
+    "deadline_pressure",
+    "energy_pressure",
+    "congestion_pressure",
+    "mixed_risk",
+)
 ABLATION_COMPONENTS = (
     *(role.value for role in AgentRole),
     "optimization_advisor",
@@ -630,6 +636,14 @@ def _analysis_plan_payload() -> dict[str, Any]:
             "Repeated deterministic runs collapse to one scenario-level unit "
             "only when planning and final-plan fingerprints agree; disagreement "
             "fails analysis closed."
+        ),
+        "mechanism_delivery_policy": (
+            "A safe G4/G5 case may close as no_compromise_proposed. The "
+            "multi-agent mechanism claim remains unavailable unless at least "
+            "one preregistered deadline, energy, congestion, or mixed-risk "
+            "case consumes debate guidance and produces an observed plan "
+            "change. The campaign summary records this as a final-phase gate; "
+            "a per-case proposal is never required."
         ),
         "multiplicity_policy": (
             "Holm correction is applied within each preregistered "
@@ -2495,6 +2509,88 @@ def execute_campaign(
         "execution_counts": counts,
         "failures": failures,
         "campaign_status_counts": summary["status_counts"],
+        "mechanism_delivery_summary": _mechanism_delivery_summary(
+            summary.get("completed_cases", [])
+        ),
+    }
+
+
+def _mechanism_delivery_summary(
+    completed_cases: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Report, but do not manufacture, cohort-level debate delivery.
+
+    Safe cases may legitimately produce a closed Round-2 no-op.  The thesis
+    mechanism claim is nevertheless withheld unless at least one preregistered
+    pressure-profile G4/G5 case both consumes debate guidance and changes the
+    plan.  The final-phase freeze gate can enforce this recorded flag once the
+    full cohort is terminal.
+    """
+
+    rows: list[dict[str, Any]] = []
+    for case in completed_cases:
+        summary = case.get("result_summary", {})
+        if not isinstance(summary, Mapping):
+            continue
+        if summary.get("observed_debate_treatment_id") not in {"G4", "G5"}:
+            continue
+        rows.append(
+            {
+                "case_id": str(case.get("case_id") or summary.get("case_id") or ""),
+                "profile_id": str(summary.get("profile_id") or ""),
+                "delivered": summary.get("debate_mechanism_delivery") is True,
+                "changed": (
+                    summary.get(
+                        "debate_mechanism_delivery_with_plan_change"
+                    )
+                    is True
+                ),
+                "no_compromise_audited": (
+                    summary.get(
+                        "debate_native_round2_no_compromise_audited"
+                    )
+                    is True
+                ),
+            }
+        )
+    stress_rows = [
+        row for row in rows if row["profile_id"] in MECHANISM_STRESS_PROFILES
+    ]
+    delivered = [row for row in stress_rows if row["delivered"]]
+    changed = [row for row in stress_rows if row["changed"]]
+    gate_evaluable = bool(stress_rows)
+    gate_passed = bool(changed) if gate_evaluable else False
+    return {
+        "schema_version": "mechanism_delivery_summary_v1",
+        "preregistered_stress_profiles": list(MECHANISM_STRESS_PROFILES),
+        "g4_g5_completed_case_count": len(rows),
+        "stress_case_count": len(stress_rows),
+        "stress_delivery_case_count": len(delivered),
+        "stress_plan_change_case_count": len(changed),
+        "stress_no_compromise_case_count": sum(
+            1 for row in stress_rows if row["no_compromise_audited"]
+        ),
+        "stress_delivery_rate": (
+            len(delivered) / len(stress_rows) if stress_rows else None
+        ),
+        "stress_plan_change_rate": (
+            len(changed) / len(stress_rows) if stress_rows else None
+        ),
+        "delivered_case_ids": [row["case_id"] for row in delivered],
+        "changed_case_ids": [row["case_id"] for row in changed],
+        "final_phase_gate_policy": (
+            "at_least_one_preregistered_stress_case_consumed_guidance_"
+            "and_changed_plan"
+        ),
+        "final_phase_gate_evaluable": gate_evaluable,
+        "final_phase_gate_passed": gate_passed,
+        "mechanism_claim_status": (
+            "delivery_with_plan_change_observed"
+            if gate_passed
+            else "not_demonstrated"
+            if gate_evaluable
+            else "not_evaluable_no_completed_stress_case"
+        ),
     }
 
 
@@ -2596,6 +2692,43 @@ def build_result_summary(
         debate,
         optimization_trace,
     )
+    native_round2_compromise_evidence = _compromise_proposal_evidence(
+        debate,
+        optimization_trace,
+        proposal_scope="native_round2",
+    )
+    derived_compromise_evidence = _compromise_proposal_evidence(
+        debate,
+        optimization_trace,
+        proposal_scope="post_judge_derived",
+    )
+    observed_debate_treatment = str(debate.get("treatment_id") or "")
+    mechanism_evidence = (
+        native_round2_compromise_evidence
+        if observed_debate_treatment == "G4"
+        else compromise_evidence
+    )
+    no_compromise_audit_failures: list[str] = []
+    no_compromise_audited = bool(
+        not native_round2_compromise_evidence["proposed_count"]
+        and observed_debate_treatment in {"G4", "G5"}
+        and _validate_round2_no_compromise_contract(
+            observed_debate_treatment,
+            debate,
+            no_compromise_audit_failures,
+        )
+    )
+    mechanism_proposed = bool(mechanism_evidence["proposed_count"])
+    mechanism_consumed = bool(mechanism_evidence["consumed_count"])
+    # ``change_observed`` proves only that a regenerated candidate differed.
+    # It is not evidence that the changed candidate survived quality-gate
+    # adoption and became the final plan.  Keep the candidate-level signal for
+    # diagnostics, but use only the fingerprint- and final-plan-bound count for
+    # the formal mechanism-delivery claim.
+    mechanism_candidate_changed = bool(mechanism_evidence["changed_count"])
+    mechanism_final_changed = bool(
+        mechanism_evidence["adopted_with_final_plan_change_count"]
+    )
     accepted_parameter_directive_count = sum(
         len(item.get("accepted_parameter_directives", []))
         for item in optimization_rounds
@@ -2685,9 +2818,47 @@ def build_result_summary(
             debate,
             integrity_failures,
         )
+        if str(parameters.get("treatment_id")) == "G0":
+            _validate_g0_workflow_contract(
+                workflow,
+                debate,
+                configured_treatment,
+                integrity_failures,
+            )
+    elif str(parameters.get("treatment_id")) == "M4":
+        observed_debate_treatment = str(debate.get("treatment_id") or "")
+        if observed_debate_treatment != "G5":
+            integrity_failures.append(
+                "M4_complete_debate_treatment_mismatch:"
+                f"{observed_debate_treatment or 'missing'}"
+            )
+        _validate_debate_treatment_contract(
+            "G5",
+            debate,
+            integrity_failures,
+        )
     _validate_optimization_treatment_contract(
         str(parameters.get("treatment_id")),
         debate,
+        optimization_trace,
+        integrity_failures,
+    )
+    _validate_optimization_trace_treatment_binding(
+        configured_treatment,
+        optimization_trace,
+        integrity_failures,
+    )
+    _validate_formal_zero_proposal_contract(
+        optimization_trace,
+        integrity_failures,
+    )
+    _validate_advisor_proposal_lifecycle(
+        configured_treatment,
+        optimization_trace,
+        integrity_failures,
+    )
+    _validate_judge_execution_guidance_contract(
+        workflow,
         optimization_trace,
         integrity_failures,
     )
@@ -2710,6 +2881,11 @@ def build_result_summary(
             "disabled_by_experiment_treatment",
         }:
             integrity_failures.append("M1_observed_optimization_advisor_execution")
+        _validate_m1_direct_proposal_contract(
+            workflow,
+            optimization_trace,
+            integrity_failures,
+        )
 
     ablated_components = tuple(
         str(item)
@@ -2793,6 +2969,13 @@ def build_result_summary(
     ]
     if not planning_fingerprint:
         integrity_failures.append("missing_planning_plan_fingerprint")
+    _validate_optimization_trace_plan_binding(
+        workflow,
+        optimization_trace,
+        planning_plan_id=planning_plan_id,
+        planning_plan_fingerprint=planning_fingerprint,
+        failures=integrity_failures,
+    )
     canonical_score = _required_number(
         plan_metrics,
         "canonical_score",
@@ -3308,6 +3491,114 @@ def build_result_summary(
         "debate_compromise_causality_hash": compromise_evidence[
             "causality_hash"
         ],
+        "debate_native_round2_proposed_count": (
+            native_round2_compromise_evidence["proposed_count"]
+        ),
+        "debate_native_round2_accepted_count": (
+            native_round2_compromise_evidence["accepted_count"]
+        ),
+        "debate_native_round2_consumed_count": (
+            native_round2_compromise_evidence["consumed_count"]
+        ),
+        "debate_native_round2_changed_count": (
+            native_round2_compromise_evidence["changed_count"]
+        ),
+        "debate_native_round2_adopted_count": (
+            native_round2_compromise_evidence["adopted_count"]
+        ),
+        "debate_native_round2_registry_hash": (
+            native_round2_compromise_evidence["registry_hash"]
+        ),
+        "debate_native_round2_causality_hash": (
+            native_round2_compromise_evidence["causality_hash"]
+        ),
+        "debate_native_round2_expected_execution_status": (
+            native_round2_compromise_evidence["expected_status"]
+        ),
+        "debate_native_round2_terminal_pre_execution_rejection": (
+            native_round2_compromise_evidence[
+                "all_terminal_pre_execution_rejection"
+            ]
+        ),
+        "debate_native_round2_observed_execution_status": debate.get(
+            "round2_compromise_execution_status",
+            debate.get("round2_compromise_status"),
+        ),
+        "debate_native_round2_no_compromise_audited": (
+            no_compromise_audited
+        ),
+        "debate_mechanism_evidence_scope": (
+            "native_round2"
+            if observed_debate_treatment == "G4"
+            else "complete_debate_judge_chain"
+            if observed_debate_treatment == "G5"
+            else None
+        ),
+        "debate_mechanism_proposed": mechanism_proposed,
+        "debate_mechanism_consumed": mechanism_consumed,
+        "debate_mechanism_candidate_changed": mechanism_candidate_changed,
+        "debate_mechanism_plan_changed": mechanism_final_changed,
+        "debate_mechanism_final_plan_change_verified": (
+            mechanism_evidence["final_plan_change_verified"]
+        ),
+        "debate_mechanism_final_plan_id": (
+            mechanism_evidence["final_plan_id"]
+        ),
+        "debate_mechanism_initial_plan_execution_fingerprint": (
+            mechanism_evidence["initial_plan_execution_fingerprint"]
+        ),
+        "debate_mechanism_final_plan_execution_fingerprint": (
+            mechanism_evidence["final_plan_execution_fingerprint"]
+        ),
+        "debate_mechanism_adopted_with_final_plan_change_count": (
+            mechanism_evidence["adopted_with_final_plan_change_count"]
+        ),
+        "debate_mechanism_delivery": bool(
+            mechanism_proposed and mechanism_consumed
+        ),
+        "debate_mechanism_delivery_with_plan_change": bool(
+            mechanism_proposed
+            and mechanism_consumed
+            and mechanism_final_changed
+        ),
+        "post_judge_derived_proposed_count": (
+            derived_compromise_evidence["proposed_count"]
+        ),
+        "post_judge_derived_accepted_count": (
+            derived_compromise_evidence["accepted_count"]
+        ),
+        "post_judge_derived_consumed_count": (
+            derived_compromise_evidence["consumed_count"]
+        ),
+        "post_judge_derived_changed_count": (
+            derived_compromise_evidence["changed_count"]
+        ),
+        "post_judge_derived_adopted_count": (
+            derived_compromise_evidence["adopted_count"]
+        ),
+        "post_judge_derived_adopted_with_final_plan_change_count": (
+            derived_compromise_evidence[
+                "adopted_with_final_plan_change_count"
+            ]
+        ),
+        "post_judge_derived_registry_hash": (
+            derived_compromise_evidence["registry_hash"]
+        ),
+        "post_judge_derived_causality_hash": (
+            derived_compromise_evidence["causality_hash"]
+        ),
+        "post_judge_derived_expected_execution_status": (
+            derived_compromise_evidence["expected_status"]
+        ),
+        "compromise_registry_partition_basis": compromise_evidence[
+            "partition_basis"
+        ],
+        "compromise_origin_conflicts": compromise_evidence[
+            "origin_conflicts"
+        ],
+        "compromise_unclassified_registry_count": compromise_evidence[
+            "unclassified_registry_count"
+        ],
         "ablated_agent_roles": parameters.get("ablated_agent_roles", []),
         "ablated_components": list(ablated_components),
         "configured_experiment_treatment": configured_treatment,
@@ -3386,6 +3677,19 @@ def build_result_summary(
         "optimization_completed_rounds": optimization_trace.get(
             "completed_optimization_rounds",
             0,
+        ),
+        "advisor_proposal_registry_status": optimization_trace.get(
+            "advisor_proposal_registry_status"
+        ),
+        "advisor_proposal_registry_count": len(
+            optimization_trace.get("advisor_proposal_registry", [])
+            if isinstance(
+                optimization_trace.get("advisor_proposal_registry"), list
+            )
+            else []
+        ),
+        "advisor_proposal_registry_hash": optimization_trace.get(
+            "advisor_proposal_registry_hash"
         ),
         "optimization_accepted_parameter_directive_count": (
             accepted_parameter_directive_count
@@ -4330,24 +4634,414 @@ def _required_text(
     return str(value)
 
 
+_NATIVE_ROUND2_PROPOSAL_ORIGINS = {
+    "a2a_round2",
+    "a2a_round2_agent_proposal",
+    "native_round2",
+    "round2",
+    "round2_agent_proposal",
+}
+_POST_JUDGE_DERIVED_PROPOSAL_ORIGINS = {
+    "candidate_bound_action_builder",
+    "derived_candidate_bound_action",
+    "post_judge_candidate_bound_action_builder",
+    "post_judge_candidate_bound_builder",
+}
+
+
+def _proposal_origin_marker(value: Mapping[str, Any]) -> str:
+    """Return a normalized proposal-origin marker from any evidence layer."""
+
+    evidence = value.get("evidence")
+    evidence = evidence if isinstance(evidence, Mapping) else {}
+    provenance = value.get("debate_provenance")
+    if not isinstance(provenance, Mapping):
+        provenance = evidence.get("debate_provenance")
+    provenance = provenance if isinstance(provenance, Mapping) else {}
+    markers = [
+        str(candidate or "").strip().lower()
+        for candidate in (
+            value.get("proposal_origin"),
+            evidence.get("proposal_origin"),
+            provenance.get("proposal_origin"),
+            provenance.get("materialization_stage"),
+        )
+        if str(candidate or "").strip()
+    ]
+    for marker in markers:
+        if marker in (
+            _NATIVE_ROUND2_PROPOSAL_ORIGINS
+            | _POST_JUDGE_DERIVED_PROPOSAL_ORIGINS
+        ):
+            return marker
+    return markers[0] if markers else ""
+
+
+def _compromise_proposal_partitions(
+    debate: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Partition executable proposals by their actual production stage.
+
+    ``compromise_proposal_registry`` is the execution registry and may contain
+    both proposals emitted by A2A Round 2 and deterministic actions derived
+    only after the Judge selected a candidate.  Those two mechanisms are not
+    interchangeable research evidence.  Explicit split registries are
+    authoritative when present; legacy traces are classified from proposal
+    provenance, with unmarked non-builder proposals retained as legacy Round2
+    evidence for backward compatibility.
+    """
+
+    def mapping_rows(field: str) -> list[dict[str, Any]]:
+        values = debate.get(field, [])
+        return [
+            dict(item) for item in values if isinstance(item, Mapping)
+        ] if isinstance(values, list) else []
+
+    def merge_by_proposal_id(
+        rows: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Deduplicate snapshots while retaining malformed ID-less rows."""
+
+        merged: list[dict[str, Any]] = []
+        index_by_id: dict[str, int] = {}
+        for raw in rows:
+            row = dict(raw)
+            proposal_id = str(row.get("proposal_id") or "")
+            if proposal_id and proposal_id in index_by_id:
+                index = index_by_id[proposal_id]
+                merged[index] = {**merged[index], **row}
+            else:
+                if proposal_id:
+                    index_by_id[proposal_id] = len(merged)
+                merged.append(row)
+        return merged
+
+    def duplicate_proposal_ids(
+        rows: Sequence[Mapping[str, Any]],
+    ) -> list[str]:
+        seen: set[str] = set()
+        duplicate: set[str] = set()
+        for row in rows:
+            proposal_id = str(row.get("proposal_id") or "")
+            if not proposal_id:
+                continue
+            if proposal_id in seen:
+                duplicate.add(proposal_id)
+            seen.add(proposal_id)
+        return sorted(duplicate)
+
+    execution_registry = mapping_rows("compromise_proposal_registry")
+    execution_proposals: list[dict[str, Any]] = []
+    for collection, kind in (
+        ("compromise_directives", "parameter_directive"),
+        ("compromise_actions", "structural_action"),
+    ):
+        values = debate.get(collection, [])
+        for raw in values if isinstance(values, list) else []:
+            if isinstance(raw, Mapping):
+                execution_proposals.append(
+                    {**dict(raw), "_proposal_kind": kind}
+                )
+
+    explicit_native_registry_present = isinstance(
+        debate.get("round2_compromise_proposal_registry"), list
+    )
+    explicit_derived_registry_present = isinstance(
+        debate.get("derived_candidate_bound_proposal_registry"), list
+    )
+    explicit_native_proposals_present = isinstance(
+        debate.get("round2_compromise_proposals"), list
+    )
+    explicit_derived_proposals_present = isinstance(
+        debate.get("derived_candidate_bound_proposals"), list
+    )
+    explicit_native_registry = mapping_rows(
+        "round2_compromise_proposal_registry"
+    )
+    explicit_derived_registry = mapping_rows(
+        "derived_candidate_bound_proposal_registry"
+    )
+    explicit_native_proposals = mapping_rows(
+        "round2_compromise_proposals"
+    )
+    explicit_derived_proposals = mapping_rows(
+        "derived_candidate_bound_proposals"
+    )
+    native_ids = {
+        str(item.get("proposal_id") or "")
+        for item in [
+            *explicit_native_registry,
+            *explicit_native_proposals,
+        ]
+        if item.get("proposal_id")
+    }
+    derived_ids = {
+        str(item.get("proposal_id") or "")
+        for item in [
+            *explicit_derived_registry,
+            *explicit_derived_proposals,
+        ]
+        if item.get("proposal_id")
+    }
+
+    origin_by_id: dict[str, str] = {}
+    origin_conflicts: list[str] = []
+    for row in [
+        *execution_proposals,
+        *execution_registry,
+        *explicit_native_registry,
+        *explicit_derived_registry,
+        *explicit_native_proposals,
+        *explicit_derived_proposals,
+    ]:
+        proposal_id = str(row.get("proposal_id") or "")
+        marker = _proposal_origin_marker(row)
+        if not proposal_id or not marker:
+            continue
+        normalized = (
+            "native_round2"
+            if marker in _NATIVE_ROUND2_PROPOSAL_ORIGINS
+            else "post_judge_derived"
+            if marker in _POST_JUDGE_DERIVED_PROPOSAL_ORIGINS
+            else "unknown"
+        )
+        previous = origin_by_id.get(proposal_id)
+        if previous and normalized != previous:
+            origin_conflicts.append(proposal_id)
+        else:
+            origin_by_id[proposal_id] = normalized
+    for proposal_id in native_ids & derived_ids:
+        origin_conflicts.append(proposal_id)
+    for proposal_id in native_ids:
+        previous = origin_by_id.get(proposal_id)
+        if previous == "post_judge_derived":
+            origin_conflicts.append(proposal_id)
+        origin_by_id[proposal_id] = "native_round2"
+    for proposal_id in derived_ids:
+        previous = origin_by_id.get(proposal_id)
+        if previous == "native_round2":
+            origin_conflicts.append(proposal_id)
+        origin_by_id[proposal_id] = "post_judge_derived"
+
+    def classify(row: Mapping[str, Any]) -> str:
+        proposal_id = str(row.get("proposal_id") or "")
+        if proposal_id and proposal_id in origin_by_id:
+            return origin_by_id[proposal_id]
+        marker = _proposal_origin_marker(row)
+        if marker in _POST_JUDGE_DERIVED_PROPOSAL_ORIGINS:
+            return "post_judge_derived"
+        if marker in _NATIVE_ROUND2_PROPOSAL_ORIGINS:
+            return "native_round2"
+        if (
+            explicit_native_registry_present
+            or explicit_derived_registry_present
+            or explicit_native_proposals_present
+            or explicit_derived_proposals_present
+        ):
+            return "unclassified"
+        # Old trace files predate origin fields.  Builder proposals are still
+        # recognized above through their materialization-stage provenance.
+        return "legacy_native_round2"
+
+    execution_registry_by_origin: dict[str, list[dict[str, Any]]] = {
+        "native_round2": [],
+        "post_judge_derived": [],
+        "unclassified": [],
+    }
+    execution_proposals_by_origin: dict[str, list[dict[str, Any]]] = {
+        "native_round2": [],
+        "post_judge_derived": [],
+        "unclassified": [],
+    }
+    for row in execution_registry:
+        origin = classify(row)
+        bucket = (
+            "native_round2"
+            if origin in {"native_round2", "legacy_native_round2"}
+            else origin
+        )
+        execution_registry_by_origin[bucket].append(row)
+    for row in execution_proposals:
+        origin = classify(row)
+        bucket = (
+            "native_round2"
+            if origin in {"native_round2", "legacy_native_round2"}
+            else origin
+        )
+        execution_proposals_by_origin[bucket].append(row)
+
+    native_registry = (
+        merge_by_proposal_id(
+            [
+                *explicit_native_registry,
+                *(
+                    row
+                    for row in execution_registry
+                    if str(row.get("proposal_id") or "") in native_ids
+                ),
+            ]
+        )
+        if explicit_native_registry_present
+        else execution_registry_by_origin["native_round2"]
+    )
+    derived_registry = (
+        merge_by_proposal_id(
+            [
+                *explicit_derived_registry,
+                *(
+                    row
+                    for row in execution_registry
+                    if str(row.get("proposal_id") or "") in derived_ids
+                ),
+            ]
+        )
+        if explicit_derived_registry_present
+        else execution_registry_by_origin["post_judge_derived"]
+    )
+    native_proposals = (
+        merge_by_proposal_id(explicit_native_proposals)
+        if explicit_native_proposals_present
+        else execution_proposals_by_origin["native_round2"]
+    )
+    derived_proposals = (
+        merge_by_proposal_id(explicit_derived_proposals)
+        if explicit_derived_proposals_present
+        else execution_proposals_by_origin["post_judge_derived"]
+    )
+    unclassified_registry = execution_registry_by_origin["unclassified"]
+    unclassified_proposals = execution_proposals_by_origin["unclassified"]
+    native_registry_duplicate_ids = sorted(
+        {
+            *duplicate_proposal_ids(explicit_native_registry),
+            *duplicate_proposal_ids(
+                execution_registry_by_origin["native_round2"]
+            ),
+        }
+    )
+    derived_registry_duplicate_ids = sorted(
+        {
+            *duplicate_proposal_ids(explicit_derived_registry),
+            *duplicate_proposal_ids(
+                execution_registry_by_origin["post_judge_derived"]
+            ),
+        }
+    )
+    native_proposal_duplicate_ids = sorted(
+        {
+            *duplicate_proposal_ids(explicit_native_proposals),
+            *duplicate_proposal_ids(
+                execution_proposals_by_origin["native_round2"]
+            ),
+        }
+    )
+    derived_proposal_duplicate_ids = sorted(
+        {
+            *duplicate_proposal_ids(explicit_derived_proposals),
+            *duplicate_proposal_ids(
+                execution_proposals_by_origin["post_judge_derived"]
+            ),
+        }
+    )
+    registry = merge_by_proposal_id(
+        [*native_registry, *derived_registry, *unclassified_registry]
+    )
+    proposal_rows = merge_by_proposal_id(
+        [*native_proposals, *derived_proposals, *unclassified_proposals]
+    )
+
+    return {
+        "registry": registry,
+        "proposals": proposal_rows,
+        "native_round2_registry": native_registry,
+        "native_round2_proposals": native_proposals,
+        "post_judge_derived_registry": derived_registry,
+        "post_judge_derived_proposals": derived_proposals,
+        "unclassified_registry": unclassified_registry,
+        "unclassified_proposals": unclassified_proposals,
+        "native_round2_registry_duplicate_ids": (
+            native_registry_duplicate_ids
+        ),
+        "native_round2_proposal_duplicate_ids": (
+            native_proposal_duplicate_ids
+        ),
+        "post_judge_derived_registry_duplicate_ids": (
+            derived_registry_duplicate_ids
+        ),
+        "post_judge_derived_proposal_duplicate_ids": (
+            derived_proposal_duplicate_ids
+        ),
+        "origin_conflicts": sorted(set(origin_conflicts)),
+        "partition_basis": (
+            "explicit_split_registries"
+            if (
+                explicit_native_registry_present
+                or explicit_derived_registry_present
+                or explicit_native_proposals_present
+                or explicit_derived_proposals_present
+            )
+            else "proposal_provenance_with_legacy_native_fallback"
+        ),
+    }
+
+
 def _compromise_proposal_evidence(
     debate: Mapping[str, Any],
     trace: Mapping[str, Any],
+    *,
+    proposal_scope: str = "all",
 ) -> dict[str, Any]:
-    """Return causal evidence restricted to registered A2A compromise proposals."""
+    """Return causal evidence for one explicitly selected proposal origin."""
 
-    registry = [
-        dict(item)
-        for item in debate.get("compromise_proposal_registry", [])
-        if isinstance(item, Mapping)
-    ] if isinstance(debate.get("compromise_proposal_registry"), list) else []
+    partitions = _compromise_proposal_partitions(debate)
+    if proposal_scope == "native_round2":
+        registry = partitions["native_round2_registry"]
+        proposal_rows = partitions["native_round2_proposals"]
+        raw_duplicate_registry_ids = partitions[
+            "native_round2_registry_duplicate_ids"
+        ]
+        raw_duplicate_proposal_ids = partitions[
+            "native_round2_proposal_duplicate_ids"
+        ]
+    elif proposal_scope == "post_judge_derived":
+        registry = partitions["post_judge_derived_registry"]
+        proposal_rows = partitions["post_judge_derived_proposals"]
+        raw_duplicate_registry_ids = partitions[
+            "post_judge_derived_registry_duplicate_ids"
+        ]
+        raw_duplicate_proposal_ids = partitions[
+            "post_judge_derived_proposal_duplicate_ids"
+        ]
+    elif proposal_scope == "all":
+        registry = partitions["registry"]
+        proposal_rows = partitions["proposals"]
+        raw_duplicate_registry_ids = sorted(
+            {
+                *partitions["native_round2_registry_duplicate_ids"],
+                *partitions[
+                    "post_judge_derived_registry_duplicate_ids"
+                ],
+            }
+        )
+        raw_duplicate_proposal_ids = sorted(
+            {
+                *partitions["native_round2_proposal_duplicate_ids"],
+                *partitions[
+                    "post_judge_derived_proposal_duplicate_ids"
+                ],
+            }
+        )
+    else:
+        raise ValueError(f"Unsupported compromise proposal scope: {proposal_scope}")
     registry_ids = [
         str(item.get("proposal_id") or "") for item in registry
+    ]
+    declared_proposal_ids = [
+        str(item.get("proposal_id") or "") for item in proposal_rows
     ]
     valid_ids = {item for item in registry_ids if item}
     raw_rounds = trace.get("rounds", [])
     rounds = raw_rounds if isinstance(raw_rounds, list) else []
-    matched_rows = [
+    trace_rows = [
         dict(row)
         for round_item in rounds
         if isinstance(round_item, Mapping)
@@ -4356,6 +5050,61 @@ def _compromise_proposal_evidence(
         and isinstance(row, Mapping)
         and str(row.get("proposal_id") or "") in valid_ids
     ]
+    debate_causality = debate.get("compromise_proposal_causality", [])
+    debate_rows = [
+        dict(row)
+        for row in debate_causality
+        if isinstance(row, Mapping)
+        and str(row.get("proposal_id") or "") in valid_ids
+    ] if isinstance(debate_causality, list) else []
+    matched_rows: list[dict[str, Any]] = []
+    matched_rows_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    duplicate_causal_keys: list[tuple[str, int]] = []
+    contradictory_causal_keys: list[tuple[str, int]] = []
+
+    def lifecycle_signature(row: Mapping[str, Any]) -> tuple[Any, ...]:
+        return (
+            row.get("accepted"),
+            row.get("consumed"),
+            row.get("change_observed"),
+            row.get("adopted"),
+            str(row.get("causal_status") or ""),
+            str(row.get("proposed_plan_id") or ""),
+            str(row.get("adopted_plan_id") or ""),
+            str(row.get("change_attribution") or ""),
+        )
+
+    for source_rows in (trace_rows, debate_rows):
+        source_rows_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+        for row in source_rows:
+            causal_round = _integer_or_none(row.get("optimization_round"))
+            if causal_round is None:
+                causal_round = _integer_or_none(row.get("round"))
+            key = (
+                str(row.get("proposal_id") or ""),
+                int(causal_round or 0),
+            )
+            source_existing = source_rows_by_key.get(key)
+            if source_existing is not None:
+                if lifecycle_signature(source_existing) != lifecycle_signature(
+                    row
+                ):
+                    contradictory_causal_keys.append(key)
+                else:
+                    duplicate_causal_keys.append(key)
+                continue
+            source_rows_by_key[key] = row
+            # The finalized Debate artifact intentionally mirrors the trace.
+            # De-duplicate that cross-artifact copy only when its lifecycle is
+            # semantically identical.  Two statuses for the same proposal in
+            # one round are contradictory evidence, not two valid outcomes.
+            existing = matched_rows_by_key.get(key)
+            if existing is not None:
+                if lifecycle_signature(existing) != lifecycle_signature(row):
+                    contradictory_causal_keys.append(key)
+                continue
+            matched_rows_by_key[key] = row
+            matched_rows.append(row)
 
     def proposal_count(field: str) -> int:
         return len(
@@ -4365,6 +5114,37 @@ def _compromise_proposal_evidence(
                 if item.get(field) is True and item.get("proposal_id")
             }
         )
+
+    initial_plan_execution_fingerprint = str(
+        trace.get("initial_plan_execution_fingerprint") or ""
+    )
+    final_plan_execution_fingerprint = str(
+        trace.get("final_plan_execution_fingerprint") or ""
+    )
+    final_plan_id = str(trace.get("final_plan_id") or "")
+    def valid_sha256(value: str) -> bool:
+        return len(value) == 64 and all(
+            character in "0123456789abcdef" for character in value.lower()
+        )
+
+    final_plan_change_verified = bool(
+        valid_sha256(initial_plan_execution_fingerprint)
+        and valid_sha256(final_plan_execution_fingerprint)
+        and initial_plan_execution_fingerprint
+        != final_plan_execution_fingerprint
+    )
+    adopted_with_final_plan_change_ids = {
+        str(item.get("proposal_id"))
+        for item in matched_rows
+        if final_plan_change_verified
+        and final_plan_id
+        and item.get("accepted") is True
+        and item.get("consumed") is True
+        and item.get("change_observed") is True
+        and item.get("adopted") is True
+        and str(item.get("adopted_plan_id") or "") == final_plan_id
+        and item.get("proposal_id")
+    }
 
     adopted_count = proposal_count("adopted")
     consumed_count = proposal_count("consumed")
@@ -4379,12 +5159,42 @@ def _compromise_proposal_evidence(
         expected_status = "rejected_before_execution"
     else:
         expected_status = "not_consumed"
+    terminal_rejection_statuses = {
+        "rejected_at_target_reconciliation",
+        "rejected_before_execution",
+        "rejected_by_parameter_validator",
+        "rejected_by_target_reconciliation",
+        "rejected_by_validator",
+        "target_reconciliation_rejected",
+    }
+    rows_by_id: dict[str, list[dict[str, Any]]] = {}
+    for row in matched_rows:
+        rows_by_id.setdefault(str(row.get("proposal_id") or ""), []).append(row)
+    all_terminal_pre_execution_rejection = bool(valid_ids) and all(
+        any(
+            str(
+                row.get("causal_status")
+                or row.get("final_causal_status")
+                or ""
+            ) in terminal_rejection_statuses
+            and row.get("accepted") is False
+            and row.get("consumed") is False
+            for row in rows_by_id.get(proposal_id, [])
+        )
+        for proposal_id in valid_ids
+    )
     return {
         "registry": registry,
         "registry_ids": registry_ids,
         "registry_ids_unique": bool(registry_ids)
         and len(registry_ids) == len(set(registry_ids))
         and all(registry_ids),
+        "declared_proposal_ids": declared_proposal_ids,
+        "declared_proposal_ids_unique": bool(declared_proposal_ids)
+        and len(declared_proposal_ids) == len(set(declared_proposal_ids))
+        and all(declared_proposal_ids),
+        "raw_duplicate_registry_ids": raw_duplicate_registry_ids,
+        "raw_duplicate_proposal_ids": raw_duplicate_proposal_ids,
         "matched_rows": matched_rows,
         "matched_proposal_ids": sorted(
             {
@@ -4393,22 +5203,73 @@ def _compromise_proposal_evidence(
                 if item.get("proposal_id")
             }
         ),
+        "proposal_scope": proposal_scope,
+        "declared_proposal_count": len(proposal_rows),
         "proposed_count": len(registry),
         "accepted_count": accepted_count,
         "consumed_count": consumed_count,
         "changed_count": proposal_count("change_observed"),
         "adopted_count": adopted_count,
+        "adopted_with_final_plan_change_count": len(
+            adopted_with_final_plan_change_ids
+        ),
+        "adopted_with_final_plan_change_ids": sorted(
+            adopted_with_final_plan_change_ids
+        ),
+        "initial_plan_execution_fingerprint": (
+            initial_plan_execution_fingerprint or None
+        ),
+        "final_plan_execution_fingerprint": (
+            final_plan_execution_fingerprint or None
+        ),
+        "final_plan_id": final_plan_id or None,
+        "final_plan_change_verified": final_plan_change_verified,
         "direct_change_count": len(
             {
                 str(item.get("proposal_id"))
                 for item in matched_rows
-                if item.get("change_attribution") == "direct_structural_change"
+                if item.get("change_attribution")
+                in {
+                    "direct_structural_change",
+                    "direct_sequential_structural_change",
+                }
                 and item.get("proposal_id")
             }
         ),
         "expected_status": expected_status,
+        "all_terminal_pre_execution_rejection": (
+            all_terminal_pre_execution_rejection
+        ),
         "registry_hash": hash_json(registry) if registry else None,
         "causality_hash": hash_json(matched_rows) if matched_rows else None,
+        "duplicate_causal_keys": [
+            {
+                "proposal_id": item[0],
+                "round": item[1],
+            }
+            for item in duplicate_causal_keys
+        ],
+        "contradictory_causal_keys": [
+            {
+                "proposal_id": item[0],
+                "round": item[1],
+            }
+            for item in contradictory_causal_keys
+        ],
+        "partition_basis": partitions["partition_basis"],
+        "origin_conflicts": partitions["origin_conflicts"],
+        "unclassified_registry_count": len(
+            partitions["unclassified_registry"]
+        ),
+        "unclassified_proposal_count": len(
+            partitions["unclassified_proposals"]
+        ),
+        "native_round2_proposed_count": len(
+            partitions["native_round2_registry"]
+        ),
+        "post_judge_derived_proposed_count": len(
+            partitions["post_judge_derived_registry"]
+        ),
     }
 
 
@@ -4419,6 +5280,7 @@ def _validate_compromise_proposal_contract(
     failures: list[str],
     *,
     proposals_required: bool,
+    proposal_scope: str = "all",
 ) -> int:
     """Validate compromise identity and lifecycle without selecting outcomes.
 
@@ -4428,14 +5290,17 @@ def _validate_compromise_proposal_contract(
     row, and that the aggregate debate status agrees with those rows.
     """
 
-    proposal_count = sum(
-        len(debate.get(key, []))
-        for key in ("compromise_directives", "compromise_actions")
-        if isinstance(debate.get(key), list)
-    )
+    proposal_count = int(evidence.get("declared_proposal_count", 0) or 0)
     if proposal_count <= 0:
         if proposals_required:
-            failures.append(f"{treatment_id}_missing_compromise_proposals")
+            failures.append(
+                f"{treatment_id}_missing_"
+                + (
+                    "native_round2_compromise_proposals"
+                    if proposal_scope == "native_round2"
+                    else "compromise_proposals"
+                )
+            )
         if evidence.get("proposed_count"):
             failures.append(
                 f"{treatment_id}_orphaned_compromise_registry"
@@ -4450,9 +5315,38 @@ def _validate_compromise_proposal_contract(
         failures.append(
             f"{treatment_id}_compromise_registry_ids_missing_or_duplicate"
         )
+    if evidence.get("raw_duplicate_registry_ids"):
+        failures.append(
+            f"{treatment_id}_compromise_registry_ids_missing_or_duplicate"
+        )
+    if evidence.get("declared_proposal_ids_unique") is not True:
+        failures.append(
+            f"{treatment_id}_compromise_declaration_ids_missing_or_duplicate"
+        )
+    if evidence.get("raw_duplicate_proposal_ids"):
+        failures.append(
+            f"{treatment_id}_compromise_declaration_ids_missing_or_duplicate"
+        )
+    if evidence.get("duplicate_causal_keys"):
+        failures.append(
+            f"{treatment_id}_duplicate_compromise_causal_rows"
+        )
+    if evidence.get("contradictory_causal_keys"):
+        failures.append(
+            f"{treatment_id}_contradictory_compromise_causal_rows"
+        )
     registry_ids = {
         item for item in evidence.get("registry_ids", []) if item
     }
+    declared_ids = {
+        item for item in evidence.get("declared_proposal_ids", []) if item
+    }
+    if registry_ids != declared_ids:
+        failures.append(
+            f"{treatment_id}_compromise_declaration_registry_id_mismatch:"
+            f"declared={','.join(sorted(declared_ids)) or 'none'}:"
+            f"registered={','.join(sorted(registry_ids)) or 'none'}"
+        )
     matched_ids = set(evidence.get("matched_proposal_ids", []))
     if registry_ids != matched_ids:
         failures.append(
@@ -4482,10 +5376,19 @@ def _validate_compromise_proposal_contract(
                 f"{row.get('proposal_id')}:"
                 + ",".join(missing_fields)
             )
-    if debate.get("compromise_status") != evidence.get("expected_status"):
+    status_field = "compromise_status"
+    if proposal_scope == "native_round2":
+        for candidate in (
+            "round2_compromise_execution_status",
+            "round2_compromise_status",
+        ):
+            if candidate in debate:
+                status_field = candidate
+                break
+    if debate.get(status_field) != evidence.get("expected_status"):
         failures.append(
             f"{treatment_id}_compromise_trace_status_mismatch:"
-            f"{debate.get('compromise_status') or 'missing'}:"
+            f"{debate.get(status_field) or 'missing'}:"
             f"expected_{evidence.get('expected_status')}"
         )
     return proposal_count
@@ -4504,10 +5407,34 @@ def _validate_debate_treatment_contract(
         "G2": (1, "utility_aggregation_complete"),
         "G3": (2, "challenge_response_complete"),
         "G4": (3, "compromise_proposed_not_executed"),
+        # G5 is the complete three-round treatment.  Round 2 hands the
+        # unresolved debate to Judge, so Judge must preserve this production
+        # pre-decision state before replacing the public status with
+        # ``judge_resolved``.
+        "G5": (3, "awaiting_judge_round_3"),
     }.get(treatment_id)
     if expected is None:
         return
     expected_rounds, expected_pre_judge = expected
+    compromise_partitions: dict[str, Any] | None = None
+    native_compromise_count: int | None = None
+    if treatment_id in {"G4", "G5"}:
+        compromise_partitions = _compromise_proposal_partitions(debate)
+        native_compromise_count = len(
+            compromise_partitions["native_round2_proposals"]
+        )
+        if native_compromise_count <= 0:
+            _validate_round2_no_compromise_contract(
+                treatment_id,
+                debate,
+                failures,
+            )
+            if treatment_id == "G4":
+                expected_pre_judge = "no_compromise_proposed"
+        elif debate.get("round2_no_compromise_audit") is not None:
+            failures.append(
+                f"{treatment_id}_no_compromise_audit_with_native_proposals"
+            )
     if debate.get("status") != "judge_resolved":
         failures.append(
             f"debate_not_judge_resolved:{treatment_id}:"
@@ -4528,7 +5455,32 @@ def _validate_debate_treatment_contract(
         failures.append(f"missing_debate_round_message_counts:{treatment_id}")
     elif treatment_id != "G0" and int(round_counts.get("0", 0) or 0) <= 0:
         failures.append(f"missing_debate_round0_evaluations:{treatment_id}")
-    if treatment_id in {"G3", "G4"}:
+    if treatment_id == "G0":
+        if int(
+            _integer_or_none(debate.get("eligible_opinion_count")) or 0
+        ) <= 0:
+            failures.append("G0_missing_independent_specialist_opinions")
+        messages = debate.get("messages")
+        if not isinstance(messages, list) or messages:
+            failures.append("G0_hidden_inter_agent_messages")
+        if not isinstance(round_counts, Mapping) or any(
+            int(_integer_or_none(round_counts.get(str(round_id))) or 0) != 0
+            for round_id in range(3)
+        ):
+            failures.append("G0_nonzero_debate_round_messages")
+        if debate.get("judge_consumption_enabled") is not False:
+            failures.append("G0_judge_debate_consumption_not_disabled")
+        if debate.get("judge_consumed_debate") is not False:
+            failures.append("G0_judge_consumed_debate")
+        if debate.get("deterministic_selection_enabled") is not False:
+            failures.append("G0_hidden_deterministic_debate_selection")
+        if debate.get("selection_policy") != "none":
+            failures.append("G0_invalid_selection_policy")
+        if debate.get("compromise_directives") not in ([], None):
+            failures.append("G0_hidden_compromise_directives")
+        if debate.get("compromise_actions") not in ([], None):
+            failures.append("G0_hidden_compromise_actions")
+    if treatment_id in {"G3", "G4", "G5"}:
         conflicts = _integer_or_none(debate.get("conflict_count"))
         responses = _integer_or_none(debate.get("response_count"))
         if conflicts is None or responses is None or conflicts != responses:
@@ -4537,9 +5489,44 @@ def _validate_debate_treatment_contract(
                 f"{conflicts}->{responses}"
             )
     if treatment_id == "G4":
+        partitions = compromise_partitions or _compromise_proposal_partitions(
+            debate
+        )
+        native_count = len(partitions["native_round2_proposals"])
+        derived_count = len(partitions["post_judge_derived_proposals"])
+        if native_count <= 0:
+            no_action_failures: list[str] = []
+            valid_no_action = _validate_round2_no_compromise_contract(
+                "G4",
+                debate,
+                no_action_failures,
+            )
+            if not valid_no_action:
+                failures.append(
+                    "G4_missing_native_round2_compromise_proposals"
+                )
+            if derived_count > 0:
+                failures.append(
+                    "G4_post_judge_derived_proposal_cannot_satisfy_"
+                    "round2_contract"
+                )
+        if partitions["origin_conflicts"]:
+            failures.append(
+                "G4_compromise_proposal_origin_conflict:"
+                + ",".join(partitions["origin_conflicts"])
+            )
         if (
-            debate.get("compromise_generation_status")
-            != "proposed_not_executed"
+            partitions["unclassified_registry"]
+            or partitions["unclassified_proposals"]
+        ):
+            failures.append("G4_unclassified_compromise_proposal_origin")
+        expected_generation_status = (
+            "proposed_not_executed"
+            if native_count > 0
+            else "no_compromise_proposed"
+        )
+        if debate.get("compromise_generation_status") != (
+            expected_generation_status
         ):
             failures.append("G4_compromise_generation_status_mismatch")
         if debate.get("compromise_status") not in {
@@ -4548,10 +5535,286 @@ def _validate_debate_treatment_contract(
             "accepted_not_consumed",
             "rejected_before_execution",
             "not_consumed",
+            "no_compromise_proposed",
         }:
             failures.append("G4_compromise_execution_status_mismatch")
         if debate.get("judge_consumed_debate") is not False:
             failures.append("G4_unexpected_judge_debate_consumption")
+    if treatment_id == "G5":
+        if debate.get("judge_consumed_debate") is not True:
+            failures.append("G5_judge_did_not_consume_debate")
+        partitions = compromise_partitions or _compromise_proposal_partitions(
+            debate
+        )
+        if not partitions["proposals"] and debate.get(
+            "compromise_status"
+        ) != "no_compromise_proposed":
+            failures.append("G5_empty_compromise_execution_status_mismatch")
+
+
+def _validate_g0_workflow_contract(
+    workflow: Mapping[str, Any],
+    debate: Mapping[str, Any],
+    configured_treatment: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    """Bind the G0 label to independent specialist evidence and one Judge.
+
+    G0 is not a Judge-only shortcut.  Every enabled pre-Judge decision role
+    must independently evaluate a registered candidate, while all inter-agent
+    debate mechanisms remain disabled.  Judge and Report are downstream roles
+    and therefore are not counted as independent specialist evaluators.
+    """
+
+    enabled_roles = {
+        str(item)
+        for item in configured_treatment.get("enabled_agent_roles", [])
+        if str(item)
+    }
+    expected_specialist_roles = enabled_roles - {
+        AgentRole.JUDGE.value,
+        AgentRole.REPORT.value,
+    }
+    raw_candidates = workflow.get("initial_candidate_plans")
+    if not isinstance(raw_candidates, list):
+        raw_candidates = workflow.get("candidate_plans", [])
+    candidate_ids = {
+        str(item.get("plan_id"))
+        for item in raw_candidates
+        if isinstance(item, Mapping) and item.get("plan_id")
+    } if isinstance(raw_candidates, list) else set()
+    opinions = workflow.get("a2a_opinions", [])
+    specialist_opinions = [
+        item
+        for item in opinions
+        if isinstance(item, Mapping)
+        and str(item.get("role") or "") in expected_specialist_roles
+    ] if isinstance(opinions, list) else []
+    observed_roles = {
+        str(item.get("role") or "") for item in specialist_opinions
+    }
+    if not expected_specialist_roles:
+        failures.append("G0_enabled_specialist_roles_missing")
+    elif observed_roles != expected_specialist_roles:
+        failures.append(
+            "G0_specialist_role_coverage_mismatch:expected="
+            + ",".join(sorted(expected_specialist_roles))
+            + ";observed="
+            + ",".join(sorted(observed_roles))
+        )
+    if int(
+        _integer_or_none(debate.get("eligible_opinion_count")) or 0
+    ) != len(specialist_opinions):
+        failures.append("G0_eligible_opinion_count_mismatch")
+    if not candidate_ids:
+        failures.append("G0_candidate_registry_missing")
+    opinion_ids: list[str] = []
+    for item in specialist_opinions:
+        opinion_id = str(item.get("opinion_id") or "")
+        if not opinion_id:
+            failures.append("G0_specialist_opinion_id_missing")
+        opinion_ids.append(opinion_id)
+        metadata = (
+            item.get("metadata", {})
+            if isinstance(item.get("metadata"), Mapping)
+            else {}
+        )
+        selected_id = str(
+            metadata.get("selected_plan_id")
+            or item.get("plan_id")
+            or ""
+        )
+        if not selected_id or selected_id not in candidate_ids:
+            failures.append(
+                "G0_specialist_opinion_candidate_unbound:"
+                f"{opinion_id or item.get('agent_name') or 'unknown'}"
+            )
+    if opinion_ids and len(opinion_ids) != len(set(opinion_ids)):
+        failures.append("G0_specialist_opinion_ids_duplicate")
+
+    judge_decision = workflow.get("judge_decision")
+    if not isinstance(judge_decision, Mapping):
+        failures.append("G0_central_judge_decision_missing")
+    else:
+        selected_id = str(judge_decision.get("selected_plan_id") or "")
+        if not selected_id or selected_id not in candidate_ids:
+            failures.append("G0_central_judge_selection_unbound")
+    if debate.get("judge_selected_candidate_id") != (
+        judge_decision.get("selected_plan_id")
+        if isinstance(judge_decision, Mapping)
+        else None
+    ):
+        failures.append("G0_judge_decision_binding_mismatch")
+    if debate.get("judge_resolution_stage") != "post_treatment_selection":
+        failures.append("G0_invalid_judge_resolution_stage")
+    if debate.get("judge_round") is not None:
+        failures.append("G0_judge_mislabeled_as_debate_round")
+
+
+def _validate_round2_no_compromise_contract(
+    treatment_id: str,
+    debate: Mapping[str, Any],
+    failures: list[str],
+) -> bool:
+    """Verify a native Round-2 no-op against the actual debate transcript."""
+
+    audit = debate.get("round2_no_compromise_audit")
+    if not isinstance(audit, Mapping):
+        failures.append(f"{treatment_id}_no_compromise_audit_missing")
+        return False
+    malformed: list[str] = []
+    if audit.get("status") != "no_compromise_proposed":
+        malformed.append("status")
+    if audit.get("proposal_origin") != "native_round2":
+        malformed.append("proposal_origin")
+    if audit.get("lifecycle_closed") is not True:
+        malformed.append("lifecycle_closed")
+    if (
+        audit.get("reason")
+        != "no_valid_native_round2_compromise_guidance"
+    ):
+        malformed.append("reason")
+    inspected = audit.get("proposal_collections_inspected", [])
+    inspected = set(inspected) if isinstance(inspected, list) else set()
+    if not {
+        "metadata.optimization_directives",
+        "metadata.optimization_actions",
+        "metadata.optimization_action",
+    }.issubset(inspected):
+        malformed.append("proposal_collections_inspected")
+    for field in (
+        "native_directive_count",
+        "native_action_count",
+        "native_proposal_count",
+        "native_executable_proposal_count",
+        "native_accepted_count",
+        "native_consumed_count",
+        "native_changed_count",
+        "native_adopted_count",
+    ):
+        if audit.get(field) != 0:
+            malformed.append(field)
+
+    messages = debate.get("messages", [])
+    messages = messages if isinstance(messages, list) else []
+
+    def round_messages(round_id: int) -> list[Mapping[str, Any]]:
+        return [
+            item
+            for item in messages
+            if isinstance(item, Mapping)
+            and isinstance(item.get("payload"), Mapping)
+            and _integer_or_none(item["payload"].get("round_id"))
+            == round_id
+        ]
+
+    def message_ids(rows: list[Mapping[str, Any]]) -> list[str]:
+        return [str(item.get("message_id") or "") for item in rows]
+
+    def source_ids(rows: list[Mapping[str, Any]]) -> list[str]:
+        return [
+            str(
+                (
+                    item.get("payload", {}).get("metadata", {})
+                    if isinstance(item.get("payload"), Mapping)
+                    and isinstance(
+                        item.get("payload", {}).get("metadata"), Mapping
+                    )
+                    else {}
+                ).get("source_opinion_id")
+                or ""
+            )
+            for item in rows
+        ]
+
+    round0 = round_messages(0)
+    round1 = round_messages(1)
+    round2 = round_messages(2)
+    opinion_ids = audit.get("eligible_opinion_ids", [])
+    opinion_ids = (
+        [str(item) for item in opinion_ids]
+        if isinstance(opinion_ids, list)
+        else []
+    )
+    eligible_count = _integer_or_none(debate.get("eligible_opinion_count"))
+    if (
+        not opinion_ids
+        or any(not item for item in opinion_ids)
+        or len(opinion_ids) != len(set(opinion_ids))
+        or audit.get("eligible_opinion_count") != len(opinion_ids)
+        or eligible_count != len(opinion_ids)
+    ):
+        malformed.append("eligible_opinion_binding")
+    actual_round0_sources = source_ids(round0)
+    actual_round1_sources = source_ids(round1)
+    if sorted(actual_round0_sources) != sorted(opinion_ids):
+        malformed.append("round0_source_opinion_ids")
+    if any(not item for item in actual_round1_sources) or not set(
+        actual_round1_sources
+    ).issubset(set(opinion_ids)):
+        malformed.append("round1_source_opinion_ids")
+    for field, actual in (
+        ("round0_message_ids", message_ids(round0)),
+        ("round0_source_opinion_ids", actual_round0_sources),
+        ("round1_message_ids", message_ids(round1)),
+        ("round1_source_opinion_ids", actual_round1_sources),
+        ("round2_message_ids", message_ids(round2)),
+    ):
+        recorded = audit.get(field, [])
+        recorded = (
+            [str(item) for item in recorded]
+            if isinstance(recorded, list)
+            else []
+        )
+        if recorded != actual or any(not item for item in actual):
+            malformed.append(field)
+    conflicts = _integer_or_none(debate.get("conflict_count"))
+    responses = _integer_or_none(debate.get("response_count"))
+    if (
+        conflicts is None
+        or responses is None
+        or conflicts != responses
+        or len(round1) != 2 * conflicts
+        or audit.get("conflict_count") != conflicts
+        or audit.get("response_count") != responses
+    ):
+        malformed.append("challenge_response_binding")
+    if len(round0) != len(opinion_ids) or len(round2) != 1:
+        malformed.append("round_message_binding")
+    if audit.get("recommended_candidate_id") != debate.get(
+        "recommended_candidate_id"
+    ) or not audit.get("recommended_candidate_id"):
+        malformed.append("recommended_candidate_id")
+    debate_rejections = debate.get("compromise_rejections", [])
+    debate_rejections = (
+        debate_rejections if isinstance(debate_rejections, list) else []
+    )
+    audit_rejections = audit.get("rejections", [])
+    audit_rejections = (
+        audit_rejections if isinstance(audit_rejections, list) else []
+    )
+    if (
+        audit.get("rejection_count") != len(debate_rejections)
+        or hash_json(audit_rejections) != hash_json(debate_rejections)
+    ):
+        malformed.append("rejections")
+    partitions = _compromise_proposal_partitions(debate)
+    if (
+        partitions["native_round2_registry"]
+        or partitions["native_round2_proposals"]
+    ):
+        malformed.append("native_round2_registry_not_empty")
+    if debate.get("compromise_generation_status") != (
+        "no_compromise_proposed"
+    ):
+        malformed.append("compromise_generation_status")
+    if malformed:
+        failures.append(
+            f"{treatment_id}_no_compromise_audit_incomplete:"
+            + ",".join(sorted(set(malformed)))
+        )
+        return False
+    return True
 
 
 def _validate_optimization_treatment_contract(
@@ -4574,25 +5837,45 @@ def _validate_optimization_treatment_contract(
 
     if treatment_id not in {"M4", "G4"}:
         return
-    evidence = _compromise_proposal_evidence(debate, trace)
+    proposal_scope = "native_round2" if treatment_id == "G4" else "all"
+    evidence = _compromise_proposal_evidence(
+        debate,
+        trace,
+        proposal_scope=proposal_scope,
+    )
+    valid_native_no_action = False
+    if treatment_id == "G4" and not evidence.get("declared_proposal_count"):
+        no_action_failures: list[str] = []
+        valid_native_no_action = _validate_round2_no_compromise_contract(
+            "G4",
+            debate,
+            no_action_failures,
+        )
     proposal_count = _validate_compromise_proposal_contract(
         treatment_id,
         debate,
         evidence,
         failures,
-        proposals_required=treatment_id == "G4",
+        proposals_required=(
+            treatment_id == "G4" and not valid_native_no_action
+        ),
+        proposal_scope=proposal_scope,
     )
     if proposal_count <= 0:
         return
-    if trace.get("executable_agent_guidance_present") is not True:
-        failures.append(f"{treatment_id}_compromise_not_executable")
-    completed_rounds = _integer_or_none(
-        trace.get("completed_optimization_rounds")
+    terminal_pre_execution_rejection = (
+        evidence.get("all_terminal_pre_execution_rejection") is True
     )
-    if completed_rounds is None or completed_rounds < 1:
-        failures.append(
-            f"{treatment_id}_compromise_optimization_not_executed"
+    if not terminal_pre_execution_rejection:
+        if trace.get("executable_agent_guidance_present") is not True:
+            failures.append(f"{treatment_id}_compromise_not_executable")
+        completed_rounds = _integer_or_none(
+            trace.get("completed_optimization_rounds")
         )
+        if completed_rounds is None or completed_rounds < 1:
+            failures.append(
+                f"{treatment_id}_compromise_optimization_not_executed"
+            )
     rounds = trace.get("rounds", [])
     if isinstance(rounds, list):
         for round_item in rounds:
@@ -4648,6 +5931,497 @@ def _validate_optimization_treatment_contract(
                     failures.append(
                         f"{treatment_id}_round_parent_not_immediate:r{round_number}"
                     )
+
+
+def _validate_m1_direct_proposal_contract(
+    workflow: Mapping[str, Any],
+    trace: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    """Require the single Dispatcher treatment to expose a closed lifecycle."""
+
+    if "m1_direct_proposal_audit" not in workflow:
+        failures.append("M1_direct_proposal_audit_missing")
+        return
+    audit = workflow.get("m1_direct_proposal_audit", {})
+    if not isinstance(audit, Mapping):
+        failures.append("M1_direct_proposal_audit_missing")
+        return
+    registry = audit.get("proposal_registry", [])
+    registry = registry if isinstance(registry, list) else []
+    if not registry:
+        evidence = audit.get("no_action_evidence", {})
+        evidence = evidence if isinstance(evidence, Mapping) else {}
+        observed_dispatcher_opinions = [
+            opinion
+            for opinion in workflow.get("a2a_opinions", [])
+            if isinstance(opinion, Mapping)
+            and str(opinion.get("agent_name") or "")
+            == "DispatcherAgent"
+            and str(opinion.get("opinion_id") or "")
+        ]
+        observed_ids = [
+            str(opinion.get("opinion_id"))
+            for opinion in observed_dispatcher_opinions
+        ]
+        recorded_ids = evidence.get("dispatcher_opinion_ids", [])
+        recorded_ids = (
+            [str(item) for item in recorded_ids]
+            if isinstance(recorded_ids, list)
+            else []
+        )
+        inspected = evidence.get("guidance_collections_inspected", [])
+        inspected = set(inspected) if isinstance(inspected, list) else set()
+        missing_evidence: list[str] = []
+        if audit.get("status") != "no_action_proposed":
+            missing_evidence.append("status")
+        if audit.get("lifecycle_closed") is not True:
+            missing_evidence.append("lifecycle_closed")
+        if evidence.get("source_agent") != "DispatcherAgent":
+            missing_evidence.append("source_agent")
+        if evidence.get("decision") != "no_action_proposed":
+            missing_evidence.append("decision")
+        if (
+            evidence.get("reason")
+            != "dispatcher_returned_no_typed_executable_guidance"
+        ):
+            missing_evidence.append("reason")
+        if evidence.get("executable_proposal_count") != 0:
+            missing_evidence.append("executable_proposal_count")
+        required_collections = {
+            "metadata.optimization_directives",
+            "metadata.optimization_actions",
+        }
+        if not required_collections.issubset(inspected):
+            missing_evidence.append("guidance_collections_inspected")
+        if not observed_dispatcher_opinions:
+            missing_evidence.append("observed_dispatcher_opinion")
+        if evidence.get("dispatcher_opinion_count") != len(
+            observed_dispatcher_opinions
+        ):
+            missing_evidence.append("dispatcher_opinion_count")
+        if sorted(recorded_ids) != sorted(observed_ids):
+            missing_evidence.append("dispatcher_opinion_ids")
+        if missing_evidence:
+            failures.append(
+                "M1_no_action_evidence_incomplete:"
+                + ",".join(sorted(set(missing_evidence)))
+            )
+        return
+    ids = [
+        str(item.get("proposal_id") or "")
+        for item in registry
+        if isinstance(item, Mapping)
+    ]
+    if not ids or any(not item for item in ids) or len(ids) != len(set(ids)):
+        failures.append("M1_dispatcher_proposal_ids_missing_or_duplicate")
+    if audit.get("lifecycle_closed") is not True:
+        failures.append("M1_dispatcher_proposal_lifecycle_not_closed")
+    causal_rows = [
+        row
+        for round_item in trace.get("rounds", [])
+        if isinstance(round_item, Mapping)
+        for row in round_item.get("proposal_causality", [])
+        if isinstance(row, Mapping)
+        and str(row.get("proposal_id") or "") in set(ids)
+    ]
+    matched_ids = {
+        str(row.get("proposal_id") or "") for row in causal_rows
+    }
+    if set(ids) != matched_ids:
+        failures.append(
+            "M1_dispatcher_proposal_causality_incomplete:"
+            + ",".join(sorted(set(ids) - matched_ids))
+        )
+    for row in causal_rows:
+        missing = [
+            field
+            for field in (
+                "accepted",
+                "consumed",
+                "change_observed",
+                "adopted",
+                "causal_status",
+            )
+            if field not in row
+        ]
+        if missing:
+            failures.append(
+                "M1_dispatcher_proposal_causal_row_incomplete:"
+                f"{row.get('proposal_id')}:" + ",".join(missing)
+            )
+
+
+def _validate_formal_zero_proposal_contract(
+    trace: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    """Reject any formal no-op round that changes candidate selection.
+
+    A formal treatment may alter the current plan only through a validated,
+    executable proposal.  QualityGate state or a pre-existing candidate score
+    is not an intervention.  This validator therefore closes both the
+    per-round selection path and the all-no-op initial-to-final trace.
+    """
+
+    if not isinstance(trace.get("experiment_treatment"), Mapping):
+        return
+    raw_rounds = trace.get("rounds", [])
+    rounds = [
+        item
+        for item in raw_rounds
+        if isinstance(item, Mapping)
+        and int(_integer_or_none(item.get("round")) or 0) > 0
+    ] if isinstance(raw_rounds, list) else []
+    observed_counts: list[int] = []
+    for row in rounds:
+        round_number = int(_integer_or_none(row.get("round")) or 0)
+        count = _integer_or_none(
+            row.get("validated_executable_proposal_count")
+        )
+        if count is None:
+            failures.append(
+                f"formal_missing_validated_proposal_count:r{round_number}"
+            )
+            continue
+        observed_counts.append(count)
+        if count > 0:
+            continue
+        if row.get("regeneration_skipped_reason") != (
+            "no_validated_executable_proposals"
+        ):
+            failures.append(
+                f"formal_zero_proposal_missing_skip_reason:r{round_number}"
+            )
+        if row.get("selection_locked_reason") != (
+            "formal_zero_proposal_preserve_current_plan"
+        ):
+            failures.append(
+                f"formal_zero_proposal_selection_not_locked:r{round_number}"
+            )
+        if int(
+            _integer_or_none(row.get("regenerated_candidate_count")) or 0
+        ) != 0:
+            failures.append(
+                f"formal_zero_proposal_regenerated_candidates:r{round_number}"
+            )
+        if row.get("adopted") is not False:
+            failures.append(
+                f"formal_zero_proposal_round_adopted:r{round_number}"
+            )
+        source_plan_id = str(row.get("source_plan_id") or "")
+        proposed_plan_id = str(row.get("proposed_plan_id") or "")
+        new_best_plan_id = str(row.get("new_best_plan_id") or "")
+        if not source_plan_id or proposed_plan_id != source_plan_id:
+            failures.append(
+                f"formal_zero_proposal_proposed_plan_changed:r{round_number}"
+            )
+        if not source_plan_id or new_best_plan_id != source_plan_id:
+            failures.append(
+                f"formal_zero_proposal_best_plan_changed:r{round_number}"
+            )
+
+    if rounds and len(observed_counts) == len(rounds) and all(
+        count == 0 for count in observed_counts
+    ):
+        initial_plan_id = str(trace.get("initial_plan_id") or "")
+        final_plan_id = str(trace.get("final_plan_id") or "")
+        if not initial_plan_id or final_plan_id != initial_plan_id:
+            failures.append("formal_all_zero_proposal_final_plan_changed")
+        initial_fingerprint = str(
+            trace.get("initial_plan_execution_fingerprint") or ""
+        )
+        final_fingerprint = str(
+            trace.get("final_plan_execution_fingerprint") or ""
+        )
+        if (
+            initial_fingerprint
+            and final_fingerprint
+            and final_fingerprint != initial_fingerprint
+        ):
+            failures.append(
+                "formal_all_zero_proposal_execution_fingerprint_changed"
+            )
+
+
+def _validate_optimization_trace_treatment_binding(
+    configured_treatment: Mapping[str, Any],
+    trace: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    """Require the trace to carry the exact preregistered treatment."""
+
+    if not configured_treatment:
+        return
+    observed = trace.get("experiment_treatment")
+    if not isinstance(observed, Mapping):
+        failures.append("optimization_trace_treatment_missing")
+        return
+    if hash_json(dict(observed)) != hash_json(dict(configured_treatment)):
+        failures.append("optimization_trace_treatment_mismatch")
+
+
+def _validate_optimization_trace_plan_binding(
+    workflow: Mapping[str, Any],
+    trace: Mapping[str, Any],
+    *,
+    planning_plan_id: str | None,
+    planning_plan_fingerprint: str | None,
+    failures: list[str],
+) -> None:
+    """Cross-bind optimization self-reports to independently stored plans."""
+
+    if not isinstance(trace.get("experiment_treatment"), Mapping):
+        return
+    trace_final_plan_id = str(trace.get("final_plan_id") or "")
+    trace_final_fingerprint = str(
+        trace.get("final_plan_execution_fingerprint") or ""
+    )
+    if not trace_final_plan_id or trace_final_plan_id != str(
+        planning_plan_id or ""
+    ):
+        failures.append("optimization_trace_final_plan_id_mismatch")
+    if not trace_final_fingerprint or trace_final_fingerprint != str(
+        planning_plan_fingerprint or ""
+    ):
+        failures.append("optimization_trace_final_fingerprint_mismatch")
+
+    trace_initial_plan_id = str(trace.get("initial_plan_id") or "")
+    trace_initial_fingerprint = str(
+        trace.get("initial_plan_execution_fingerprint") or ""
+    )
+    judge_selected_candidate_id = str(
+        workflow.get("judge_selected_candidate_id")
+        or _nested(workflow, "judge_decision", "selected_plan_id")
+        or ""
+    )
+    if not judge_selected_candidate_id:
+        failures.append("optimization_input_judge_plan_id_missing")
+    elif trace_initial_plan_id != judge_selected_candidate_id:
+        failures.append("optimization_trace_initial_plan_id_mismatch")
+
+    initial_candidates = workflow.get("initial_candidate_plans")
+    initial_candidates = (
+        initial_candidates if isinstance(initial_candidates, list) else []
+    )
+    actual_initial_plan = next(
+        (
+            item
+            for item in initial_candidates
+            if isinstance(item, Mapping)
+            and str(item.get("plan_id") or "") == trace_initial_plan_id
+        ),
+        None,
+    )
+    if actual_initial_plan is None:
+        failures.append("optimization_input_plan_evidence_missing")
+        return
+    actual_initial_fingerprint = build_execution_fingerprint(
+        actual_initial_plan
+    )
+    if not actual_initial_fingerprint:
+        failures.append("optimization_input_plan_fingerprint_missing")
+    elif trace_initial_fingerprint != actual_initial_fingerprint:
+        failures.append("optimization_trace_initial_fingerprint_mismatch")
+
+
+def _validate_advisor_proposal_lifecycle(
+    configured_treatment: Mapping[str, Any],
+    trace: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    """Cross-bind formal Advisor declarations to OptimizationLoop outcomes."""
+
+    if configured_treatment.get("optimization_advisor_enabled") is not True:
+        return
+    rounds = trace.get("rounds", [])
+    rounds = rounds if isinstance(rounds, list) else []
+    execution_rounds = [
+        row
+        for row in rounds
+        if isinstance(row, Mapping)
+        and int(_integer_or_none(row.get("round")) or 0) > 0
+    ]
+    for round_item in execution_rounds:
+        if round_item.get("legacy_agent_guidance_synthesis") != (
+            "disabled_by_experiment_treatment"
+        ):
+            failures.append(
+                "advisor_formal_legacy_agent_guidance_synthesis_not_disabled:"
+                f"r{int(_integer_or_none(round_item.get('round')) or 0)}"
+            )
+
+    registry_raw = trace.get("advisor_proposal_registry")
+    if not isinstance(registry_raw, list):
+        failures.append("advisor_proposal_registry_missing_or_malformed")
+        return
+    registry = [row for row in registry_raw if isinstance(row, Mapping)]
+    if len(registry) != len(registry_raw):
+        failures.append("advisor_proposal_registry_contains_malformed_rows")
+    status = str(trace.get("advisor_proposal_registry_status") or "")
+    if not registry:
+        allowed_no_proposal_statuses = {
+            "no_explicit_advisor_proposals",
+            "optimization_not_triggered",
+        }
+        if status not in allowed_no_proposal_statuses:
+            failures.append(
+                "advisor_no_proposal_evidence_missing_or_invalid:"
+                f"{status or 'missing'}"
+            )
+        return
+
+    if status != "lifecycle_closed":
+        failures.append(
+            f"advisor_proposal_registry_lifecycle_not_closed:{status or 'missing'}"
+        )
+    if trace.get("advisor_proposal_registry_hash") != hash_json(registry):
+        failures.append("advisor_proposal_registry_hash_mismatch")
+
+    ids = [str(row.get("proposal_id") or "") for row in registry]
+    if any(not item for item in ids) or len(ids) != len(set(ids)):
+        failures.append("advisor_proposal_ids_missing_or_duplicate")
+    registry_by_id = {
+        str(row.get("proposal_id")): row
+        for row in registry
+        if row.get("proposal_id")
+    }
+    for proposal_id, row in registry_by_id.items():
+        missing = []
+        if not proposal_id.startswith("advisor::"):
+            missing.append("namespaced_proposal_id")
+        if row.get("proposal_namespace") != "optimization_advisor":
+            missing.append("proposal_namespace")
+        if row.get("advisor_proposal_kind") != "optimization_directive":
+            missing.append("formal_explicit_proposal_kind")
+        semantic_hash = str(row.get("proposal_semantic_hash") or "")
+        if len(semantic_hash) != 64:
+            missing.append("proposal_semantic_hash")
+        if row.get("lifecycle_closed") is not True:
+            missing.append("lifecycle_closed")
+        if missing:
+            failures.append(
+                f"advisor_registry_row_incomplete:{proposal_id}:"
+                + ",".join(missing)
+            )
+
+    trace_rows = [
+        row
+        for round_item in execution_rounds
+        for row in round_item.get("proposal_causality", [])
+        if isinstance(row, Mapping)
+        and row.get("proposal_namespace") == "optimization_advisor"
+        and row.get("advisor_proposal_kind") == "optimization_directive"
+    ]
+    causal_by_id: dict[str, list[Mapping[str, Any]]] = {}
+    for row in trace_rows:
+        causal_by_id.setdefault(str(row.get("proposal_id") or ""), []).append(row)
+    if set(causal_by_id) != set(registry_by_id):
+        failures.append(
+            "advisor_registry_trace_id_mismatch:registry="
+            + ",".join(sorted(set(registry_by_id) - set(causal_by_id)))
+            + ";trace="
+            + ",".join(sorted(set(causal_by_id) - set(registry_by_id)))
+        )
+    lifecycle_fields = (
+        "accepted",
+        "consumed",
+        "change_observed",
+        "adopted",
+        "causal_status",
+    )
+    for proposal_id, rows_for_id in causal_by_id.items():
+        if len(rows_for_id) != 1:
+            failures.append(
+                f"advisor_proposal_causal_row_count:{proposal_id}:"
+                f"{len(rows_for_id)}"
+            )
+            continue
+        causal = rows_for_id[0]
+        registry_row = registry_by_id.get(proposal_id)
+        if registry_row is None:
+            continue
+        missing = [field for field in lifecycle_fields if field not in causal]
+        if missing:
+            failures.append(
+                f"advisor_proposal_causal_row_incomplete:{proposal_id}:"
+                + ",".join(missing)
+            )
+            continue
+        for field in ("accepted", "consumed", "change_observed", "adopted"):
+            if registry_row.get(field) != (causal.get(field) is True):
+                failures.append(
+                    f"advisor_registry_causal_value_mismatch:{proposal_id}:{field}"
+                )
+        if registry_row.get("lifecycle_status") != causal.get("causal_status"):
+            failures.append(
+                f"advisor_registry_causal_value_mismatch:{proposal_id}:causal_status"
+            )
+
+
+def _validate_judge_execution_guidance_contract(
+    workflow: Mapping[str, Any],
+    trace: Mapping[str, Any],
+    failures: list[str],
+) -> None:
+    """Validate Judge proposal identities only when guidance was declared."""
+
+    decision = workflow.get("judge_decision", {})
+    if not isinstance(decision, Mapping):
+        return
+    audit = decision.get("execution_guidance_audit", {})
+    if not isinstance(audit, Mapping):
+        return
+    registry = audit.get("proposal_registry", [])
+    registry = registry if isinstance(registry, list) else []
+    if not registry:
+        return
+    ids = [
+        str(item.get("proposal_id") or "")
+        for item in registry
+        if isinstance(item, Mapping)
+    ]
+    if not ids or any(not item for item in ids) or len(ids) != len(set(ids)):
+        failures.append("judge_proposal_ids_missing_or_duplicate")
+    if audit.get("lifecycle_closed") is not True:
+        failures.append("judge_proposal_lifecycle_not_closed")
+    terminal_ids: set[str] = set()
+    for item in registry:
+        if not isinstance(item, Mapping):
+            continue
+        proposal_id = str(item.get("proposal_id") or "")
+        terminal = bool(
+            str(item.get("binding_status") or "").startswith("rejected:")
+            or item.get("final_causal_status")
+            == "rejected_target_reconciliation"
+        )
+        if not terminal:
+            continue
+        terminal_ids.add(proposal_id)
+        if not (
+            item.get("rejected_reason")
+            or str(item.get("binding_status") or "").startswith("rejected:")
+        ):
+            failures.append(
+                f"judge_terminal_rejection_evidence_missing:{proposal_id}"
+            )
+    trace_rows = [
+        row
+        for round_item in trace.get("rounds", [])
+        if isinstance(round_item, Mapping)
+        for row in round_item.get("proposal_causality", [])
+        if isinstance(row, Mapping)
+        and str(row.get("proposal_id") or "") in set(ids)
+    ]
+    matched = {
+        str(row.get("proposal_id") or "") for row in trace_rows
+    }
+    required_trace_ids = set(ids) - terminal_ids
+    if not required_trace_ids.issubset(matched):
+        failures.append(
+            "judge_proposal_causality_incomplete:"
+            + ",".join(sorted(required_trace_ids - matched))
+        )
 
 
 def _planning_minimum_battery(plan: Mapping[str, Any]) -> float | None:

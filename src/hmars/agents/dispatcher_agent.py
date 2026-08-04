@@ -114,7 +114,11 @@ class DispatcherAgent(BaseAgent):
         state["algorithmic_best_plan"] = to_jsonable(best_plan)
         state["tasks"] = result.get("tasks", [])
         state["candidate_plans"] = scored_plans
-        candidate_evaluations = evaluate_candidate_plans(scored_plans, "dispatch")
+        candidate_evaluations = evaluate_candidate_plans(
+            scored_plans,
+            "dispatch",
+            tasks=state.get("tasks", []),
+        )
         state["game_summary"] = result.get("game_scoring_summary", {})
         state["rule_summary"] = result.get("rule_rag_summary", {})
         state["state_summary"] = summary

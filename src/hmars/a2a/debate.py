@@ -212,6 +212,7 @@ class A2ADebateCoordinator:
         compromise_actions: list[dict[str, Any]] = []
         compromise_rejections: list[dict[str, Any]] = []
         compromise_status = "not_generated"
+        no_compromise_audit: dict[str, Any] | None = None
 
         if treatment_id in {"G2", "G3", "G4", "G5"}:
             recommended_id = self._utility_candidate(
@@ -287,6 +288,14 @@ class A2ADebateCoordinator:
                     "evidence": [],
                 }
             )
+            native_proposal_count = (
+                len(compromise_directives) + len(compromise_actions)
+            )
+            proposal_status = (
+                "proposed_not_executed"
+                if native_proposal_count
+                else "no_compromise_proposed"
+            )
             if recommended_id is not None:
                 messages.append(
                     self._message(
@@ -297,29 +306,57 @@ class A2ADebateCoordinator:
                         candidate_id=recommended_id,
                         position="suggest",
                         argument=(
-                            f"Compromise proposal for existing candidate "
-                            f"{recommended_id}: {len(compromise_directives)} "
-                            f"parameter directive(s) and "
-                            f"{len(compromise_actions)} structural action(s). "
-                            "No new schedule exists until OptimizationLoop "
-                            "validates and regenerates it."
+                            (
+                                f"Round 2 collected {len(compromise_directives)} "
+                                f"parameter directive(s) and "
+                                f"{len(compromise_actions)} candidate-specific "
+                                "structural action(s) for Judge review alongside "
+                                f"recommended candidate {recommended_id}. Proposals "
+                                "remain bound to their evidenced source candidate; "
+                                "no proposal applies to the Judge selection until "
+                                "post-Judge target reconciliation, validation, and "
+                                "OptimizationLoop regeneration succeed."
+                            )
+                            if native_proposal_count
+                            else (
+                                "Round 2 inspected every eligible specialist's "
+                                "typed optimization guidance and found no valid "
+                                "native compromise proposal. The recommended "
+                                f"candidate {recommended_id} remains unchanged by "
+                                "Round 2; no OptimizationLoop outcome may be "
+                                "attributed to compromise execution."
+                            )
                         ),
                         utility_change=0.0,
                         message_type=MessageType.SUGGESTION,
                         metadata={
-                            "proposal_status": "proposed_not_executed",
+                            "proposal_status": proposal_status,
                             "directive_count": len(compromise_directives),
                             "action_count": len(compromise_actions),
                             "rejected_proposal_count": len(compromise_rejections),
+                            "execution_binding_status": (
+                                "pending_judge_target_reconciliation"
+                                if native_proposal_count
+                                else "not_applicable_no_native_proposal"
+                            ),
                         },
                     )
                 )
             round_count = 3
-            compromise_status = "proposed_not_executed"
+            compromise_status = proposal_status
+            if not native_proposal_count:
+                no_compromise_audit = _build_no_compromise_audit(
+                    eligible,
+                    messages,
+                    conflict_count=conflict_count,
+                    response_count=response_count,
+                    rejections=compromise_rejections,
+                    recommended_candidate_id=recommended_id,
+                )
             status = (
                 "awaiting_judge_round_3"
                 if treatment_id == "G5"
-                else "compromise_proposed_not_executed"
+                else proposal_status
             )
 
         for message in messages:
@@ -357,6 +394,20 @@ class A2ADebateCoordinator:
             "compromise_actions": compromise_actions,
             "compromise_rejections": compromise_rejections,
             "compromise_status": compromise_status,
+            "compromise_generation_status": compromise_status,
+            **(
+                {
+                    "round2_no_compromise_audit": no_compromise_audit,
+                    "compromise_execution_status": (
+                        "no_compromise_proposed"
+                    ),
+                    "round2_compromise_execution_status": (
+                        "no_compromise_proposed"
+                    ),
+                }
+                if no_compromise_audit is not None
+                else {}
+            ),
             "status": status,
         }
 
@@ -785,12 +836,6 @@ def _collect_compromise_proposals(
                     }
                 )
                 continue
-            if (
-                value.get("action_type")
-                and not value.get("target_plan_id")
-                and recommended_candidate_id
-            ):
-                value["target_plan_id"] = recommended_candidate_id
             is_action = bool(value.get("action_type"))
             required = (
                 {"agent", "action_type", "reason"}
@@ -829,6 +874,89 @@ def _collect_compromise_proposals(
         if contributed:
             contributors.append(opinion)
     return directives, actions, rejected, contributors
+
+
+def _build_no_compromise_audit(
+    opinions: list[dict[str, Any]],
+    messages: list[AgentMessage],
+    *,
+    conflict_count: int,
+    response_count: int,
+    rejections: list[dict[str, Any]],
+    recommended_candidate_id: str | None,
+) -> dict[str, Any]:
+    """Close a genuine Round-2 no-op without claiming mechanism delivery."""
+
+    opinion_ids = [
+        str(opinion.get("opinion_id") or "") for opinion in opinions
+    ]
+    round_messages = {
+        round_id: [
+            message
+            for message in messages
+            if int(message.payload.round_id or 0) == round_id
+        ]
+        for round_id in (0, 1, 2)
+    }
+
+    def message_ids(round_id: int) -> list[str]:
+        return [message.message_id for message in round_messages[round_id]]
+
+    def source_opinion_ids(round_id: int) -> list[str]:
+        return [
+            str(message.payload.metadata.get("source_opinion_id") or "")
+            for message in round_messages[round_id]
+        ]
+
+    round0_sources = source_opinion_ids(0)
+    round1_sources = source_opinion_ids(1)
+    lifecycle_closed = bool(
+        recommended_candidate_id
+        and opinion_ids
+        and all(opinion_ids)
+        and len(opinion_ids) == len(set(opinion_ids))
+        and len(round_messages[0]) == len(opinion_ids)
+        and set(round0_sources) == set(opinion_ids)
+        and all(message_ids(0))
+        and conflict_count == response_count
+        and len(round_messages[1]) == 2 * conflict_count
+        and all(round1_sources)
+        and set(round1_sources).issubset(set(opinion_ids))
+        and all(message_ids(1))
+        and len(round_messages[2]) == 1
+        and all(message_ids(2))
+    )
+    return {
+        "status": "no_compromise_proposed",
+        "proposal_origin": "native_round2",
+        "lifecycle_closed": lifecycle_closed,
+        "reason": "no_valid_native_round2_compromise_guidance",
+        "eligible_opinion_count": len(opinion_ids),
+        "eligible_opinion_ids": opinion_ids,
+        "round0_message_ids": message_ids(0),
+        "round0_source_opinion_ids": round0_sources,
+        "round1_message_ids": message_ids(1),
+        "round1_source_opinion_ids": round1_sources,
+        "round2_message_ids": message_ids(2),
+        "conflict_count": conflict_count,
+        "response_count": response_count,
+        "proposal_collections_inspected": [
+            "metadata.optimization_directives",
+            "metadata.optimization_actions",
+            "metadata.optimization_action",
+        ],
+        "native_directive_count": 0,
+        "native_action_count": 0,
+        "native_proposal_count": 0,
+        "native_executable_proposal_count": 0,
+        "native_accepted_count": 0,
+        "native_consumed_count": 0,
+        "native_changed_count": 0,
+        "native_adopted_count": 0,
+        "rejection_count": len(rejections),
+        "rejections": to_jsonable(rejections),
+        "recommended_candidate_id": recommended_candidate_id,
+    }
 
 
 def _candidate_ranking(

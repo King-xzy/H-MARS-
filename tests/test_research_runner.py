@@ -22,13 +22,18 @@ from scripts.research.run_campaign import (
     ProductionCaseExecutor,
     UnsupportedTreatmentError,
     _apply_replanning_pairing_integrity,
+    _compromise_proposal_evidence,
     _dynamic_event_evidence,
     _load_persisted_replanning_baseline,
+    _mechanism_delivery_summary,
     _recover_persisted_replanning_baselines,
     _replanning_baseline_package,
     _replanning_baseline_reference_path,
     _replanning_baseline_registry_bindings,
     _validate_debate_treatment_contract,
+    _validate_advisor_proposal_lifecycle,
+    _validate_judge_execution_guidance_contract,
+    _validate_m1_direct_proposal_contract,
     _validate_optimization_treatment_contract,
     analysis_treatment_id,
     build_production_experiment_treatment,
@@ -41,6 +46,7 @@ from scripts.research.run_campaign import (
     _tracked_worktree_dirty,
 )
 from hmars.algorithms.game_scoring import GameScoringConfig
+from hmars.a2a.debate import A2ADebateCoordinator
 from hmars.core.plan_fingerprints import build_execution_fingerprint
 from hmars.monitoring.research_campaign import (
     CampaignIntegrityError,
@@ -416,6 +422,72 @@ def test_phase_presets_match_frozen_protocol() -> None:
     assert "M4@optimization_advisor" in PHASE_PRESETS["ablation"].treatments
 
 
+def test_mechanism_delivery_is_a_cohort_gate_not_a_per_case_requirement() -> None:
+    completed = [
+        {
+            "case_id": "safe-no-action",
+            "result_summary": {
+                "observed_debate_treatment_id": "G4",
+                "profile_id": "balanced",
+                "debate_mechanism_delivery": False,
+                "debate_mechanism_delivery_with_plan_change": False,
+                "debate_native_round2_no_compromise_audited": True,
+            },
+        },
+        {
+            "case_id": "stress-no-action",
+            "result_summary": {
+                "observed_debate_treatment_id": "G4",
+                "profile_id": "deadline_pressure",
+                "debate_mechanism_delivery": False,
+                "debate_mechanism_delivery_with_plan_change": False,
+                "debate_native_round2_no_compromise_audited": True,
+            },
+        },
+        {
+            "case_id": "stress-delivered",
+            "result_summary": {
+                "observed_debate_treatment_id": "G5",
+                "profile_id": "mixed_risk",
+                "debate_mechanism_delivery": True,
+                "debate_mechanism_delivery_with_plan_change": True,
+                "debate_native_round2_no_compromise_audited": False,
+            },
+        },
+    ]
+
+    summary = _mechanism_delivery_summary(completed)
+
+    assert summary["g4_g5_completed_case_count"] == 3
+    assert summary["stress_case_count"] == 2
+    assert summary["stress_no_compromise_case_count"] == 1
+    assert summary["stress_delivery_case_count"] == 1
+    assert summary["stress_plan_change_case_count"] == 1
+    assert summary["final_phase_gate_passed"] is True
+    assert summary["delivered_case_ids"] == ["stress-delivered"]
+
+
+def test_mechanism_delivery_gate_reports_all_zero_stress_cohort() -> None:
+    summary = _mechanism_delivery_summary(
+        [
+            {
+                "case_id": "stress-no-action",
+                "result_summary": {
+                    "observed_debate_treatment_id": "G4",
+                    "profile_id": "energy_pressure",
+                    "debate_mechanism_delivery": False,
+                    "debate_mechanism_delivery_with_plan_change": False,
+                    "debate_native_round2_no_compromise_audited": True,
+                },
+            }
+        ]
+    )
+
+    assert summary["final_phase_gate_evaluable"] is True
+    assert summary["final_phase_gate_passed"] is False
+    assert summary["mechanism_claim_status"] == "not_demonstrated"
+
+
 def test_m1_is_pure_dispatcher_and_disables_optimization_advisor() -> None:
     treatment = build_production_experiment_treatment(
         treatment_id="M1",
@@ -424,6 +496,271 @@ def test_m1_is_pure_dispatcher_and_disables_optimization_advisor() -> None:
 
     assert treatment.enabled_agent_roles == ("dispatcher",)
     assert treatment.optimization_advisor_enabled is False
+
+
+def test_formal_advisor_registry_is_cross_bound_to_trace() -> None:
+    proposal_id = (
+        "advisor::runhash::r001::optimization_directive::semantichash::01"
+    )
+    causal = {
+        "proposal_id": proposal_id,
+        "proposal_namespace": "optimization_advisor",
+        "advisor_proposal_kind": "optimization_directive",
+        "accepted": True,
+        "consumed": True,
+        "change_observed": True,
+        "adopted": True,
+        "causal_status": "adopted_with_observed_joint_change",
+    }
+    registry = [
+        {
+            "proposal_id": proposal_id,
+            "proposal_namespace": "optimization_advisor",
+            "advisor_proposal_kind": "optimization_directive",
+            "proposal_semantic_hash": "a" * 64,
+            "lifecycle_closed": True,
+            "lifecycle_status": "adopted_with_observed_joint_change",
+            "accepted": True,
+            "consumed": True,
+            "change_observed": True,
+            "adopted": True,
+        }
+    ]
+    failures: list[str] = []
+    _validate_advisor_proposal_lifecycle(
+        {"optimization_advisor_enabled": True},
+        {
+            "advisor_proposal_registry": registry,
+            "advisor_proposal_registry_status": "lifecycle_closed",
+            "advisor_proposal_registry_hash": hash_json(registry),
+            "rounds": [
+                {"round": 0},
+                {
+                    "round": 1,
+                    "legacy_agent_guidance_synthesis": (
+                        "disabled_by_experiment_treatment"
+                    ),
+                    "proposal_causality": [causal],
+                },
+            ],
+        },
+        failures,
+    )
+    assert failures == []
+
+
+def test_formal_advisor_registry_rejects_open_or_hidden_legacy_path() -> None:
+    proposal_id = (
+        "advisor::runhash::r001::optimization_directive::semantichash::01"
+    )
+    registry = [
+        {
+            "proposal_id": proposal_id,
+            "proposal_namespace": "optimization_advisor",
+            "advisor_proposal_kind": "optimization_directive",
+            "proposal_semantic_hash": "b" * 64,
+            "lifecycle_closed": False,
+            "lifecycle_status": "missing_causal_row",
+        }
+    ]
+    failures: list[str] = []
+    _validate_advisor_proposal_lifecycle(
+        {"optimization_advisor_enabled": True},
+        {
+            "advisor_proposal_registry": registry,
+            "advisor_proposal_registry_status": "lifecycle_incomplete",
+            "advisor_proposal_registry_hash": hash_json(registry),
+            "rounds": [
+                {
+                    "round": 1,
+                    "legacy_agent_guidance_synthesis": (
+                        "enabled_legacy_compatibility"
+                    ),
+                    "proposal_causality": [],
+                }
+            ],
+        },
+        failures,
+    )
+    assert any(
+        item.startswith(
+            "advisor_formal_legacy_agent_guidance_synthesis_not_disabled"
+        )
+        for item in failures
+    )
+    assert any(
+        item.startswith("advisor_proposal_registry_lifecycle_not_closed")
+        for item in failures
+    )
+    assert any(
+        item.startswith("advisor_registry_trace_id_mismatch")
+        for item in failures
+    )
+
+
+def test_formal_advisor_no_proposal_requires_explicit_explanation() -> None:
+    valid_failures: list[str] = []
+    _validate_advisor_proposal_lifecycle(
+        {"optimization_advisor_enabled": True},
+        {
+            "advisor_proposal_registry": [],
+            "advisor_proposal_registry_status": (
+                "no_explicit_advisor_proposals"
+            ),
+            "rounds": [
+                {
+                    "round": 1,
+                    "legacy_agent_guidance_synthesis": (
+                        "disabled_by_experiment_treatment"
+                    ),
+                }
+            ],
+        },
+        valid_failures,
+    )
+    assert valid_failures == []
+
+    missing_failures: list[str] = []
+    _validate_advisor_proposal_lifecycle(
+        {"optimization_advisor_enabled": True},
+        {"advisor_proposal_registry": [], "rounds": []},
+        missing_failures,
+    )
+    assert missing_failures == [
+        "advisor_no_proposal_evidence_missing_or_invalid:missing"
+    ]
+
+
+def test_m1_direct_proposal_contract_requires_closed_causal_lifecycle() -> None:
+    proposal_id = "m1_dispatcher_proposal"
+    workflow = {
+        "m1_direct_proposal_audit": {
+            "lifecycle_closed": True,
+            "proposal_registry": [{"proposal_id": proposal_id}],
+        }
+    }
+    trace = {
+        "rounds": [
+            {
+                "round": 1,
+                "proposal_causality": [
+                    {
+                        "proposal_id": proposal_id,
+                        "accepted": True,
+                        "consumed": True,
+                        "change_observed": True,
+                        "adopted": True,
+                        "causal_status": "adopted_with_observed_change",
+                    }
+                ],
+            }
+        ]
+    }
+    failures: list[str] = []
+
+    _validate_m1_direct_proposal_contract(workflow, trace, failures)
+
+    assert failures == []
+
+
+def test_m1_direct_proposal_contract_accepts_audited_no_action() -> None:
+    workflow = {
+        "a2a_opinions": [
+            {
+                "opinion_id": "dispatcher-run-healthy",
+                "agent_name": "DispatcherAgent",
+            }
+        ],
+        "m1_direct_proposal_audit": {
+            "status": "no_action_proposed",
+            "lifecycle_closed": True,
+            "proposal_registry": [],
+            "no_action_evidence": {
+                "source_agent": "DispatcherAgent",
+                "dispatcher_opinion_count": 1,
+                "dispatcher_opinion_ids": ["dispatcher-run-healthy"],
+                "guidance_collections_inspected": [
+                    "metadata.optimization_directives",
+                    "metadata.optimization_actions",
+                ],
+                "executable_proposal_count": 0,
+                "decision": "no_action_proposed",
+                "reason": (
+                    "dispatcher_returned_no_typed_executable_guidance"
+                ),
+            },
+        },
+    }
+    failures: list[str] = []
+
+    _validate_m1_direct_proposal_contract(
+        workflow,
+        {"rounds": []},
+        failures,
+    )
+
+    assert failures == []
+
+
+def test_m1_direct_proposal_contract_rejects_claimed_no_action_without_opinion() -> None:
+    workflow = {
+        "a2a_opinions": [],
+        "m1_direct_proposal_audit": {
+            "status": "no_action_proposed",
+            "lifecycle_closed": True,
+            "proposal_registry": [],
+            "no_action_evidence": {
+                "source_agent": "DispatcherAgent",
+                "dispatcher_opinion_count": 1,
+                "dispatcher_opinion_ids": ["dispatcher-not-observed"],
+                "guidance_collections_inspected": [
+                    "metadata.optimization_directives",
+                    "metadata.optimization_actions",
+                ],
+                "executable_proposal_count": 0,
+                "decision": "no_action_proposed",
+                "reason": (
+                    "dispatcher_returned_no_typed_executable_guidance"
+                ),
+            },
+        },
+    }
+    failures: list[str] = []
+
+    _validate_m1_direct_proposal_contract(
+        workflow,
+        {"rounds": []},
+        failures,
+    )
+
+    assert len(failures) == 1
+    assert failures[0].startswith("M1_no_action_evidence_incomplete:")
+    assert "observed_dispatcher_opinion" in failures[0]
+    assert "dispatcher_opinion_count" in failures[0]
+    assert "dispatcher_opinion_ids" in failures[0]
+
+
+def test_m1_direct_proposal_contract_rejects_missing_or_open_lifecycle() -> None:
+    failures: list[str] = []
+    _validate_m1_direct_proposal_contract({}, {"rounds": []}, failures)
+    assert failures == ["M1_direct_proposal_audit_missing"]
+
+    failures = []
+    _validate_m1_direct_proposal_contract(
+        {
+            "m1_direct_proposal_audit": {
+                "lifecycle_closed": False,
+                "proposal_registry": [{"proposal_id": "m1_open"}],
+            }
+        },
+        {"rounds": []},
+        failures,
+    )
+    assert "M1_dispatcher_proposal_lifecycle_not_closed" in failures
+    assert any(
+        item.startswith("M1_dispatcher_proposal_causality_incomplete")
+        for item in failures
+    )
 
 
 def test_component_ablations_have_unique_analysis_identity_and_g5_is_alias(
@@ -514,6 +851,7 @@ def test_registered_llm_identity_pairs_modes_without_reusing_run_records(
         ("G2", 1, "utility_aggregation_complete"),
         ("G3", 2, "challenge_response_complete"),
         ("G4", 3, "compromise_proposed_not_executed"),
+        ("G5", 3, "awaiting_judge_round_3"),
     ),
 )
 def test_debate_treatment_contract_accepts_only_declared_mechanism(
@@ -530,21 +868,343 @@ def test_debate_treatment_contract_accepts_only_declared_mechanism(
             "1": 0 if round_count < 2 else 4,
             "2": 0,
         },
-        "conflict_count": 2 if treatment_id in {"G3", "G4"} else 0,
-        "response_count": 2 if treatment_id in {"G3", "G4"} else 0,
+        "conflict_count": 2 if treatment_id in {"G3", "G4", "G5"} else 0,
+        "response_count": 2 if treatment_id in {"G3", "G4", "G5"} else 0,
         "compromise_generation_status": (
-            "proposed_not_executed" if treatment_id == "G4" else None
+            "proposed_not_executed"
+            if treatment_id in {"G4", "G5"}
+            else None
         ),
         "compromise_status": (
-            "executed_not_adopted" if treatment_id == "G4" else None
+            "executed_not_adopted"
+            if treatment_id in {"G4", "G5"}
+            else None
         ),
-        "judge_consumed_debate": False,
+        "judge_consumed_debate": treatment_id == "G5",
     }
+    if treatment_id == "G0":
+        debate.update(
+            {
+                "eligible_opinion_count": 6,
+                "messages": [],
+                "judge_consumption_enabled": False,
+                "deterministic_selection_enabled": False,
+                "selection_policy": "none",
+                "compromise_directives": [],
+                "compromise_actions": [],
+            }
+        )
+    if treatment_id in {"G4", "G5"}:
+        proposal_id = "native-round2-compromise"
+        debate.update(
+            {
+                "compromise_directives": [
+                    {
+                        "agent": "TrafficSafetyAgent",
+                        "proposal_id": proposal_id,
+                        "proposal_origin": "native_round2",
+                    }
+                ],
+                "compromise_actions": [],
+                "compromise_proposal_registry": [
+                    {
+                        "proposal_id": proposal_id,
+                        "proposal_kind": "parameter_directive",
+                        "proposal_origin": "native_round2",
+                    }
+                ],
+                "round2_compromise_proposal_registry": [
+                    {
+                        "proposal_id": proposal_id,
+                        "proposal_kind": "parameter_directive",
+                        "proposal_origin": "native_round2",
+                    }
+                ],
+            }
+        )
     failures: list[str] = []
 
     _validate_debate_treatment_contract(treatment_id, debate, failures)
 
     assert failures == []
+
+
+def test_g0_debate_contract_rejects_judge_only_or_hidden_messages() -> None:
+    debate = {
+        "status": "judge_resolved",
+        "pre_judge_status": "disabled_by_debate_treatment",
+        "round_count": 0,
+        "round_message_counts": {"0": 0, "1": 0, "2": 0},
+        "eligible_opinion_count": 0,
+        "messages": [{"from_agent": "TrafficSafetyAgent"}],
+        "judge_consumption_enabled": False,
+        "judge_consumed_debate": False,
+        "deterministic_selection_enabled": False,
+        "selection_policy": "none",
+        "compromise_directives": [],
+        "compromise_actions": [],
+    }
+    failures: list[str] = []
+
+    _validate_debate_treatment_contract("G0", debate, failures)
+
+    assert "G0_missing_independent_specialist_opinions" in failures
+    assert "G0_hidden_inter_agent_messages" in failures
+
+
+def test_g0_workflow_contract_binds_every_specialist_and_central_judge() -> None:
+    specialist_roles = (
+        "dispatcher",
+        "order_priority",
+        "robot_resource",
+        "traffic_safety",
+        "charging_resource",
+        "rule_rag",
+    )
+    candidates = [{"plan_id": "candidate-a"}, {"plan_id": "candidate-b"}]
+    opinions = [
+        {
+            "opinion_id": f"opinion-{role}",
+            "agent_name": f"{role}-agent",
+            "role": role,
+            "plan_id": "candidate-a",
+            "metadata": {"selected_plan_id": "candidate-a"},
+        }
+        for role in specialist_roles
+    ]
+    workflow = {
+        "initial_candidate_plans": candidates,
+        "a2a_opinions": [
+            *opinions,
+            {
+                "opinion_id": "judge-opinion",
+                "agent_name": "JudgeAgent",
+                "role": "judge",
+                "plan_id": "candidate-a",
+            },
+        ],
+        "judge_decision": {"selected_plan_id": "candidate-a"},
+    }
+    debate = {
+        "eligible_opinion_count": len(opinions),
+        "judge_selected_candidate_id": "candidate-a",
+        "judge_resolution_stage": "post_treatment_selection",
+        "judge_round": None,
+    }
+    configured = {
+        "enabled_agent_roles": [*specialist_roles, "judge", "report"]
+    }
+    failures: list[str] = []
+
+    campaign_runner._validate_g0_workflow_contract(
+        workflow,
+        debate,
+        configured,
+        failures,
+    )
+
+    assert failures == []
+
+
+def test_g4_debate_contract_rejects_post_judge_builder_as_round2() -> None:
+    proposal_id = "derived-post-judge"
+    debate = {
+        "status": "judge_resolved",
+        "pre_judge_status": "compromise_proposed_not_executed",
+        "round_count": 3,
+        "round_message_counts": {"0": 6, "1": 4, "2": 1},
+        "conflict_count": 2,
+        "response_count": 2,
+        "compromise_generation_status": "proposed_not_executed",
+        "compromise_status": "executed_adopted",
+        "judge_consumed_debate": False,
+        "compromise_directives": [],
+        "compromise_actions": [
+            {
+                "agent": "OrderPriorityAgent",
+                "proposal_id": proposal_id,
+                "action_type": "SWAP_TASK_ORDER",
+                "evidence": {
+                    "debate_provenance": {
+                        "materialization_stage": (
+                            "post_judge_candidate_bound_action_builder"
+                        )
+                    }
+                },
+            }
+        ],
+        "compromise_proposal_registry": [
+            {
+                "proposal_id": proposal_id,
+                "proposal_kind": "structural_action",
+                "proposal_origin": "post_judge_candidate_bound_builder",
+            }
+        ],
+        "derived_candidate_bound_proposal_registry": [
+            {
+                "proposal_id": proposal_id,
+                "proposal_kind": "structural_action",
+                "proposal_origin": "post_judge_candidate_bound_builder",
+            }
+        ],
+        "round2_compromise_proposal_registry": [],
+    }
+    failures: list[str] = []
+
+    _validate_debate_treatment_contract("G4", debate, failures)
+
+    assert "G4_missing_native_round2_compromise_proposals" in failures
+    assert (
+        "G4_post_judge_derived_proposal_cannot_satisfy_round2_contract"
+        in failures
+    )
+
+
+@pytest.mark.parametrize("treatment_id", ("G4", "G5"))
+def test_debate_contract_accepts_production_audited_no_compromise(
+    treatment_id: str,
+) -> None:
+    candidates = [
+        {
+            "plan_id": "balanced",
+            "metrics": {
+                "canonical_score": 0.9,
+                "hard_constraint_feasible": True,
+                "hard_violation_count": 0,
+            },
+        }
+    ]
+    opinions = [
+        {
+            "opinion_id": "dispatcher-balanced",
+            "agent_name": "DispatcherAgent",
+            "role": "dispatcher",
+            "plan_id": "balanced",
+            "position": "support",
+            "objective": "dispatch",
+            "reason": "The feasible candidate needs no typed adjustment.",
+            "confidence": 0.9,
+            "metadata": {
+                "optimization_directives": [],
+                "optimization_actions": [],
+            },
+        }
+    ]
+    debate = A2ADebateCoordinator().run(
+        candidates[0],
+        candidates,
+        opinions,
+        treatment_id=treatment_id,
+    )
+    debate["pre_judge_status"] = debate["status"]
+    debate["status"] = "judge_resolved"
+    debate["judge_consumed_debate"] = treatment_id == "G5"
+    failures: list[str] = []
+
+    _validate_debate_treatment_contract(treatment_id, debate, failures)
+    if treatment_id == "G4":
+        _validate_optimization_treatment_contract(
+            "G4",
+            debate,
+            {
+                "regeneration_integrity_failures": [],
+                "rounds": [
+                    {"round": 0, "adopted": False},
+                    # This unrelated QualityGate round must not be credited to
+                    # the empty native compromise registry.
+                    {"round": 1, "adopted": True},
+                ],
+            },
+            failures,
+        )
+
+    assert failures == []
+
+
+def test_g4_no_compromise_audit_tampering_fails_closed() -> None:
+    candidates = [
+        {
+            "plan_id": "balanced",
+            "metrics": {
+                "canonical_score": 0.9,
+                "hard_constraint_feasible": True,
+                "hard_violation_count": 0,
+            },
+        }
+    ]
+    opinions = [
+        {
+            "opinion_id": "dispatcher-balanced",
+            "agent_name": "DispatcherAgent",
+            "role": "dispatcher",
+            "plan_id": "balanced",
+            "position": "support",
+            "objective": "dispatch",
+            "reason": "No action.",
+            "confidence": 0.9,
+            "metadata": {},
+        }
+    ]
+    debate = A2ADebateCoordinator().run(
+        candidates[0], candidates, opinions, treatment_id="G4"
+    )
+    debate["pre_judge_status"] = debate["status"]
+    debate["status"] = "judge_resolved"
+    debate["judge_consumed_debate"] = False
+    debate["round2_no_compromise_audit"]["round0_message_ids"] = [
+        "forged-message"
+    ]
+    failures: list[str] = []
+
+    _validate_debate_treatment_contract("G4", debate, failures)
+
+    assert any(
+        item.startswith("G4_no_compromise_audit_incomplete:")
+        for item in failures
+    )
+    assert "G4_missing_native_round2_compromise_proposals" in failures
+
+
+def test_g5_contract_requires_judge_consumption_of_three_round_debate() -> None:
+    failures: list[str] = []
+    _validate_debate_treatment_contract(
+        "G5",
+        {
+            "status": "judge_resolved",
+            "pre_judge_status": "awaiting_judge_round_3",
+            "round_count": 3,
+            "round_message_counts": {"0": 6, "1": 4, "2": 1},
+            "conflict_count": 2,
+            "response_count": 2,
+            "judge_consumed_debate": False,
+            "compromise_generation_status": "proposed_not_executed",
+            "compromise_status": "executed_not_adopted",
+            "compromise_directives": [
+                {
+                    "agent": "TrafficSafetyAgent",
+                    "proposal_id": "native-g5",
+                    "proposal_origin": "native_round2",
+                }
+            ],
+            "compromise_proposal_registry": [
+                {
+                    "proposal_id": "native-g5",
+                    "proposal_kind": "parameter_directive",
+                    "proposal_origin": "native_round2",
+                }
+            ],
+            "round2_compromise_proposal_registry": [
+                {
+                    "proposal_id": "native-g5",
+                    "proposal_kind": "parameter_directive",
+                    "proposal_origin": "native_round2",
+                }
+            ],
+        },
+        failures,
+    )
+
+    assert failures == ["G5_judge_did_not_consume_debate"]
 
 
 def test_debate_treatment_contract_rejects_label_only_rounds() -> None:
@@ -704,6 +1364,538 @@ def test_g4_validator_rejection_is_a_valid_observed_outcome() -> None:
     assert failures == []
 
 
+def test_g4_native_proposal_rejected_during_target_reconciliation_is_complete() -> None:
+    proposal_id = "native-reconciliation-rejected"
+    proposal = {
+        "agent": "ChargingResourceAgent",
+        "proposal_id": proposal_id,
+        "proposal_origin": "native_round2",
+        "action_type": "INSERT_CHARGE",
+        "target_plan_id": "source-candidate",
+        "reason": "Candidate-specific charging proposal.",
+    }
+    registry_row = {
+        "proposal_id": proposal_id,
+        "proposal_kind": "structural_action",
+        "proposal_origin": "native_round2",
+    }
+    causal_row = {
+        "proposal_id": proposal_id,
+        "accepted": False,
+        "consumed": False,
+        "change_observed": False,
+        "adopted": False,
+        "causal_status": "rejected_by_target_reconciliation",
+    }
+    debate = {
+        "status": "judge_resolved",
+        "pre_judge_status": "compromise_proposed_not_executed",
+        "round_count": 3,
+        "round_message_counts": {"0": 6, "1": 4, "2": 1},
+        "conflict_count": 2,
+        "response_count": 2,
+        "compromise_generation_status": "proposed_not_executed",
+        "compromise_status": "rejected_before_execution",
+        "round2_compromise_execution_status": "rejected_before_execution",
+        "judge_consumed_debate": False,
+        # Reconciliation removed the proposal from executable collections, but
+        # the immutable Round2 declaration and lifecycle remain authoritative.
+        "compromise_directives": [],
+        "compromise_actions": [],
+        "compromise_proposal_registry": [],
+        "round2_compromise_proposals": [proposal],
+        "round2_compromise_proposal_registry": [registry_row],
+        "derived_candidate_bound_proposals": [],
+        "derived_candidate_bound_proposal_registry": [],
+        "compromise_proposal_causality": [causal_row],
+    }
+    failures: list[str] = []
+
+    _validate_debate_treatment_contract("G4", debate, failures)
+    _validate_optimization_treatment_contract(
+        "G4",
+        debate,
+        {
+            "executable_agent_guidance_present": False,
+            "completed_optimization_rounds": 0,
+            "regeneration_integrity_failures": [],
+            "rounds": [{"round": 0, "proposal_causality": [causal_row]}],
+        },
+        failures,
+    )
+
+    assert failures == []
+
+
+def test_compromise_causality_keeps_same_proposal_across_rounds() -> None:
+    proposal_id = "native-multi-round"
+    debate = {
+        "compromise_directives": [
+            {
+                "agent": "TrafficSafetyAgent",
+                "proposal_id": proposal_id,
+                "proposal_origin": "native_round2",
+            }
+        ],
+        "compromise_actions": [],
+        "compromise_proposal_registry": [
+            {
+                "proposal_id": proposal_id,
+                "proposal_kind": "parameter_directive",
+                "proposal_origin": "native_round2",
+            }
+        ],
+    }
+    causal = {
+        "proposal_id": proposal_id,
+        "accepted": True,
+        "consumed": True,
+        "change_observed": False,
+        "adopted": False,
+        "causal_status": "executed_no_observed_change",
+    }
+
+    evidence = _compromise_proposal_evidence(
+        debate,
+        {
+            "rounds": [
+                {
+                    "round": 1,
+                    "proposal_causality": [
+                        {**causal, "optimization_round": 1}
+                    ],
+                },
+                {"round": 2, "proposal_causality": [{**causal, "round": 2}]},
+            ]
+        },
+    )
+
+    assert len(evidence["matched_rows"]) == 2
+    assert evidence["matched_rows"][0]["optimization_round"] == 1
+    assert evidence["matched_rows"][1]["round"] == 2
+
+
+@pytest.mark.parametrize(
+    (
+        "adopted",
+        "adopted_plan_id",
+        "initial_fingerprint",
+        "final_fingerprint",
+        "expected_verified_count",
+    ),
+    [
+        # A changed candidate rejected by the quality gate is not a final
+        # mechanism effect.
+        (False, None, "1" * 64, "2" * 64, 0),
+        # Adoption without an executable fingerprint delta is likewise not a
+        # plan-change result.
+        (True, "final-plan", "3" * 64, "3" * 64, 0),
+        # Only an adopted row bound to the final plan and a verified execution
+        # fingerprint change can satisfy the formal mechanism gate.
+        (True, "final-plan", "4" * 64, "5" * 64, 1),
+    ],
+)
+def test_compromise_final_change_requires_adoption_and_final_fingerprint(
+    adopted: bool,
+    adopted_plan_id: str | None,
+    initial_fingerprint: str,
+    final_fingerprint: str,
+    expected_verified_count: int,
+) -> None:
+    proposal_id = "native-final-change-proof"
+    debate = {
+        "compromise_directives": [
+            {
+                "agent": "TrafficSafetyAgent",
+                "proposal_id": proposal_id,
+                "proposal_origin": "native_round2",
+            }
+        ],
+        "compromise_actions": [],
+        "compromise_proposal_registry": [
+            {
+                "proposal_id": proposal_id,
+                "proposal_kind": "parameter_directive",
+                "proposal_origin": "native_round2",
+            }
+        ],
+    }
+    causal = {
+        "proposal_id": proposal_id,
+        "accepted": True,
+        "consumed": True,
+        "change_observed": True,
+        "adopted": adopted,
+        "adopted_plan_id": adopted_plan_id,
+        "causal_status": (
+            "adopted_with_observed_joint_change"
+            if adopted
+            else "change_observed_not_adopted"
+        ),
+    }
+
+    evidence = _compromise_proposal_evidence(
+        debate,
+        {
+            "initial_plan_execution_fingerprint": initial_fingerprint,
+            "final_plan_execution_fingerprint": final_fingerprint,
+            "final_plan_id": "final-plan",
+            "rounds": [{"round": 1, "proposal_causality": [causal]}],
+        },
+    )
+
+    assert evidence["changed_count"] == 1
+    assert evidence["adopted_with_final_plan_change_count"] == (
+        expected_verified_count
+    )
+    assert evidence["final_plan_change_verified"] is (
+        initial_fingerprint != final_fingerprint
+    )
+
+
+def test_compromise_final_change_rejects_wrong_final_plan_binding() -> None:
+    proposal_id = "native-wrong-final-plan"
+    evidence = _compromise_proposal_evidence(
+        {
+            "compromise_directives": [
+                {
+                    "proposal_id": proposal_id,
+                    "proposal_origin": "native_round2",
+                }
+            ],
+            "compromise_actions": [],
+            "compromise_proposal_registry": [
+                {
+                    "proposal_id": proposal_id,
+                    "proposal_kind": "parameter_directive",
+                    "proposal_origin": "native_round2",
+                }
+            ],
+        },
+        {
+            "initial_plan_execution_fingerprint": "6" * 64,
+            "final_plan_execution_fingerprint": "7" * 64,
+            "final_plan_id": "final-plan",
+            "rounds": [
+                {
+                    "round": 1,
+                    "proposal_causality": [
+                        {
+                            "proposal_id": proposal_id,
+                            "accepted": True,
+                            "consumed": True,
+                            "change_observed": True,
+                            "adopted": True,
+                            "adopted_plan_id": "intermediate-plan",
+                            "causal_status": (
+                                "adopted_with_observed_joint_change"
+                            ),
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+
+    assert evidence["final_plan_change_verified"] is True
+    assert evidence["adopted_with_final_plan_change_count"] == 0
+
+
+def test_formal_zero_proposal_trace_preserves_current_plan() -> None:
+    trace = {
+        "experiment_treatment": {"treatment_id": "M1"},
+        "initial_plan_id": "judge-plan",
+        "final_plan_id": "judge-plan",
+        "initial_plan_execution_fingerprint": "8" * 64,
+        "final_plan_execution_fingerprint": "8" * 64,
+        "rounds": [
+            {"round": 0, "best_plan_id": "judge-plan"},
+            {
+                "round": 1,
+                "source_plan_id": "judge-plan",
+                "proposed_plan_id": "judge-plan",
+                "new_best_plan_id": "judge-plan",
+                "validated_executable_proposal_count": 0,
+                "regenerated_candidate_count": 0,
+                "regeneration_skipped_reason": (
+                    "no_validated_executable_proposals"
+                ),
+                "selection_locked_reason": (
+                    "formal_zero_proposal_preserve_current_plan"
+                ),
+                "adopted": False,
+            },
+        ],
+    }
+    failures: list[str] = []
+
+    campaign_runner._validate_formal_zero_proposal_contract(
+        trace,
+        failures,
+    )
+
+    assert failures == []
+
+
+def test_formal_zero_proposal_trace_fails_closed_on_hidden_selection() -> None:
+    trace = {
+        "experiment_treatment": {"treatment_id": "M1"},
+        "initial_plan_id": "judge-plan",
+        "final_plan_id": "preexisting-high-score-plan",
+        "initial_plan_execution_fingerprint": "9" * 64,
+        "final_plan_execution_fingerprint": "a" * 64,
+        "rounds": [
+            {
+                "round": 1,
+                "source_plan_id": "judge-plan",
+                "proposed_plan_id": "preexisting-high-score-plan",
+                "new_best_plan_id": "preexisting-high-score-plan",
+                "validated_executable_proposal_count": 0,
+                "regenerated_candidate_count": 0,
+                "regeneration_skipped_reason": (
+                    "no_validated_executable_proposals"
+                ),
+                "selection_locked_reason": None,
+                "adopted": True,
+            }
+        ],
+    }
+    failures: list[str] = []
+
+    campaign_runner._validate_formal_zero_proposal_contract(
+        trace,
+        failures,
+    )
+
+    assert "formal_zero_proposal_selection_not_locked:r1" in failures
+    assert "formal_zero_proposal_round_adopted:r1" in failures
+    assert "formal_zero_proposal_proposed_plan_changed:r1" in failures
+    assert "formal_zero_proposal_best_plan_changed:r1" in failures
+    assert "formal_all_zero_proposal_final_plan_changed" in failures
+    assert (
+        "formal_all_zero_proposal_execution_fingerprint_changed" in failures
+    )
+
+
+def test_duplicate_same_round_compromise_causality_fails_contract() -> None:
+    proposal_id = "duplicate-native-causal-row"
+    proposal = {
+        "agent": "TrafficSafetyAgent",
+        "proposal_id": proposal_id,
+        "proposal_origin": "native_round2",
+    }
+    row = {
+        "proposal_id": proposal_id,
+        "accepted": True,
+        "consumed": True,
+        "change_observed": False,
+        "adopted": False,
+        "causal_status": "executed_no_observed_change",
+    }
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "M4",
+        {
+            "compromise_directives": [proposal],
+            "compromise_actions": [],
+            "compromise_status": "executed_not_adopted",
+            "compromise_proposal_registry": [
+                {
+                    "proposal_id": proposal_id,
+                    "proposal_kind": "parameter_directive",
+                }
+            ],
+        },
+        {
+            "executable_agent_guidance_present": True,
+            "completed_optimization_rounds": 1,
+            "regeneration_integrity_failures": [],
+            "rounds": [
+                {
+                    "round": 1,
+                    "proposal_causality": [row, deepcopy(row)],
+                }
+            ],
+        },
+        failures,
+    )
+
+    assert "M4_duplicate_compromise_causal_rows" in failures
+
+
+def test_contradictory_same_round_compromise_causality_fails_contract() -> None:
+    proposal_id = "contradictory-native-causal-row"
+    proposal = {
+        "agent": "TrafficSafetyAgent",
+        "proposal_id": proposal_id,
+        "proposal_origin": "native_round2",
+    }
+    rejected = {
+        "proposal_id": proposal_id,
+        "accepted": False,
+        "consumed": False,
+        "change_observed": False,
+        "adopted": False,
+        "causal_status": "rejected_by_validator",
+    }
+    adopted = {
+        "proposal_id": proposal_id,
+        "accepted": True,
+        "consumed": True,
+        "change_observed": True,
+        "adopted": True,
+        "adopted_plan_id": "final-plan",
+        "causal_status": "adopted_with_observed_change",
+    }
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "M4",
+        {
+            "compromise_directives": [proposal],
+            "compromise_actions": [],
+            "compromise_status": "executed_adopted",
+            "compromise_proposal_registry": [
+                {
+                    "proposal_id": proposal_id,
+                    "proposal_kind": "parameter_directive",
+                }
+            ],
+        },
+        {
+            "executable_agent_guidance_present": True,
+            "completed_optimization_rounds": 1,
+            "regeneration_integrity_failures": [],
+            "initial_plan_execution_fingerprint": "b" * 64,
+            "final_plan_execution_fingerprint": "c" * 64,
+            "final_plan_id": "final-plan",
+            "rounds": [
+                {
+                    "round": 1,
+                    "proposal_causality": [rejected, adopted],
+                }
+            ],
+        },
+        failures,
+    )
+
+    assert "M4_contradictory_compromise_causal_rows" in failures
+
+
+def test_raw_duplicate_registry_and_declarations_fail_before_snapshot_merge() -> None:
+    proposal_id = "duplicate-before-merge"
+    proposal = {
+        "proposal_id": proposal_id,
+        "proposal_origin": "native_round2",
+    }
+    debate = {
+        "round2_compromise_proposal_registry": [
+            {**proposal, "proposal_kind": "parameter_directive"},
+            {**proposal, "proposal_kind": "parameter_directive"},
+        ],
+        "round2_compromise_proposals": [
+            {**proposal, "agent": "TrafficSafetyAgent"},
+            {**proposal, "agent": "TrafficSafetyAgent"},
+        ],
+        "compromise_proposal_registry": [],
+        "compromise_directives": [],
+        "compromise_actions": [],
+    }
+    evidence = _compromise_proposal_evidence(
+        debate,
+        {
+            "rounds": [
+                {
+                    "round": 0,
+                    "proposal_causality": [
+                        {
+                            "proposal_id": proposal_id,
+                            "accepted": False,
+                            "consumed": False,
+                            "change_observed": False,
+                            "adopted": False,
+                            "causal_status": "rejected_by_validator",
+                        }
+                    ],
+                }
+            ]
+        },
+        proposal_scope="native_round2",
+    )
+    failures: list[str] = []
+    campaign_runner._validate_compromise_proposal_contract(
+        "G4",
+        {"round2_compromise_execution_status": "rejected_before_execution"},
+        evidence,
+        failures,
+        proposals_required=True,
+        proposal_scope="native_round2",
+    )
+
+    assert evidence["raw_duplicate_registry_ids"] == [proposal_id]
+    assert evidence["raw_duplicate_proposal_ids"] == [proposal_id]
+    assert "G4_compromise_registry_ids_missing_or_duplicate" in failures
+    assert "G4_compromise_declaration_ids_missing_or_duplicate" in failures
+
+
+def test_judge_execution_guidance_contract_rejects_duplicate_or_open_ids() -> None:
+    workflow = {
+        "judge_decision": {
+            "execution_guidance_audit": {
+                "lifecycle_closed": False,
+                "proposal_registry": [
+                    {"proposal_id": "judge-shared"},
+                    {"proposal_id": "judge-shared"},
+                ],
+            }
+        }
+    }
+    failures: list[str] = []
+
+    _validate_judge_execution_guidance_contract(
+        workflow, {"rounds": []}, failures
+    )
+
+    assert "judge_proposal_ids_missing_or_duplicate" in failures
+    assert "judge_proposal_lifecycle_not_closed" in failures
+    assert any(
+        item.startswith("judge_proposal_causality_incomplete")
+        for item in failures
+    )
+
+
+def test_judge_terminal_target_rejection_does_not_require_loop_causality() -> None:
+    failures: list[str] = []
+    _validate_judge_execution_guidance_contract(
+        {
+            "judge_decision": {
+                "execution_guidance_audit": {
+                    "lifecycle_closed": True,
+                    "proposal_registry": [
+                        {
+                            "proposal_id": "judge-rejected-before-loop",
+                            "binding_status": (
+                                "rejected:target_candidate_mismatch"
+                            ),
+                            "rejected_reason": (
+                                "target_candidate_mismatch"
+                            ),
+                            "final_causal_status": (
+                                "rejected_target_reconciliation"
+                            ),
+                        }
+                    ],
+                }
+            }
+        },
+        {"rounds": []},
+        failures,
+    )
+
+    assert failures == []
+
+
 def test_m4_compromise_registry_requires_complete_causal_evidence() -> None:
     proposal_id = "cmp-m4"
     failures: list[str] = []
@@ -773,6 +1965,174 @@ def test_g4_consumed_compromise_contract_is_causally_complete() -> None:
                             "adopted": False,
                             "causal_status": "executed_no_observed_change",
                         }
+                    ],
+                },
+            ],
+        },
+        failures,
+    )
+
+    assert failures == []
+
+
+def test_g4_derived_builder_causality_cannot_replace_native_round2() -> None:
+    proposal_id = "derived-post-judge"
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "G4",
+        {
+            "compromise_directives": [],
+            "compromise_actions": [
+                {
+                    "agent": "OrderPriorityAgent",
+                    "proposal_id": proposal_id,
+                    "action_type": "SWAP_TASK_ORDER",
+                    "evidence": {
+                        "debate_provenance": {
+                            "materialization_stage": (
+                                "post_judge_candidate_bound_action_builder"
+                            )
+                        }
+                    },
+                }
+            ],
+            "compromise_status": "executed_adopted",
+            "round2_compromise_proposal_registry": [],
+            "derived_candidate_bound_proposal_registry": [
+                {
+                    "proposal_id": proposal_id,
+                    "proposal_kind": "structural_action",
+                    "proposal_origin": "post_judge_candidate_bound_builder",
+                }
+            ],
+            "compromise_proposal_registry": [
+                {
+                    "proposal_id": proposal_id,
+                    "proposal_kind": "structural_action",
+                    "proposal_origin": "post_judge_candidate_bound_builder",
+                }
+            ],
+        },
+        {
+            "executable_agent_guidance_present": True,
+            "completed_optimization_rounds": 1,
+            "regeneration_integrity_failures": [],
+            "rounds": [
+                {"round": 0, "adopted": False},
+                {
+                    "round": 1,
+                    "adopted": True,
+                    "proposal_causality": [
+                        {
+                            "proposal_id": proposal_id,
+                            "accepted": True,
+                            "consumed": True,
+                            "change_observed": True,
+                            "adopted": True,
+                            "causal_status": (
+                                "adopted_with_observed_direct_change"
+                            ),
+                        }
+                    ],
+                },
+            ],
+        },
+        failures,
+    )
+
+    assert "G4_missing_native_round2_compromise_proposals" in failures
+    assert not any(
+        item.startswith("G4_compromise_optimization_not_executed")
+        for item in failures
+    )
+
+
+def test_g4_native_and_derived_proposals_keep_independent_statuses() -> None:
+    native_id = "native-round2"
+    derived_id = "derived-post-judge"
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "G4",
+        {
+            "compromise_directives": [
+                {
+                    "agent": "TrafficSafetyAgent",
+                    "proposal_id": native_id,
+                    "proposal_origin": "native_round2",
+                }
+            ],
+            "compromise_actions": [
+                {
+                    "agent": "OrderPriorityAgent",
+                    "proposal_id": derived_id,
+                    "action_type": "SWAP_TASK_ORDER",
+                    "proposal_origin": "post_judge_candidate_bound_builder",
+                }
+            ],
+            # The execution aggregate reflects the derived proposal, while the
+            # native Round2 proposal was rejected by validation.
+            "compromise_status": "executed_adopted",
+            "round2_compromise_execution_status": (
+                "rejected_before_execution"
+            ),
+            "round2_compromise_proposal_registry": [
+                {
+                    "proposal_id": native_id,
+                    "proposal_kind": "parameter_directive",
+                    "proposal_origin": "native_round2",
+                }
+            ],
+            "derived_candidate_bound_proposal_registry": [
+                {
+                    "proposal_id": derived_id,
+                    "proposal_kind": "structural_action",
+                    "proposal_origin": "post_judge_candidate_bound_builder",
+                }
+            ],
+            "compromise_proposal_registry": [
+                {
+                    "proposal_id": native_id,
+                    "proposal_kind": "parameter_directive",
+                    "proposal_origin": "native_round2",
+                },
+                {
+                    "proposal_id": derived_id,
+                    "proposal_kind": "structural_action",
+                    "proposal_origin": "post_judge_candidate_bound_builder",
+                },
+            ],
+        },
+        {
+            "executable_agent_guidance_present": True,
+            "completed_optimization_rounds": 1,
+            "regeneration_integrity_failures": [],
+            "rounds": [
+                {"round": 0, "adopted": False},
+                {
+                    "round": 1,
+                    "adopted": True,
+                    "regenerated_candidate_count": 0,
+                    "proposal_causality": [
+                        {
+                            "proposal_id": native_id,
+                            "accepted": False,
+                            "consumed": False,
+                            "change_observed": False,
+                            "adopted": False,
+                            "causal_status": "rejected_by_validator",
+                        },
+                        {
+                            "proposal_id": derived_id,
+                            "accepted": True,
+                            "consumed": True,
+                            "change_observed": True,
+                            "adopted": True,
+                            "causal_status": (
+                                "adopted_with_observed_direct_change"
+                            ),
+                        },
                     ],
                 },
             ],
@@ -1697,6 +3057,102 @@ def _runner_plan(
     )["best_plan"]
     plan["plan_id"] = plan_id
     return plan
+
+
+def test_optimization_trace_is_cross_bound_to_actual_initial_and_final_plans(
+    tmp_path: Path,
+) -> None:
+    initial = _runner_plan(tmp_path, "judge-selected")
+    final = deepcopy(initial)
+    final["plan_id"] = "optimized-final"
+    initial_fingerprint = build_execution_fingerprint(initial)
+    final_fingerprint = build_execution_fingerprint(final)
+    workflow = {
+        "judge_selected_candidate_id": initial["plan_id"],
+        "initial_candidate_plans": [initial],
+    }
+    trace = {
+        "experiment_treatment": {"treatment_id": "M4"},
+        "initial_plan_id": initial["plan_id"],
+        "initial_plan_execution_fingerprint": initial_fingerprint,
+        "final_plan_id": final["plan_id"],
+        "final_plan_execution_fingerprint": final_fingerprint,
+    }
+    failures: list[str] = []
+
+    campaign_runner._validate_optimization_trace_plan_binding(
+        workflow,
+        trace,
+        planning_plan_id=final["plan_id"],
+        planning_plan_fingerprint=final_fingerprint,
+        failures=failures,
+    )
+
+    assert failures == []
+
+
+def test_stale_self_consistent_optimization_trace_cannot_claim_actual_plan(
+    tmp_path: Path,
+) -> None:
+    actual = _runner_plan(tmp_path, "actual-plan")
+    actual_fingerprint = build_execution_fingerprint(actual)
+    trace = {
+        "experiment_treatment": {"treatment_id": "M4"},
+        "initial_plan_id": actual["plan_id"],
+        "initial_plan_execution_fingerprint": actual_fingerprint,
+        "final_plan_id": "stale-trace-plan",
+        "final_plan_execution_fingerprint": "d" * 64,
+    }
+    failures: list[str] = []
+
+    campaign_runner._validate_optimization_trace_plan_binding(
+        {
+            "judge_selected_candidate_id": actual["plan_id"],
+            "initial_candidate_plans": [actual],
+        },
+        trace,
+        planning_plan_id=actual["plan_id"],
+        planning_plan_fingerprint=actual_fingerprint,
+        failures=failures,
+    )
+
+    assert "optimization_trace_final_plan_id_mismatch" in failures
+    assert "optimization_trace_final_fingerprint_mismatch" in failures
+
+
+def test_missing_or_mismatched_trace_treatment_fails_closed() -> None:
+    configured = {
+        "treatment_id": "M4",
+        "debate_treatment_id": "G5",
+        "max_optimization_rounds": 1,
+        "directive_execution_enabled": True,
+    }
+    missing_failures: list[str] = []
+    mismatch_failures: list[str] = []
+
+    campaign_runner._validate_optimization_trace_treatment_binding(
+        configured,
+        {
+            # A stale trace may otherwise remain internally self-consistent;
+            # deleting its treatment identity must never bypass validation.
+            "final_plan_id": "stale-plan",
+            "final_plan_execution_fingerprint": "e" * 64,
+        },
+        missing_failures,
+    )
+    campaign_runner._validate_optimization_trace_treatment_binding(
+        configured,
+        {
+            "experiment_treatment": {
+                **configured,
+                "directive_execution_enabled": False,
+            }
+        },
+        mismatch_failures,
+    )
+
+    assert missing_failures == ["optimization_trace_treatment_missing"]
+    assert mismatch_failures == ["optimization_trace_treatment_mismatch"]
 
 
 def test_replanning_policies_share_one_frozen_m4_mock_baseline(

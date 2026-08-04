@@ -14,11 +14,16 @@ from hmars.mcp_tools.tool_registry import ToolRegistry
 from hmars.orchestration.experiment_treatment import ExperimentTreatment
 from hmars.orchestration.graph_state import create_initial_state
 from hmars.orchestration.optimization_loop import (
+    _build_round_proposal_causality,
+    _filter_advice_guidance_for_treatment,
     _filter_opinions_for_treatment,
+    _merge_agent_guidance,
     _optimization_profile,
 )
 from hmars.orchestration.optimization_coordinator import (
+    _build_m1_direct_proposal_audit,
     _finalize_compromise_execution,
+    _prepare_optimization_opinions,
 )
 
 
@@ -62,6 +67,277 @@ def test_role_ablation_filters_opinions_before_optimization_input() -> None:
 
     assert [item["role"] for item in filtered] == ["charging_resource"]
     assert "traffic_safety" not in treatment.enabled_agent_roles
+
+
+def test_formal_treatment_does_not_synthesize_hidden_specialist_guidance() -> None:
+    merged = _merge_agent_guidance(
+        {
+            "directives": [],
+            "score_adjustments": [],
+            "optimization_directives": [],
+            "optimization_actions": [],
+        },
+        [
+            {
+                "agent_name": "RobotResourceAgent",
+                "objective": "robot_resource",
+                "position": "oppose",
+                "recommendation": "rebalance workload",
+                "metadata": {},
+            }
+        ],
+        synthesize_legacy=False,
+    )
+
+    assert merged["directives"] == []
+    assert merged["score_adjustments"] == []
+    assert merged["optimization_directives"] == []
+    assert (
+        merged["legacy_agent_guidance_synthesis"]
+        == "disabled_by_experiment_treatment"
+    )
+
+
+def test_formal_treatment_rejects_legacy_advisor_parameter_translation() -> None:
+    treatment = ExperimentTreatment.preset("M4")
+    filtered, rejected = _filter_advice_guidance_for_treatment(
+        {
+            "directives": [
+                {
+                    "action": "increase_traffic_safety_weight",
+                    "source_agent": "LLMOptimizationAdvisor",
+                    "strength": 0.1,
+                }
+            ],
+            "score_adjustments": [
+                {
+                    "objective": "traffic_safety",
+                    "delta": 0.1,
+                    "source_agent": "LLMOptimizationAdvisor",
+                }
+            ],
+            "optimization_directives": [],
+            "optimization_actions": [],
+        },
+        treatment,
+    )
+
+    assert filtered["directives"] == []
+    assert filtered["score_adjustments"] == []
+    assert (
+        filtered["formal_legacy_advisor_translation"]
+        == "disabled_by_experiment_treatment"
+    )
+    assert len(rejected["optimization_directives"]) == 2
+    assert {
+        item["rejected_reason"]
+        for item in rejected["optimization_directives"]
+    } == {
+        "legacy_advisor_translation_disabled_by_experiment_treatment"
+    }
+
+
+def test_advisor_cannot_restore_an_ablated_professional_domain() -> None:
+    treatment = ExperimentTreatment.preset(
+        "M4", ablate_roles=("traffic_safety",)
+    )
+    advice = {
+        "optimization_directives": [
+            {
+                "agent": "LLMOptimizationAdvisor",
+                "target": "traffic",
+                "parameter": "critical_conflict_threshold",
+                "operation": "decrease",
+                "value": 1,
+                "reason": "Advisor attempts to restore traffic control.",
+            }
+        ],
+        "optimization_actions": [],
+    }
+
+    filtered, rejected = _filter_advice_guidance_for_treatment(
+        advice, treatment
+    )
+
+    assert filtered["optimization_directives"] == []
+    assert rejected["optimization_directives"][0]["rejected_reason"] == (
+        "professional_domain_disabled_by_experiment_treatment"
+    )
+    assert rejected["optimization_directives"][0][
+        "professional_domain_role"
+    ] == "traffic_safety"
+
+
+def test_advisor_legacy_directive_cannot_bypass_professional_ablation() -> None:
+    treatment = ExperimentTreatment.preset(
+        "M4", ablate_roles=("traffic_safety",)
+    )
+
+    profile = _optimization_profile(
+        {
+            "directives": [
+                {
+                    "action": "increase_traffic_safety_weight",
+                    "reason": "Legacy traffic action must be isolated.",
+                    "source_agent": "LLMOptimizationAdvisor",
+                }
+            ]
+        },
+        {"observed_metrics": {"traffic_conflict_count": 4}},
+        1,
+        20,
+        "run-legacy-domain-ablation",
+        treatment,
+    )
+
+    assert profile["mapf_max_time"] == 200
+    assert profile["traffic_parameters"][
+        "critical_conflict_threshold"
+    ] == 3
+    rejection = next(
+        item
+        for item in profile["rejected_parameter_directives"]
+        if item.get("proposal_format") == "legacy_directive"
+    )
+    assert rejection["rejected_reason"] == (
+        "legacy_advisor_translation_disabled_by_experiment_treatment"
+    )
+    assert rejection["applicability_reason"] == (
+        "preregistered_typed_contract"
+    )
+
+
+def test_judge_cannot_restore_an_ablated_professional_domain_in_own_name() -> None:
+    treatment = ExperimentTreatment.preset(
+        "M4", ablate_roles=("traffic_safety",)
+    )
+    judge = {
+        "agent_name": "JudgeAgent",
+        "role": "judge",
+        "metadata": {
+            "optimization_directives": [
+                {
+                    "agent": "JudgeAgent",
+                    "target": "traffic",
+                    "parameter": "critical_conflict_threshold",
+                    "operation": "decrease",
+                    "value": 1,
+                    "reason": "Judge attempts a traffic-domain mutation.",
+                }
+            ],
+            "optimization_actions": [],
+        },
+    }
+
+    filtered = _filter_opinions_for_treatment([judge], treatment)
+
+    assert filtered[0]["metadata"]["optimization_directives"] == []
+    rejection = filtered[0]["metadata"][
+        "nested_guidance_execution_filter"
+    ]["rejected_proposals"][0]
+    assert rejection["reason"] == (
+        "professional_domain_disabled_by_experiment_treatment"
+    )
+    assert rejection["professional_domain_role"] == "traffic_safety"
+
+
+def test_m1_preserves_dispatcher_guidance_and_allows_generalist_domain_patch() -> None:
+    treatment = ExperimentTreatment.preset("M1")
+    opinion = {
+        "opinion_id": "dispatcher-m1-action",
+        "agent_name": "DispatcherAgent",
+        "role": "dispatcher",
+        "metadata": {
+            "optimization_directives": [
+                {
+                    "agent": "DispatcherAgent",
+                    "target": "traffic",
+                    "parameter": "critical_conflict_threshold",
+                    "operation": "decrease",
+                    "value": 1,
+                    "reason": "Single-agent traffic trade-off.",
+                }
+            ],
+            "optimization_actions": [],
+        },
+    }
+
+    prepared = _prepare_optimization_opinions([opinion], treatment)
+    filtered = _filter_opinions_for_treatment(prepared, treatment)
+
+    proposal_audit = _build_m1_direct_proposal_audit(prepared)
+    assert proposal_audit["status"] == "proposed_not_evaluated"
+    assert proposal_audit["lifecycle_closed"] is False
+    assert len(proposal_audit["proposal_registry"]) == 1
+
+    directive = filtered[0]["metadata"]["optimization_directives"][0]
+    assert directive["agent"] == "DispatcherAgent"
+    assert directive["target"] == "traffic"
+    assert directive["parameter"] == "critical_conflict_threshold"
+    assert directive["proposal_id"].startswith("m1_")
+    assert directive["evidence"]["proposal_origin"] == "m1_direct_agent"
+
+    profile = _optimization_profile(
+        {"optimization_directives": [directive]},
+        {"observed_metrics": {"traffic_conflict_count": 4}},
+        1,
+        20,
+        "run-m1-causal-contract",
+        treatment,
+    )
+    assert profile["accepted_parameter_directives"][0][
+        "proposal_id"
+    ] == directive["proposal_id"]
+    rows = _build_round_proposal_causality(
+        profile,
+        {"success": True, "summary": {"executed_stages": ["TRAFFIC"]}},
+        [],
+        round_number=1,
+        regenerated=True,
+        adopted=False,
+        proposed_plan_id="candidate-r1",
+        adopted_plan_id=None,
+    )
+    assert rows[0]["proposal_id"] == directive["proposal_id"]
+    assert rows[0]["consumed"] is True
+    assert rows[0]["proposal_origin"] == "m1_direct_agent"
+
+
+def test_m1_audit_distinguishes_valid_no_action_from_missing_dispatcher() -> None:
+    no_action = _build_m1_direct_proposal_audit(
+        [
+            {
+                "opinion_id": "dispatcher-run-healthy",
+                "agent_name": "DispatcherAgent",
+                "metadata": {
+                    "optimization_directives": [],
+                    "optimization_actions": [],
+                },
+            }
+        ]
+    )
+
+    assert no_action["status"] == "no_action_proposed"
+    assert no_action["lifecycle_closed"] is True
+    assert no_action["proposal_registry"] == []
+    assert no_action["no_action_evidence"] == {
+        "source_agent": "DispatcherAgent",
+        "dispatcher_opinion_count": 1,
+        "dispatcher_opinion_ids": ["dispatcher-run-healthy"],
+        "guidance_collections_inspected": [
+            "metadata.optimization_directives",
+            "metadata.optimization_actions",
+        ],
+        "executable_proposal_count": 0,
+        "decision": "no_action_proposed",
+        "reason": "dispatcher_returned_no_typed_executable_guidance",
+    }
+
+    missing = _build_m1_direct_proposal_audit([])
+    assert missing["status"] == "missing_dispatcher_opinion"
+    assert missing["lifecycle_closed"] is False
+    assert missing["no_action_evidence"]["dispatcher_opinion_count"] == 0
+    assert missing["rejections"][0]["reason"] == "dispatcher_opinion_missing"
 
 
 def test_role_ablation_filters_each_aggregated_compromise_proposal() -> None:
@@ -129,6 +405,40 @@ def test_role_ablation_filters_each_aggregated_compromise_proposal() -> None:
     ]
 
 
+def test_round2_source_role_cannot_mutate_an_ablated_foreign_domain() -> None:
+    treatment = ExperimentTreatment.preset(
+        "M4",
+        ablate_roles=("traffic_safety",),
+        debate_treatment_id="G4",
+    )
+    provenance = {
+        "source_agent_name": "ChargingResourceAgent",
+        "source_agent_role": "charging_resource",
+        "source_opinion_id": "charging-cross-domain",
+    }
+    compromise = {
+        "agent_name": "A2ADebateCoordinator",
+        "objective": "multi_agent_compromise",
+        "metadata": {
+            "optimization_directives": [
+                {
+                    "agent": "ChargingResourceAgent",
+                    "target": "traffic",
+                    "parameter": "critical_conflict_threshold",
+                    "operation": "decrease",
+                    "value": 1,
+                    "reason": "Cross-domain mutation must be isolated.",
+                    "debate_provenance": provenance,
+                    "evidence": {"debate_provenance": provenance},
+                }
+            ],
+            "optimization_actions": [],
+        },
+    }
+
+    assert _filter_opinions_for_treatment([compromise], treatment) == []
+
+
 def test_compromise_does_not_execute_when_directive_execution_is_disabled() -> None:
     treatment = ExperimentTreatment.preset("M4", debate_treatment_id="G3")
     provenance = {
@@ -156,6 +466,52 @@ def test_compromise_does_not_execute_when_directive_execution_is_disabled() -> N
 
     assert treatment.directive_execution_enabled is False
     assert _filter_opinions_for_treatment([compromise], treatment) == []
+
+
+def test_judge_envelope_cannot_restore_an_ablated_specialist_action() -> None:
+    treatment = ExperimentTreatment.preset(
+        "M4", ablate_roles=("order_priority",)
+    )
+    judge = {
+        "agent_name": "JudgeAgent",
+        "role": "judge",
+        "objective": "judge_decision",
+        "metadata": {
+            "optimization_directives": [],
+            "optimization_actions": [
+                {
+                    "agent": "OrderPriorityAgent",
+                    "action_type": "SWAP_TASK_ORDER",
+                    "target_plan_id": "p1",
+                    "task_id": "t1",
+                    "other_task_id": "t2",
+                    "robot_id": "r1",
+                    "reason": "Try a deadline repair.",
+                    "evidence": {
+                        "execution_provenance": {
+                            "source_agent_name": "JudgeAgent",
+                            "source_agent_role": "judge",
+                            "materialization_stage": (
+                                "post_judge_execution_binding"
+                            ),
+                        }
+                    },
+                }
+            ],
+        },
+    }
+
+    filtered = _filter_opinions_for_treatment([judge], treatment)
+
+    assert len(filtered) == 1
+    metadata = filtered[0]["metadata"]
+    assert metadata["optimization_actions"] == []
+    rejection = metadata["nested_guidance_execution_filter"][
+        "rejected_proposals"
+    ][0]
+    assert rejection["reason"] == (
+        "source_role_disabled_by_experiment_treatment"
+    )
 
 
 @pytest.mark.parametrize(
@@ -412,7 +768,7 @@ def test_g0_g4_are_real_cumulative_execution_ablations() -> None:
     assert g5.structural_actions_enabled is True
 
 
-def test_g4_compromise_generation_and_final_execution_states_are_distinct() -> None:
+def test_g4_empty_registry_cannot_claim_unrelated_adopted_round() -> None:
     debate = {
         "treatment_id": "G4",
         "compromise_status": "proposed_not_executed",
@@ -432,13 +788,17 @@ def test_g4_compromise_generation_and_final_execution_states_are_distinct() -> N
     )
 
     assert debate["compromise_generation_status"] == "proposed_not_executed"
-    assert debate["compromise_status"] == "executed_adopted"
-    assert debate["compromise_execution_status"] == "executed_adopted"
-    assert debate["compromise_adopted_rounds"] == [1]
-    assert debate["compromise_result_plan_id"] == "regenerated-plan"
+    assert debate["compromise_status"] == "no_compromise_proposed"
+    assert debate["compromise_execution_status"] == "no_compromise_proposed"
+    assert debate["round2_compromise_execution_status"] == (
+        "no_compromise_proposed"
+    )
+    assert debate["compromise_adopted_rounds"] == []
+    assert debate["compromise_execution_round_count"] == 0
+    assert debate["compromise_result_plan_id"] is None
 
 
-def test_g4_compromise_records_executed_not_adopted() -> None:
+def test_g4_empty_registry_cannot_claim_unrelated_evaluated_round() -> None:
     debate = {
         "treatment_id": "G4",
         "compromise_status": "proposed_not_executed",
@@ -458,9 +818,57 @@ def test_g4_compromise_records_executed_not_adopted() -> None:
     )
 
     assert debate["compromise_generation_status"] == "proposed_not_executed"
-    assert debate["compromise_status"] == "executed_not_adopted"
-    assert debate["compromise_execution_round_count"] == 1
+    assert debate["compromise_status"] == "no_compromise_proposed"
+    assert debate["compromise_execution_status"] == "no_compromise_proposed"
+    assert debate["compromise_execution_round_count"] == 0
     assert debate["compromise_result_plan_id"] is None
+
+
+def test_g5_derived_execution_does_not_relabel_native_round2_no_action() -> None:
+    derived_id = "post-judge-derived"
+    debate = {
+        "treatment_id": "G5",
+        "compromise_status": "no_compromise_proposed",
+        "round2_no_compromise_audit": {
+            "status": "no_compromise_proposed",
+            "lifecycle_closed": True,
+        },
+        "round2_compromise_proposal_registry": [],
+        "compromise_proposal_registry": [
+            {
+                "proposal_id": derived_id,
+                "proposal_origin": "post_judge_candidate_bound_builder",
+            }
+        ],
+    }
+
+    _finalize_compromise_execution(
+        debate,
+        {
+            "best_plan": {"plan_id": "derived-plan"},
+            "optimization_trace": {
+                "rounds": [
+                    {
+                        "round": 1,
+                        "proposal_causality": [
+                            {
+                                "proposal_id": derived_id,
+                                "accepted": True,
+                                "consumed": True,
+                                "change_observed": True,
+                                "adopted": True,
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+    )
+
+    assert debate["compromise_status"] == "executed_adopted"
+    assert debate["round2_compromise_execution_status"] == (
+        "no_compromise_proposed"
+    )
 
 
 def test_component_ablation_disables_advisor_and_validator_fail_closed() -> None:

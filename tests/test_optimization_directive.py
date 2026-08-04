@@ -70,7 +70,19 @@ def test_optimization_profile_routes_directives_to_algorithm_layers() -> None:
         ],
         "score_adjustments": [{"objective": "traffic_safety", "delta": 0.10, "reason": "risk"}],
     }
-    profile = _optimization_profile(advice, {"observed_metrics": {}}, 1, 20, "run-1")
+    profile = _optimization_profile(
+        advice,
+        {
+            "observed_metrics": {
+                "path_failed_count": 1,
+                "traffic_conflict_count": 2,
+                "energy_low_battery_robot_count": 1,
+            }
+        },
+        1,
+        20,
+        "run-1",
+    )
 
     assert profile["accepted_parameter_directives"]
     assert profile["mapf_max_time"] == 250
@@ -90,7 +102,13 @@ def test_global_workload_directive_reaches_mrta_profile() -> None:
         ]
     }
 
-    profile = _optimization_profile(advice, {"observed_metrics": {}}, 1, 20, "run-load")
+    profile = _optimization_profile(
+        advice,
+        {"observed_metrics": {"load_balance_score": 0.70}},
+        1,
+        20,
+        "run-load",
+    )
 
     assert profile["global_load_penalty"] == 0.035
     assert any(
@@ -122,7 +140,7 @@ def test_noop_typed_directive_does_not_mask_effective_legacy_patch() -> None:
 
     profile = _optimization_profile(
         advice,
-        {"observed_metrics": {}},
+        {"observed_metrics": {"load_balance_score": 0.70}},
         1,
         20,
         "run-noop-mask",

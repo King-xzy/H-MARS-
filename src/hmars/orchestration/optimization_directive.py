@@ -375,8 +375,18 @@ class ContextualParameterValidator:
             "target_plan_id": (target or {}).get("plan_id")
             or _target_plan_id(row, context),
             "target_strategy": strategy or None,
+            "requested_target_plan_id": _requested_target_plan_id(row),
+            "execution_target_plan_id": _authoritative_target_plan_id(
+                context
+            ),
             "expected_effect_supported": self._expected_effect_supported(
                 row, capability
+            ),
+            "evidence_metric_conflicts": _evidence_metric_conflicts(
+                row, context
+            ),
+            "metric_evidence_policy": (
+                "system_plan_and_quality_gate_metrics_are_authoritative"
             ),
             "applicability_reason": "runtime_context_verified",
         }
@@ -387,6 +397,23 @@ class ContextualParameterValidator:
         capability: ParameterCapability,
         context: dict[str, Any],
     ) -> str | None:
+        requested_target = _requested_target_plan_id(row)
+        execution_target = _authoritative_target_plan_id(context)
+        if (
+            requested_target
+            and execution_target
+            and requested_target != execution_target
+        ):
+            return (
+                "directive_target_plan_mismatch:"
+                f"{requested_target}->{execution_target}"
+            )
+        evidence_conflicts = _evidence_metric_conflicts(row, context)
+        if evidence_conflicts:
+            return (
+                "evidence_conflict_with_authoritative_metrics:"
+                + ",".join(evidence_conflicts)
+            )
         candidates = _context_candidates(context)
         target = _target_candidate(row, context)
         strategy = str((target or {}).get("strategy_name") or "")
@@ -408,9 +435,14 @@ class ContextualParameterValidator:
                 metrics,
                 ("path_failed_count", "terminal_egress_failed_count"),
             )
-            if observed and failure <= 0:
+            if not observed:
+                return "missing_authoritative_risk_metric:path_failure"
+            if failure <= 0:
                 return "risk_not_triggered:no_path_failure"
-        elif canonical == "traffic.critical_conflict_threshold":
+        elif canonical in {
+            "traffic.critical_conflict_threshold",
+            "traffic.manual_review_severity_threshold",
+        }:
             conflicts, observed = _observed_metric(
                 metrics,
                 (
@@ -419,9 +451,16 @@ class ContextualParameterValidator:
                     "traffic_edge_conflict_count",
                 ),
             )
-            if observed and conflicts <= 0:
+            if not observed:
+                return "missing_authoritative_risk_metric:traffic_conflict"
+            if conflicts <= 0:
                 return "risk_not_triggered:no_traffic_conflict"
-        elif canonical == "charging.reserve_battery":
+        elif canonical in {
+            "mrta.low_battery_threshold",
+            "charging.low_battery_threshold",
+            "charging.safe_battery_threshold",
+            "charging.reserve_battery",
+        }:
             if not row.get("expected_effect_supported", True):
                 return "capability_mismatch:validation_parameter_cannot_insert_charge"
             risk, observed = _observed_metric(
@@ -430,9 +469,12 @@ class ContextualParameterValidator:
                     "energy_infeasible_assignment_count",
                     "energy_critical_robot_count",
                     "energy_low_battery_robot_count",
+                    "energy_risk_score",
                 ),
             )
-            if observed and risk <= 0:
+            if not observed:
+                return "missing_authoritative_risk_metric:energy_risk"
+            if risk <= 0:
                 return "risk_not_triggered:no_energy_risk"
         elif canonical in {
             "mrta.global_load_penalty",
@@ -442,7 +484,9 @@ class ContextualParameterValidator:
                 metrics,
                 ("game_load_balance_score", "load_balance_score"),
             )
-            if observed and balance >= 0.98:
+            if not observed:
+                return "missing_authoritative_metric:load_balance"
+            if balance >= 0.98:
                 return "risk_not_triggered:load_balance_sufficient"
         return None
 
@@ -467,11 +511,30 @@ def _context_candidates(context: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _target_plan_id(row: dict[str, Any], context: dict[str, Any]) -> str:
-    evidence = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
+    return _authoritative_target_plan_id(context) or _requested_target_plan_id(
+        row
+    )
+
+
+def _authoritative_target_plan_id(context: dict[str, Any]) -> str:
     return str(
-        evidence.get("selected_plan_id")
+        context.get("current_plan_id")
         or context.get("target_plan_id")
-        or context.get("current_plan_id")
+        or ""
+    )
+
+
+def _requested_target_plan_id(row: dict[str, Any]) -> str:
+    evidence = (
+        row.get("evidence")
+        if isinstance(row.get("evidence"), dict)
+        else {}
+    )
+    return str(
+        row.get("requested_target_plan_id")
+        or evidence.get("selected_plan_id")
+        or evidence.get("target_plan_id")
+        or row.get("target_plan_id")
         or ""
     )
 
@@ -493,20 +556,52 @@ def _target_candidate(
 
 
 def _target_metrics(row: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    """Return only system-owned metrics used for applicability decisions.
+
+    Agent/LLM evidence is deliberately excluded.  It may explain a proposal,
+    but it cannot overwrite (or substitute for) measurements produced by the
+    planning pipeline and QualityGate.
+    """
+
     target = _target_candidate(row, context)
     metrics = (
         target.get("metrics", {})
         if isinstance(target, dict) and isinstance(target.get("metrics"), dict)
         else {}
     )
-    evidence = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
     observed = context.get("observed_metrics")
     merged: dict[str, Any] = {}
     if isinstance(observed, dict):
         merged.update(observed)
     merged.update(metrics)
-    merged.update(evidence)
     return merged
+
+
+def _evidence_metric_conflicts(
+    row: dict[str, Any], context: dict[str, Any]
+) -> list[str]:
+    """List self-reported values that contradict authoritative measurements."""
+
+    evidence = row.get("evidence")
+    if not isinstance(evidence, dict):
+        return []
+    authoritative = _target_metrics(row, context)
+    conflicts: list[str] = []
+    for key, value in evidence.items():
+        if key not in authoritative:
+            continue
+        if not _metric_values_equal(value, authoritative.get(key)):
+            conflicts.append(str(key))
+    return sorted(conflicts)
+
+
+def _metric_values_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    try:
+        return abs(float(left) - float(right)) <= 1e-9
+    except (TypeError, ValueError):
+        return left == right
 
 
 def _observed_metric(

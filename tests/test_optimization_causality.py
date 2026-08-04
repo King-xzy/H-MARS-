@@ -4,14 +4,28 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from hmars.agents.candidate_evaluation import (
+    evaluate_candidate_plans,
+)
 from hmars.orchestration.optimization_coordinator import (
     _bind_compromise_proposals,
     _finalize_compromise_execution,
+    _finalize_judge_execution_guidance_audit,
     _optimization_session_context,
+    _project_reconciled_child_causality_to_source_ids,
+    _materialize_candidate_bound_specialist_actions,
+    _reground_parameter_evidence,
+    _reconciled_judge_guidance,
+    _reconcile_compromise_execution_targets,
 )
+from hmars.orchestration.experiment_treatment import ExperimentTreatment
 from hmars.orchestration.optimization_loop import (
     _accepted_guidance_was_consumed,
+    _bind_advisor_proposals,
     _build_round_proposal_causality,
+    _finalize_advisor_proposal_registry,
+    _guidance_change_flags,
+    _optimization_profile,
     _summarize_regenerated_candidates,
     _version_regenerated_plans,
 )
@@ -76,12 +90,225 @@ def _debate() -> dict:
     }
 
 
+def test_advisor_ids_are_namespaced_semantic_and_ignore_upstream_ids() -> None:
+    advice = {
+        "advisor_source": "real_api",
+        "target_plan_id": "global_game_balanced",
+        "optimization_directives": [
+            {
+                "proposal_id": "untrusted-a",
+                "agent": "LLMOptimizationAdvisor",
+                "target": "mrta",
+                "parameter": "max_tasks_per_robot",
+                "operation": "increase",
+                "value": 1,
+                "reason": "Increase capacity.",
+            }
+        ],
+        "score_adjustments": [
+            {"proposal_id": "score-a", "objective": "deadline", "delta": 0.1}
+        ],
+        "directives": [
+            {"proposal_id": "legacy-a", "action": "increase_order_fulfillment_capacity"}
+        ],
+    }
+    repeated = deepcopy(advice)
+    repeated["optimization_directives"][0]["proposal_id"] = "untrusted-b"
+    repeated["score_adjustments"][0]["proposal_id"] = "score-b"
+    repeated["directives"][0]["proposal_id"] = "legacy-b"
+
+    first = _bind_advisor_proposals(
+        advice,
+        run_id="run-advisor-id",
+        round_number=1,
+        formal_treatment=True,
+    )
+    second = _bind_advisor_proposals(
+        repeated,
+        run_id="run-advisor-id",
+        round_number=1,
+        formal_treatment=True,
+    )
+
+    first_directive = first["optimization_directives"][0]
+    second_directive = second["optimization_directives"][0]
+    assert first_directive["proposal_id"] == second_directive["proposal_id"]
+    assert first_directive["proposal_id"].startswith("advisor::")
+    assert first_directive["upstream_proposal_id"] == "untrusted-a"
+    assert second_directive["upstream_proposal_id"] == "untrusted-b"
+    assert len(first_directive["proposal_semantic_hash"]) == 64
+    assert len(first["advisor_proposal_registry"]) == 1
+    assert len(first["advisor_compatibility_proposal_registry"]) == 2
+    changed = deepcopy(advice)
+    changed["optimization_directives"][0]["value"] = 2
+    changed_bound = _bind_advisor_proposals(
+        changed,
+        run_id="run-advisor-id",
+        round_number=1,
+        formal_treatment=True,
+    )
+    assert (
+        changed_bound["optimization_directives"][0]["proposal_id"]
+        != first_directive["proposal_id"]
+    )
+
+
+def test_advisor_id_survives_validator_causality_and_registry_lifecycle() -> None:
+    candidate = _candidate()
+    advice = _bind_advisor_proposals(
+        {
+            "advisor_source": "real_api",
+            "target_plan_id": candidate["plan_id"],
+            "optimization_directives": [
+                {
+                    "proposal_id": "ignore-me",
+                    "agent": "LLMOptimizationAdvisor",
+                    "target": "mrta",
+                    "parameter": "max_tasks_per_robot",
+                    "operation": "increase",
+                    "value": 1,
+                    "reason": "Increase capacity.",
+                }
+            ],
+            "score_adjustments": [],
+            "directives": [],
+        },
+        run_id="run-advisor-lifecycle",
+        round_number=1,
+        formal_treatment=False,
+    )
+    proposal_id = advice["optimization_directives"][0]["proposal_id"]
+    profile = _optimization_profile(
+        advice,
+        {"observed_metrics": {"completion_rate": 0.5}},
+        1,
+        4,
+        "run-advisor-lifecycle",
+        candidate_plans=[candidate],
+        current_plan=candidate,
+    )
+    assert profile["accepted_parameter_directives"][0]["proposal_id"] == proposal_id
+    causal = _build_round_proposal_causality(
+        profile,
+        {
+            "success": True,
+            "summary": {"executed_stages": ["MRTA", "MAPF", "SCORING"]},
+            "structural_action_report": {},
+        },
+        [
+            {
+                "regenerated_plan_id": "optimized",
+                "score_delta": 0.1,
+                "metric_deltas": {"completion_rate": 0.2},
+            }
+        ],
+        round_number=1,
+        regenerated=True,
+        adopted=True,
+        proposed_plan_id="optimized",
+        adopted_plan_id="optimized",
+    )
+    assert causal[0]["proposal_id"] == proposal_id
+    assert causal[0]["proposal_namespace"] == "optimization_advisor"
+    assert causal[0]["accepted"] is True
+    assert causal[0]["consumed"] is True
+    finalized = _finalize_advisor_proposal_registry(
+        advice["advisor_proposal_registry"], causal
+    )
+    assert finalized[0]["proposal_id"] == proposal_id
+    assert finalized[0]["lifecycle_closed"] is True
+    assert finalized[0]["adopted"] is True
+
+
+def test_nonformal_advisor_score_and_legacy_ids_reach_validator_rows() -> None:
+    candidate = _candidate()
+    advice = _bind_advisor_proposals(
+        {
+            "advisor_source": "algorithmic_advisor",
+            "target_plan_id": candidate["plan_id"],
+            "optimization_directives": [],
+            "score_adjustments": [
+                {
+                    "proposal_id": "untrusted-score",
+                    "objective": "deadline_satisfaction",
+                    "delta": 0.05,
+                    "reason": "Improve deadline preference.",
+                }
+            ],
+            "directives": [
+                {
+                    "proposal_id": "untrusted-legacy",
+                    "action": "rebalance_global_robot_workload",
+                    "reason": "Rebalance queues.",
+                }
+            ],
+        },
+        run_id="run-advisor-compat",
+        round_number=1,
+        formal_treatment=False,
+    )
+    expected_ids = {
+        advice["score_adjustments"][0]["proposal_id"],
+        advice["directives"][0]["proposal_id"],
+    }
+    profile = _optimization_profile(
+        advice,
+        {"observed_metrics": {"completion_rate": 0.5}},
+        1,
+        4,
+        "run-advisor-compat",
+        candidate_plans=[candidate],
+        current_plan=candidate,
+    )
+    validator_ids = {
+        str(row.get("proposal_id"))
+        for row in [
+            *profile["accepted_parameter_directives"],
+            *profile["rejected_parameter_directives"],
+        ]
+    }
+    assert expected_ids.issubset(validator_ids)
+
+
+def test_changed_by_flags_require_closed_changed_causal_lifecycle() -> None:
+    base = {
+        "proposal_id": "advisor::run::r001::optimization_directive::hash::01",
+        "proposal_origin": "optimization_advisor",
+        "llm_authored": True,
+        "source_agent_llm_source": "real_api",
+        "accepted": True,
+        "consumed": True,
+        "change_observed": True,
+        "adopted": True,
+    }
+    false_rows = [
+        {**base, "proposal_id": None},
+        {**base, "accepted": False},
+        {**base, "consumed": False},
+        {**base, "change_observed": False},
+        {**base, "adopted": False},
+    ]
+    assert _guidance_change_flags(false_rows) == {
+        "llm": False,
+        "algorithmic": False,
+        "agent": False,
+    }
+    assert _guidance_change_flags([base]) == {
+        "llm": True,
+        "algorithmic": False,
+        "agent": False,
+    }
+
+
 def test_compromise_proposal_ids_are_unique_stable_and_evidence_bound() -> None:
     first = _debate()
     repeated = _debate()
     repeated["compromise_directives"][0]["evidence"]["debate_provenance"][
         "source_opinion_id"
     ] = "different-volatile-opinion-id"
+    repeated["compromise_directives"][0]["evidence"][
+        "source_opinion_hash"
+    ] = "different-hash-caused-only-by-the-volatile-opinion-id"
 
     _bind_compromise_proposals(first)
     _bind_compromise_proposals(repeated)
@@ -98,6 +325,727 @@ def test_compromise_proposal_ids_are_unique_stable_and_evidence_bound() -> None:
     assert len(first_ids) == len(set(first_ids)) == 2
     assert first["compromise_directives"][0]["evidence"]["proposal_id"] == first_ids[0]
     assert first["compromise_actions"][0]["evidence"]["proposal_id"] == first_ids[1]
+    _bind_compromise_proposals(first)
+    assert [
+        item["proposal_id"]
+        for item in first["compromise_proposal_registry"]
+    ] == first_ids
+
+
+def test_proposal_identity_ignores_untrusted_upstream_ids_and_namespaces_origin() -> None:
+    round2 = _debate()
+    judge = deepcopy(round2)
+    for envelope in (round2, judge):
+        envelope["compromise_directives"][0]["proposal_id"] = "shared"
+        envelope["compromise_actions"][0]["proposal_id"] = "shared"
+
+    _bind_compromise_proposals(round2, default_origin="native_round2")
+    _bind_compromise_proposals(judge, default_origin="judge_decision")
+
+    round2_ids = [
+        item["proposal_id"]
+        for item in round2["compromise_proposal_registry"]
+    ]
+    judge_ids = [
+        item["proposal_id"] for item in judge["compromise_proposal_registry"]
+    ]
+    assert len(set(round2_ids)) == 2
+    assert len(set(judge_ids)) == 2
+    assert set(round2_ids).isdisjoint(judge_ids)
+    assert all(item != "shared" for item in [*round2_ids, *judge_ids])
+    assert all(
+        proposal["evidence"]["upstream_proposal_id"] == "shared"
+        for envelope in (round2, judge)
+        for key in ("compromise_directives", "compromise_actions")
+        for proposal in envelope[key]
+    )
+
+
+def test_g4_disables_post_judge_candidate_bound_builder() -> None:
+    state = {
+        "metadata": {
+            "experiment_treatment": ExperimentTreatment.preset(
+                "M4", debate_treatment_id="G4"
+            ).model_dump(mode="json")
+        }
+    }
+    debate = {
+        "compromise_directives": [],
+        "compromise_actions": [
+            {
+                "agent": "OrderPriorityAgent",
+                "action_type": "SWAP_TASK_ORDER",
+                "evidence": {"proposal_origin": "native_round2"},
+            },
+            {
+                "agent": "RobotResourceAgent",
+                "action_type": "REASSIGN_TASK",
+                "evidence": {
+                    "proposal_origin": (
+                        "post_judge_candidate_bound_builder"
+                    )
+                },
+            },
+        ],
+    }
+
+    _materialize_candidate_bound_specialist_actions(
+        state,
+        debate,
+        tool_chain_runner=None,
+    )
+
+    assert debate["candidate_bound_actions"] == []
+    assert len(debate["compromise_actions"]) == 1
+    assert debate["compromise_actions"][0]["evidence"][
+        "proposal_origin"
+    ] == "native_round2"
+    assert debate["g4_stale_candidate_bound_action_cleanup"][
+        "removed_count"
+    ] == 1
+    assert debate["candidate_bound_action_status"] == (
+        "disabled_to_preserve_native_round2_treatment"
+    )
+
+
+def test_insert_charge_is_rebuilt_from_source_opinion_judge_candidate_evidence() -> None:
+    source_action = {
+        "agent": "ChargingResourceAgent",
+        "action_type": "INSERT_CHARGE",
+        "target_plan_id": "auction",
+        "task_id": "auction-task",
+        "robot_id": "robot-auction",
+        "charging_position": {"x": 2, "y": 1},
+        "target_battery": 90.0,
+        "reason": "Source-candidate energy risk.",
+        "evidence": {
+            "selected_plan_id": "auction",
+            "debate_provenance": {
+                "source_agent_name": "ChargingResourceAgent",
+                "source_agent_role": "charging_resource",
+                "source_opinion_id": "charge-opinion",
+            },
+        },
+    }
+    debate = {
+        "treatment_id": "G5",
+        "plan_version": "candidate:v0",
+        "recommended_candidate_id": "judge-plan",
+        "compromise_status": "proposed_not_executed",
+        "compromise_directives": [],
+        "compromise_actions": [source_action],
+        "compromise_rejections": [],
+    }
+    opinions = [
+        {
+            "opinion_id": "charge-opinion",
+            "agent_name": "ChargingResourceAgent",
+            "plan_id": "auction",
+            "metadata": {
+                "selected_plan_id": "auction",
+                "candidate_evaluations": [
+                    {
+                        "plan_id": "judge-plan",
+                        "evidence": {
+                            "energy_risk_score": 0.42,
+                            "energy_action_candidate": {
+                                "task_id": "judge-task",
+                                "robot_id": "robot-judge",
+                                "charging_position": {"x": 8, "y": 3},
+                                "target_battery": 88.0,
+                                "risk_level": "low_battery",
+                            },
+                        },
+                    }
+                ],
+            },
+        }
+    ]
+    candidates = [
+        {
+            "plan_id": "auction",
+            "assignments": [
+                {"task_id": "auction-task", "robot_id": "robot-auction"}
+            ],
+        },
+        {
+            "plan_id": "judge-plan",
+            "assignments": [
+                {"task_id": "judge-task", "robot_id": "robot-judge"}
+            ],
+        },
+    ]
+
+    _reconcile_compromise_execution_targets(
+        debate,
+        judge_selected_candidate_id="judge-plan",
+        opinions=opinions,
+        candidate_plans=candidates,
+    )
+    _bind_compromise_proposals(debate)
+
+    action = debate["compromise_actions"][0]
+    assert action["target_plan_id"] == "judge-plan"
+    assert action["task_id"] == "judge-task"
+    assert action["robot_id"] == "robot-judge"
+    assert action["charging_position"] == {"x": 8, "y": 3}
+    assert action["source_target_plan_id"] == "auction"
+    assert action["execution_target_plan_id"] == "judge-plan"
+    assert action["binding_basis"] == (
+        "judge_candidate_evaluation.energy_action_candidate"
+    )
+    assert action["binding_status"] == "reconstructed"
+    registry = debate["compromise_proposal_registry"][0]
+    assert registry["source_target_plan_id"] == "auction"
+    assert registry["execution_target_plan_id"] == "judge-plan"
+    assert registry["binding_status"] == "reconstructed"
+    assert action["evidence"]["proposal_id"] == registry["proposal_id"]
+
+
+def test_insert_charge_binding_fails_closed_without_judge_candidate_evidence() -> None:
+    debate = {
+        "compromise_directives": [],
+        "compromise_actions": [
+            {
+                "agent": "ChargingResourceAgent",
+                "action_type": "INSERT_CHARGE",
+                "target_plan_id": "auction",
+                "task_id": "auction-task",
+                "robot_id": "robot-auction",
+                "charging_position": {"x": 2, "y": 1},
+                "target_battery": 90.0,
+                "reason": "Source-candidate energy risk.",
+                "evidence": {
+                    "selected_plan_id": "auction",
+                    "debate_provenance": {
+                        "source_agent_name": "ChargingResourceAgent",
+                        "source_opinion_id": "charge-opinion",
+                    },
+                },
+            }
+        ],
+        "compromise_rejections": [],
+    }
+    opinions = [
+        {
+            "opinion_id": "charge-opinion",
+            "agent_name": "ChargingResourceAgent",
+            "metadata": {
+                "selected_plan_id": "auction",
+                "candidate_evaluations": [
+                    {"plan_id": "judge-plan", "evidence": {}}
+                ],
+            },
+        }
+    ]
+
+    _reconcile_compromise_execution_targets(
+        debate,
+        judge_selected_candidate_id="judge-plan",
+        opinions=opinions,
+        candidate_plans=[
+            {
+                "plan_id": "judge-plan",
+                "assignments": [
+                    {"task_id": "judge-task", "robot_id": "robot-judge"}
+                ],
+            }
+        ],
+    )
+
+    assert debate["compromise_actions"] == []
+    assert debate["binding_status"] == "no_executable_compromise_after_binding"
+    rejection = debate["compromise_rejections"][0]
+    assert rejection["reason"] == (
+        "judge_candidate_energy_action_candidate_missing"
+    )
+    assert rejection["source_target_plan_id"] == "auction"
+    assert rejection["execution_target_plan_id"] == "judge-plan"
+    assert rejection["binding_status"].startswith("rejected:")
+
+
+def test_non_reconstructable_structural_action_is_not_retargeted_by_id_only() -> None:
+    debate = {
+        "compromise_directives": [],
+        "compromise_actions": [
+            {
+                "agent": "RobotResourceAgent",
+                "action_type": "SET_MAPF_PRIORITY",
+                "target_plan_id": "source-plan",
+                "robot_id": "robot-1",
+                "priority": 5,
+                "reason": "Candidate-specific bottleneck.",
+                "evidence": {"selected_plan_id": "source-plan"},
+            }
+        ],
+    }
+
+    _reconcile_compromise_execution_targets(
+        debate,
+        judge_selected_candidate_id="judge-plan",
+        opinions=[],
+        candidate_plans=[
+            {
+                "plan_id": "judge-plan",
+                "assignments": [{"task_id": "task-1", "robot_id": "robot-1"}],
+            }
+        ],
+    )
+
+    assert debate["compromise_actions"] == []
+    assert debate["compromise_rejections"][0]["reason"] == (
+        "candidate_specific_action_cannot_be_retargeted_without_candidate_evidence"
+    )
+
+
+def test_matching_source_action_is_explicitly_bound_not_left_as_wildcard() -> None:
+    debate = {
+        "compromise_directives": [],
+        "compromise_actions": [
+            {
+                "agent": "OrderPriorityAgent",
+                "action_type": "SWAP_TASK_ORDER",
+                "task_id": "task-1",
+                "other_task_id": "task-2",
+                "robot_id": "robot-1",
+                "reason": "Repair a deadline inversion on the selected plan.",
+                "evidence": {
+                    "selected_plan_id": "judge-plan",
+                    "debate_provenance": {
+                        "source_agent_name": "OrderPriorityAgent",
+                        "source_opinion_id": "order-opinion",
+                    },
+                },
+            }
+        ],
+    }
+
+    _reconcile_compromise_execution_targets(
+        debate,
+        judge_selected_candidate_id="judge-plan",
+        opinions=[
+            {
+                "opinion_id": "order-opinion",
+                "agent_name": "OrderPriorityAgent",
+                "plan_id": "judge-plan",
+                "metadata": {"selected_plan_id": "judge-plan"},
+            }
+        ],
+        candidate_plans=[
+            {
+                "plan_id": "judge-plan",
+                "assignments": [
+                    {"task_id": "task-1", "robot_id": "robot-1"},
+                    {"task_id": "task-2", "robot_id": "robot-1"},
+                ],
+            }
+        ],
+    )
+
+    assert debate["compromise_rejections"] == []
+    action = debate["compromise_actions"][0]
+    assert action["target_plan_id"] == "judge-plan"
+    assert action["source_target_plan_id"] == "judge-plan"
+    assert action["execution_target_plan_id"] == "judge-plan"
+
+
+def test_candidate_bound_specialist_actions_enter_compromise_before_registry() -> None:
+    class CachedPlanningRunner:
+        def cache_snapshot(self) -> dict:
+            return {
+                "state": {
+                    "robots": [
+                        {
+                            "robot_id": "r1",
+                            "position": {"x": 0, "y": 0},
+                            "battery": 90,
+                            "max_payload": 20,
+                            "status": "idle",
+                        },
+                        {
+                            "robot_id": "r2",
+                            "position": {"x": 5, "y": 0},
+                            "battery": 90,
+                            "max_payload": 20,
+                            "status": "idle",
+                        },
+                    ]
+                }
+            }
+
+    tasks = [
+        {
+            "task_id": "t1",
+            "order_id": "o1",
+            "pickup_location": {"x": 1, "y": 0},
+            "delivery_location": {"x": 2, "y": 0},
+            "required_payload": 1,
+            "priority": 2,
+            "deadline": 100,
+        },
+        {
+            "task_id": "t2",
+            "order_id": "o2",
+            "pickup_location": {"x": 1, "y": 0},
+            "delivery_location": {"x": 2, "y": 0},
+            "required_payload": 1,
+            "priority": 8,
+            "deadline": 8,
+        },
+        {
+            "task_id": "t3",
+            "order_id": "o3",
+            "pickup_location": {"x": 1, "y": 0},
+            "delivery_location": {"x": 2, "y": 0},
+            "required_payload": 1,
+            "priority": 3,
+            "deadline": 100,
+        },
+    ]
+    plan = {
+        "plan_id": "judge-plan",
+        "strategy_name": "ortools_cp_sat",
+        "assignments": [
+            {
+                "task_id": task["task_id"],
+                "order_id": task["order_id"],
+                "robot_id": "r1",
+                "planned_start_time": index * 10,
+                "planned_end_time": index * 10 + 10,
+                "status": "assigned",
+            }
+            for index, task in enumerate(tasks)
+        ],
+        "robot_schedules": [
+            {"robot_id": "r1", "task_sequence": ["t1", "t2", "t3"]},
+            {"robot_id": "r2", "task_sequence": []},
+        ],
+        "metrics": {
+            "hard_constraint_feasible": True,
+            "hard_violation_count": 0,
+            "canonical_score": 0.8,
+            "game_total_score": 0.8,
+            "deadline_satisfaction_score": 0.5,
+            "game_deadline_satisfaction_score": 0.5,
+            "load_balance_score": 0.6,
+            "game_load_balance_score": 0.6,
+            "assigned_task_count": 3,
+            "unassigned_task_count": 0,
+            "robot_count": 2,
+            "active_robot_count": 1,
+            "assignment_distribution": {"r1": 3, "r2": 0},
+        },
+    }
+    deadline_evaluation = evaluate_candidate_plans([plan], "deadline")[0]
+    load_evaluation = evaluate_candidate_plans([plan], "load_balance")[0]
+    state = {
+        "judge_selected_candidate_id": "judge-plan",
+        "judge_decision": {"selected_plan_id": "judge-plan"},
+        "candidate_plans": [plan],
+        "tasks": tasks,
+        "a2a_opinions": [
+            {
+                "opinion_id": "order-opinion",
+                "agent_name": "OrderPriorityAgent",
+                "plan_id": "order-local-plan",
+                "position": "support",
+                "confidence": 0.8,
+                "metadata": {
+                    "selected_plan_id": "order-local-plan",
+                    "llm_source": "real_api",
+                    "candidate_evaluations": [deadline_evaluation],
+                },
+            },
+            {
+                "opinion_id": "robot-opinion",
+                "agent_name": "RobotResourceAgent",
+                "plan_id": "load-local-plan",
+                "position": "suggest",
+                "confidence": 0.8,
+                "metadata": {
+                    "selected_plan_id": "load-local-plan",
+                    "llm_source": "real_api",
+                    "candidate_evaluations": [load_evaluation],
+                },
+            },
+        ],
+        "metadata": {"experiment_treatment": "M4"},
+    }
+    debate = {"compromise_actions": [], "compromise_directives": []}
+
+    _materialize_candidate_bound_specialist_actions(
+        state,
+        debate,
+        tool_chain_runner=CachedPlanningRunner(),
+    )
+    _reconcile_compromise_execution_targets(
+        debate,
+        judge_selected_candidate_id="judge-plan",
+        opinions=state["a2a_opinions"],
+        candidate_plans=[plan],
+    )
+    _bind_compromise_proposals(debate)
+
+    assert debate["candidate_bound_action_status"] == (
+        "proposed_for_full_validation"
+    ), debate
+    assert debate["compromise_status"] == "proposed_not_executed"
+    assert {item["action_type"] for item in debate["compromise_actions"]} == {
+        "SWAP_TASK_ORDER",
+        "REASSIGN_TASK",
+    }
+    assert all(
+        item["target_plan_id"] == "judge-plan"
+        for item in debate["compromise_actions"]
+    )
+    assert all(
+        item["evidence"]["debate_provenance"]["source_agent_role"]
+        in {"order_priority", "robot_resource"}
+        for item in debate["compromise_actions"]
+    )
+    assert len(debate["compromise_proposal_registry"]) == 2
+
+
+def test_judge_structural_guidance_cannot_bypass_guarded_candidate_binding() -> None:
+    decision = {
+        "llm_selected_plan_id": "unsafe",
+        "selected_plan_id": "safe",
+        "decision_source": "real_api",
+        "candidate_evaluations": [
+            {"plan_id": "unsafe", "evidence": {}},
+            {"plan_id": "safe", "evidence": {}},
+        ],
+        "optimization_actions": [
+            {
+                "agent": "JudgeAgent",
+                "action_type": "SET_MAPF_PRIORITY",
+                "target_plan_id": "unsafe",
+                "robot_id": "robot-1",
+                "priority": 5,
+                "reason": "Prefer the requested robot.",
+                "evidence": {"selected_plan_id": "unsafe"},
+            }
+        ],
+    }
+    candidates = [
+        {
+            "plan_id": plan_id,
+            "assignments": [
+                {"task_id": "task-1", "robot_id": "robot-1"}
+            ],
+            "robot_schedules": [{"robot_id": "robot-1"}],
+        }
+        for plan_id in ("unsafe", "safe")
+    ]
+
+    directives, actions, audit = _reconciled_judge_guidance(
+        decision,
+        judge_selected_candidate_id="safe",
+        opinions=[],
+        candidate_plans=candidates,
+    )
+
+    assert directives == []
+    assert actions == []
+    assert audit["status"] == "no_executable_compromise_after_binding"
+    assert audit["rejections"][0]["reason"] == (
+        "candidate_specific_action_cannot_be_retargeted_without_candidate_evidence"
+    )
+    assert audit["proposal_registry"][0]["final_causal_status"] == (
+        "rejected_target_reconciliation"
+    )
+
+
+def test_judge_guidance_bound_to_guarded_candidate_remains_executable() -> None:
+    decision = {
+        "llm_selected_plan_id": "safe",
+        "selected_plan_id": "safe",
+        "decision_source": "real_api",
+        "candidate_evaluations": [{"plan_id": "safe", "evidence": {}}],
+        "optimization_actions": [
+            {
+                "agent": "JudgeAgent",
+                "action_type": "SET_MAPF_PRIORITY",
+                "target_plan_id": "safe",
+                "robot_id": "robot-1",
+                "priority": 5,
+                "reason": "Prefer the evidenced robot.",
+                "evidence": {"selected_plan_id": "safe"},
+            }
+        ],
+    }
+    _, actions, audit = _reconciled_judge_guidance(
+        decision,
+        judge_selected_candidate_id="safe",
+        opinions=[],
+        candidate_plans=[
+            {
+                "plan_id": "safe",
+                "assignments": [
+                    {"task_id": "task-1", "robot_id": "robot-1"}
+                ],
+                "robot_schedules": [{"robot_id": "robot-1"}],
+            }
+        ],
+    )
+
+    assert actions[0]["target_plan_id"] == "safe"
+    assert actions[0]["evidence"]["proposal_origin"] == "judge_decision"
+    assert actions[0]["evidence"]["llm_authored"] is True
+    assert audit["status"] == "bound_to_judge_candidate"
+
+
+def test_judge_guidance_audit_lifecycle_closes_against_trace() -> None:
+    audit = {
+        "status": "bound_to_judge_candidate",
+        "proposal_registry": [
+            {
+                "proposal_id": "judge-proposal-1",
+                "binding_status": "bound",
+                "accepted": False,
+                "consumed": False,
+                "changed": False,
+                "adopted": False,
+                "final_causal_status": "proposed_not_evaluated",
+            }
+        ],
+        "rejections": [],
+    }
+    trace = {
+        "rounds": [
+            {
+                "round": 1,
+                "proposal_causality": [
+                    {
+                        "proposal_id": "judge-proposal-1",
+                        "accepted": True,
+                        "consumed": True,
+                        "change_observed": True,
+                        "adopted": True,
+                        "causal_status": "adopted_with_observed_change",
+                    }
+                ],
+            }
+        ]
+    }
+
+    finalized = _finalize_judge_execution_guidance_audit(audit, trace)
+
+    assert finalized["lifecycle_closed"] is True
+    assert finalized["status"] == "executed_adopted"
+    row = finalized["proposal_registry"][0]
+    assert row["accepted"] is True
+    assert row["consumed"] is True
+    assert row["changed"] is True
+    assert row["adopted"] is True
+    assert row["final_causal_status"] == (
+        "adopted_with_observed_joint_change"
+    )
+    assert finalized["proposal_causality"][0]["round"] == 1
+
+
+def test_judge_guidance_audit_without_trace_remains_explicitly_open() -> None:
+    audit = {
+        "status": "bound_to_judge_candidate",
+        "proposal_registry": [
+            {
+                "proposal_id": "judge-proposal-unreceived",
+                "binding_status": "bound",
+                "final_causal_status": "proposed_not_evaluated",
+            }
+        ],
+        "rejections": [],
+    }
+
+    finalized = _finalize_judge_execution_guidance_audit(
+        audit, {"rounds": []}
+    )
+
+    assert finalized["lifecycle_closed"] is False
+    assert finalized["status"] == (
+        "incomplete_not_received_by_optimization_loop"
+    )
+    assert finalized["proposal_registry"][0]["lifecycle_closed"] is False
+    assert finalized["proposal_registry"][0]["final_causal_status"] == (
+        "not_received_by_optimization_loop"
+    )
+
+
+def test_parameter_reground_preserves_authorship_and_execution_provenance() -> None:
+    proposal = {
+        "agent": "JudgeAgent",
+        "target": "traffic",
+        "parameter": "critical_conflict_threshold",
+        "operation": "decrease",
+        "value": 1,
+        "reason": "Candidate-bound traffic control.",
+        "evidence": {
+            "execution_provenance": {
+                "source_agent_name": "JudgeAgent",
+                "source_agent_role": "judge",
+                "materialization_stage": "post_judge_execution_binding",
+            },
+            "proposal_origin": "judge_decision",
+            "authorship": "judge_execution_guidance",
+            "llm_authored": True,
+            "source_agent_llm_source": "real_api",
+        },
+    }
+
+    rebuilt = _reground_parameter_evidence(
+        proposal,
+        target_evaluation={
+            "plan_id": "guarded",
+            "evidence": {"traffic_conflict_count": 2},
+        },
+        execution_target_plan_id="guarded",
+    )
+
+    evidence = rebuilt["evidence"]
+    assert evidence["selected_plan_id"] == "guarded"
+    assert evidence["traffic_conflict_count"] == 2
+    assert evidence["proposal_origin"] == "judge_decision"
+    assert evidence["authorship"] == "judge_execution_guidance"
+    assert evidence["llm_authored"] is True
+    assert evidence["source_agent_llm_source"] == "real_api"
+    assert evidence["execution_provenance"]["source_agent_role"] == "judge"
+
+
+def test_reconstructed_child_outcome_is_projected_to_round2_source_id() -> None:
+    debate = {
+        "compromise_proposal_registry": [
+            {
+                "proposal_id": "child",
+                "parent_proposal_id": "source",
+                "proposal_origin": "native_round2",
+            }
+        ]
+    }
+    trace = {
+        "rounds": [
+            {
+                "round": 1,
+                "proposal_causality": [
+                    {
+                        "proposal_id": "child",
+                        "accepted": True,
+                        "consumed": True,
+                        "change_observed": True,
+                        "adopted": True,
+                        "causal_status": "adopted_with_observed_change",
+                    }
+                ],
+            }
+        ]
+    }
+
+    _project_reconciled_child_causality_to_source_ids(debate, trace)
+
+    rows = trace["rounds"][0]["proposal_causality"]
+    source = next(item for item in rows if item["proposal_id"] == "source")
+    assert source["execution_child_proposal_id"] == "child"
+    assert source["accepted"] is True
+    assert source["adopted"] is True
 
 
 def test_round_causality_separates_validation_consumption_change_and_adoption() -> None:
@@ -169,7 +1117,11 @@ def test_structural_proposal_records_direct_executor_change() -> None:
             "success": True,
             "structural_action_report": {
                 "accepted": [
-                    {**action, "applied_plan_id": "global_game_balanced"}
+                    {
+                        **action,
+                        "applied_plan_id": "global_game_balanced",
+                        "individual_plan_change_observed": True,
+                    }
                 ],
                 "rejected": [],
                 "changed_plan_ids": ["global_game_balanced"],
@@ -187,8 +1139,11 @@ def test_structural_proposal_records_direct_executor_change() -> None:
     assert rows[0]["accepted"] is True
     assert rows[0]["consumed"] is True
     assert rows[0]["changed"] is True
-    assert rows[0]["change_attribution"] == "direct_structural_change"
-    assert rows[0]["individual_causal_effect_proven"] is True
+    assert rows[0]["change_attribution"] == (
+        "direct_sequential_structural_change"
+    )
+    assert rows[0]["individual_causal_effect_proven"] is False
+    assert rows[0]["individual_plan_change_proven"] is True
     assert rows[0]["adopted"] is True
 
 

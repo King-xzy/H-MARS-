@@ -20,7 +20,11 @@ class OrderPriorityAgent(BaseAgent):
         super().__init__("OrderPriorityAgent", AgentRole.ORDER_PRIORITY, llm_service, message_bus)
 
     def build_opinion(self, state):
-        evaluations = evaluate_candidate_plans(state.get("candidate_plans", []), "deadline")
+        evaluations = evaluate_candidate_plans(
+            state.get("candidate_plans", []),
+            "deadline",
+            tasks=state.get("tasks", []),
+        )
         best_plan = SchedulePlan(**selected_candidate(state, evaluations))
         tasks = [Task(**item) for item in state.get("tasks", [])]
         opinion = self.opinion_builder.build_order_priority_opinion(best_plan, tasks)

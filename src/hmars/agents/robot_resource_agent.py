@@ -13,7 +13,11 @@ class RobotResourceAgent(BaseAgent):
         super().__init__("RobotResourceAgent", AgentRole.ROBOT_RESOURCE, llm_service, message_bus)
 
     def build_opinion(self, state):
-        evaluations = evaluate_candidate_plans(state.get("candidate_plans", []), "load_balance")
+        evaluations = evaluate_candidate_plans(
+            state.get("candidate_plans", []),
+            "load_balance",
+            tasks=state.get("tasks", []),
+        )
         best_plan = SchedulePlan(**selected_candidate(state, evaluations))
         opinion = self.opinion_builder.build_robot_resource_opinion(best_plan)
         assignment_distribution = {}

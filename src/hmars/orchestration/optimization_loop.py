@@ -12,6 +12,7 @@ from typing import Any
 from hmars.algorithms.game_scoring import GameScoringConfig
 from hmars.core.config import load_yaml_file
 from hmars.core.output_paths import resolve_output_path
+from hmars.core.plan_fingerprints import build_execution_fingerprint
 from hmars.llm import AgentLLMService
 from hmars.mcp_tools.tool_chain import ToolChainRunner
 from hmars.orchestration.experiment_treatment import (
@@ -113,6 +114,9 @@ class OptimizationLoop:
         latest_advice = _empty_advice(current_best)
         advice_history: list[dict[str, Any]] = []
         score_adjustments: list[dict[str, Any]] = []
+        advisor_proposal_registry: list[dict[str, Any]] = []
+        advisor_compatibility_proposal_registry: list[dict[str, Any]] = []
+        advisor_invocation_count = 0
         stagnant_rounds = 0
         stopped_reason = "quality_gate_not_triggered"
         initial_score = _base_score(current_best)
@@ -153,10 +157,25 @@ class OptimizationLoop:
                         final_candidates,
                         effective_opinions,
                     )
+                    advisor_invocation_count += 1
                 else:
                     latest_advice = _empty_advice(final_best)
                     latest_advice["advisor_source"] = "disabled_by_experiment_treatment"
-                latest_advice = _merge_agent_guidance(latest_advice, effective_opinions)
+                latest_advice = _bind_advisor_proposals(
+                    latest_advice,
+                    run_id=run_id,
+                    round_number=round_number,
+                    formal_treatment=treatment is not None,
+                )
+                latest_advice = _merge_agent_guidance(
+                    latest_advice,
+                    effective_opinions,
+                    # A preregistered treatment may execute only the explicit,
+                    # provenance-bound proposals declared by that treatment.
+                    # The historical heuristic synthesis is retained solely
+                    # for non-experimental backwards compatibility.
+                    synthesize_legacy=treatment is None,
+                )
                 advice_history.append({"round": round_number, **deepcopy(latest_advice)})
                 profile = _optimization_profile(
                     latest_advice,
@@ -168,14 +187,23 @@ class OptimizationLoop:
                     candidate_plans=final_candidates,
                     current_plan=final_best,
                 )
+                validated_executable_proposal_count = len(
+                    profile.get("accepted_parameter_directives", [])
+                ) + len(profile.get("structural_actions", []))
                 generated_result: dict[str, Any] = {}
                 regenerated = False
                 regeneration_integrity_failures: list[str] = []
                 optimization_scope = OptimizationScope.from_profile(profile)
                 cache_snapshot = self.tool_chain_runner.cache_snapshot() if self.tool_chain_runner is not None else {}
+                regeneration_skipped_reason = None
+                selection_locked_reason = None
                 if (
                     self.tool_chain_runner is not None
                     and (treatment is None or treatment.regeneration_enabled)
+                    and (
+                        treatment is None
+                        or validated_executable_proposal_count > 0
+                    )
                 ):
                     generated_result = self.tool_chain_runner.run_incremental_scheduling_chain(
                         optimization_profile=profile,
@@ -207,8 +235,30 @@ class OptimizationLoop:
                                 generated_by_agent_directives=guidance_consumed,
                             )
                             regenerated = True
+                elif (
+                    treatment is not None
+                    and validated_executable_proposal_count <= 0
+                ):
+                    regeneration_skipped_reason = (
+                        "no_validated_executable_proposals"
+                    )
+                    selection_locked_reason = (
+                        "formal_zero_proposal_preserve_current_plan"
+                    )
 
-                if treatment is not None and treatment.freeze_evaluation_weights:
+                formal_zero_proposal = bool(
+                    treatment is not None
+                    and validated_executable_proposal_count <= 0
+                )
+                if formal_zero_proposal:
+                    # A formal experimental round with no validated proposal
+                    # is a registered no-op.  Re-ranking the pre-existing
+                    # candidate pool here would silently change the Judge/current
+                    # plan without an intervention and contaminate every
+                    # treatment-effect claim.
+                    ranked_candidates = deepcopy(final_candidates)
+                    round_adjustments = []
+                elif treatment is not None and treatment.freeze_evaluation_weights:
                     ranked_candidates = deepcopy(final_candidates)
                     round_adjustments = []
                 else:
@@ -217,17 +267,36 @@ class OptimizationLoop:
                         latest_advice,
                     )
                 score_adjustments.extend({"round": round_number, **item} for item in round_adjustments)
-                proposed_best = _select_best_candidate(ranked_candidates, final_best)
+                proposed_best = (
+                    deepcopy(final_best)
+                    if formal_zero_proposal
+                    else _select_best_candidate(ranked_candidates, final_best)
+                )
                 regenerated_candidate_summary = _summarize_regenerated_candidates(
                     previous_candidates,
                     ranked_candidates,
                 )
-                proposed_gate = self.quality_gate.evaluate(
-                    proposed_best,
-                    ranked_candidates,
-                    generated_result.get("game_scoring_summary", game_summary or {}),
+                proposed_gate = (
+                    deepcopy(current_gate)
+                    if formal_zero_proposal
+                    else self.quality_gate.evaluate(
+                        proposed_best,
+                        ranked_candidates,
+                        generated_result.get(
+                            "game_scoring_summary", game_summary or {}
+                        ),
+                    )
                 )
-                adopted = _is_quality_improvement(current_gate, proposed_gate, final_best, proposed_best, self.config)
+                adopted = bool(
+                    not formal_zero_proposal
+                    and _is_quality_improvement(
+                        current_gate,
+                        proposed_gate,
+                        final_best,
+                        proposed_best,
+                        self.config,
+                    )
+                )
                 previous_score = _base_score(final_best)
                 if adopted:
                     final_best = proposed_best
@@ -252,13 +321,51 @@ class OptimizationLoop:
                         final_best.get("plan_id") if adopted else None
                     ),
                 )
+                round_advisor_registry = _finalize_advisor_proposal_registry(
+                    latest_advice.get("advisor_proposal_registry", []),
+                    proposal_causality,
+                )
+                round_compatibility_registry = (
+                    _finalize_advisor_proposal_registry(
+                        latest_advice.get(
+                            "advisor_compatibility_proposal_registry", []
+                        ),
+                        proposal_causality,
+                    )
+                )
+                latest_advice["advisor_proposal_registry"] = deepcopy(
+                    round_advisor_registry
+                )
+                latest_advice["advisor_compatibility_proposal_registry"] = (
+                    deepcopy(round_compatibility_registry)
+                )
+                advice_history[-1]["advisor_proposal_registry"] = deepcopy(
+                    round_advisor_registry
+                )
+                advice_history[-1][
+                    "advisor_compatibility_proposal_registry"
+                ] = deepcopy(round_compatibility_registry)
+                advisor_proposal_registry.extend(round_advisor_registry)
+                advisor_compatibility_proposal_registry.extend(
+                    round_compatibility_registry
+                )
                 rounds.append(
                     {
                         "round": round_number,
                         "stage": "multi_agent_llm_guided_regeneration" if regenerated else "bounded_rerank_fallback",
                         "advisor_source": latest_advice.get("advisor_source"),
+                        "legacy_agent_guidance_synthesis": latest_advice.get(
+                            "legacy_agent_guidance_synthesis"
+                        ),
+                        "advisor_proposal_registry": round_advisor_registry,
+                        "advisor_compatibility_proposal_registry": (
+                            round_compatibility_registry
+                        ),
                         "directives": latest_advice.get("directives", []),
                         "translated_parameters": profile.get("translated_parameters", []),
+                        "formal_parameter_baseline_policy": profile.get(
+                            "formal_parameter_baseline_policy"
+                        ),
                         "accepted_parameter_directives": profile.get("accepted_parameter_directives", []),
                         "rejected_parameter_directives": profile.get("rejected_parameter_directives", []),
                         "accepted_structural_actions": profile.get("structural_actions", []),
@@ -272,6 +379,13 @@ class OptimizationLoop:
                         "candidate_count": len(ranked_candidates),
                         "regenerated_candidate_count": len(ranked_candidates) if regenerated else 0,
                         "regeneration_integrity_failures": regeneration_integrity_failures,
+                        "validated_executable_proposal_count": (
+                            validated_executable_proposal_count
+                        ),
+                        "regeneration_skipped_reason": (
+                            regeneration_skipped_reason
+                        ),
+                        "selection_locked_reason": selection_locked_reason,
                         "reranked_candidate_count": len(ranked_candidates),
                         "proposed_plan_id": proposed_best.get("plan_id"),
                         "proposed_rerank_winner_id": proposed_best.get("plan_id"),
@@ -305,24 +419,24 @@ class OptimizationLoop:
         final_gate = current_gate
         final_score = _base_score(final_best)
         improvement = round(final_score - initial_score, 4)
-        real_advice_applied = any(
-            item.get("advisor_source") == "real_api" and round_item.get("adopted")
-            for item, round_item in zip(advice_history, rounds[1:])
-        )
-        algorithmic_advice_applied = any(
-            item.get("advisor_source") != "real_api" and round_item.get("adopted")
-            for item, round_item in zip(advice_history, rounds[1:])
-        )
-        agent_guidance_applied = any(
-            round_item.get("adopted")
-            and bool(
-                round_item.get("accepted_parameter_directives")
-                or round_item.get("accepted_structural_actions")
-            )
+        causal_rows = [
+            item
             for round_item in rounds[1:]
-        )
+            for item in round_item.get("proposal_causality", [])
+            if isinstance(item, dict)
+        ]
+        guidance_change_flags = _guidance_change_flags(causal_rows)
+        real_advice_applied = guidance_change_flags["llm"]
+        algorithmic_advice_applied = guidance_change_flags["algorithmic"]
+        agent_guidance_applied = guidance_change_flags["agent"]
         latest_advice["advice_history"] = advice_history
         latest_advice["agent_guidance"] = _agent_guidance_summary(effective_opinions)
+
+        advisor_registry_status = _advisor_registry_status(
+            treatment=treatment,
+            advisor_invocation_count=advisor_invocation_count,
+            registry=advisor_proposal_registry,
+        )
 
         trace = {
             "run_id": run_id,
@@ -340,9 +454,23 @@ class OptimizationLoop:
                 for item in round_item.get("proposal_causality", [])
                 if isinstance(item, dict)
             ],
+            "advisor_proposal_registry": advisor_proposal_registry,
+            "advisor_compatibility_proposal_registry": (
+                advisor_compatibility_proposal_registry
+            ),
+            "advisor_proposal_registry_status": advisor_registry_status,
+            "advisor_proposal_registry_hash": _stable_digest(
+                advisor_proposal_registry
+            ),
             "initial_plan_id": current_best.get("plan_id"),
+            "initial_plan_execution_fingerprint": (
+                build_execution_fingerprint(current_best)
+            ),
             "initial_quality_level": initial_gate.get("quality_level"),
             "final_plan_id": final_best.get("plan_id"),
+            "final_plan_execution_fingerprint": (
+                build_execution_fingerprint(final_best)
+            ),
             "final_quality_level": final_gate.get("quality_level"),
             "changed_by_llm_guidance": real_advice_applied,
             "changed_by_algorithmic_guidance": algorithmic_advice_applied,
@@ -403,7 +531,12 @@ class OptimizationLoop:
         return str(path)
 
 
-def _merge_agent_guidance(advice: dict[str, Any], opinions: list[dict[str, Any]]) -> dict[str, Any]:
+def _merge_agent_guidance(
+    advice: dict[str, Any],
+    opinions: list[dict[str, Any]],
+    *,
+    synthesize_legacy: bool = True,
+) -> dict[str, Any]:
     merged = deepcopy(advice)
     directives = [item for item in merged.get("directives", []) if isinstance(item, dict)]
     adjustments = [item for item in merged.get("score_adjustments", []) if isinstance(item, dict)]
@@ -450,32 +583,38 @@ def _merge_agent_guidance(advice: dict[str, Any], opinions: list[dict[str, Any]]
                 structural_actions.append(deepcopy(action))
                 structural_keys.add(key)
                 agents_with_executable_guidance.add(str(action.get("agent")))
-    for item in _agent_guidance_summary(opinions):
-        if str(item.get("agent_name")) in agents_with_executable_guidance:
-            continue
-        action = item.get("action")
-        objective = item.get("objective")
-        if action and action not in seen_actions:
-            directives.append(
-                {
-                    "action": action,
-                    "strength": abs(float(item.get("score_adjustment", 0.05) or 0.05)),
-                    "reason": item.get("optimization_suggestion"),
-                    "expected_effect": item.get("expected_effect"),
-                    "source_agent": item.get("agent_name"),
-                }
-            )
-            seen_actions.add(action)
-        if objective and objective not in seen_objectives:
-            adjustments.append(
-                {
-                    "objective": objective,
-                    "delta": min(abs(float(item.get("score_adjustment", 0.05) or 0.05)), 0.10),
-                    "reason": item.get("optimization_suggestion"),
-                    "source_agent": item.get("agent_name"),
-                }
-            )
-            seen_objectives.add(objective)
+    if synthesize_legacy:
+        for item in _agent_guidance_summary(opinions):
+            if str(item.get("agent_name")) in agents_with_executable_guidance:
+                continue
+            action = item.get("action")
+            objective = item.get("objective")
+            if action and action not in seen_actions:
+                directives.append(
+                    {
+                        "action": action,
+                        "strength": abs(float(item.get("score_adjustment", 0.05) or 0.05)),
+                        "reason": item.get("optimization_suggestion"),
+                        "expected_effect": item.get("expected_effect"),
+                        "source_agent": item.get("agent_name"),
+                    }
+                )
+                seen_actions.add(action)
+            if objective and objective not in seen_objectives:
+                adjustments.append(
+                    {
+                        "objective": objective,
+                        "delta": min(abs(float(item.get("score_adjustment", 0.05) or 0.05)), 0.10),
+                        "reason": item.get("optimization_suggestion"),
+                        "source_agent": item.get("agent_name"),
+                    }
+                )
+                seen_objectives.add(objective)
+        merged["legacy_agent_guidance_synthesis"] = "enabled_legacy_compatibility"
+    else:
+        merged["legacy_agent_guidance_synthesis"] = (
+            "disabled_by_experiment_treatment"
+        )
     merged["directives"] = directives
     merged["score_adjustments"] = adjustments
     merged["optimization_directives"] = parameter_directives
@@ -825,6 +964,257 @@ def _stable_digest(value: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+_ADVISOR_PROPOSAL_COLLECTIONS = (
+    ("optimization_directives", "optimization_directive"),
+    ("score_adjustments", "score_adjustment"),
+    ("directives", "legacy_directive"),
+)
+_ADVISOR_PROPOSAL_AUDIT_FIELDS = {
+    "proposal_id",
+    "upstream_proposal_id",
+    "upstream_evidence_proposal_id",
+    "proposal_namespace",
+    "proposal_semantic_hash",
+    "advisor_proposal_kind",
+    "advisor_source",
+    "proposal_origin",
+    "authorship",
+    "llm_authored",
+    "source_agent_llm_source",
+    "declared_index",
+    "lifecycle_closed",
+    "lifecycle_status",
+}
+
+
+def _bind_advisor_proposals(
+    advice: dict[str, Any],
+    *,
+    run_id: str,
+    round_number: int,
+    formal_treatment: bool,
+) -> dict[str, Any]:
+    """Replace untrusted Advisor IDs with stable, semantic-bound identities.
+
+    The binding occurs before Agent proposals are merged and before any
+    ParameterValidator call.  An upstream ID is retained for audit only and is
+    never used as the executable or causal identity.
+    """
+
+    copied = deepcopy(advice)
+    advisor_source = str(copied.get("advisor_source") or "unknown")
+    target_plan_id = copied.get("target_plan_id")
+    run_namespace = _stable_digest({"run_id": str(run_id)})[:12]
+    registry: list[dict[str, Any]] = []
+    compatibility_registry: list[dict[str, Any]] = []
+    duplicate_counts: dict[tuple[str, str], int] = {}
+    declared_index = 0
+
+    for collection, proposal_kind in _ADVISOR_PROPOSAL_COLLECTIONS:
+        values = copied.get(collection, [])
+        if not isinstance(values, list):
+            continue
+        bound_values: list[Any] = []
+        for raw in values:
+            if not isinstance(raw, dict):
+                bound_values.append(deepcopy(raw))
+                continue
+            declared_index += 1
+            row = deepcopy(raw)
+            evidence = row.get("evidence")
+            evidence = deepcopy(evidence) if isinstance(evidence, dict) else {}
+            upstream_proposal_id = row.get("proposal_id")
+            upstream_evidence_proposal_id = evidence.get("proposal_id")
+            semantic_payload = {
+                "proposal_kind": proposal_kind,
+                "target_plan_id": target_plan_id,
+                "payload": _advisor_semantic_payload(row),
+            }
+            semantic_hash = _stable_digest(semantic_payload)
+            duplicate_key = (proposal_kind, semantic_hash)
+            occurrence = duplicate_counts.get(duplicate_key, 0) + 1
+            duplicate_counts[duplicate_key] = occurrence
+            proposal_id = (
+                f"advisor::{run_namespace}::r{int(round_number):03d}::"
+                f"{proposal_kind}::{semantic_hash[:20]}::{occurrence:02d}"
+            )
+            llm_authored = advisor_source == "real_api"
+            authorship = (
+                "llm_optimization_advisor"
+                if llm_authored
+                else "deterministic_algorithmic_optimization_advisor"
+            )
+            provenance = {
+                "proposal_id": proposal_id,
+                "upstream_proposal_id": upstream_proposal_id,
+                "upstream_evidence_proposal_id": (
+                    upstream_evidence_proposal_id
+                ),
+                "proposal_namespace": "optimization_advisor",
+                "proposal_semantic_hash": semantic_hash,
+                "advisor_proposal_kind": proposal_kind,
+                "advisor_source": advisor_source,
+                "proposal_origin": "optimization_advisor",
+                "authorship": authorship,
+                "llm_authored": llm_authored,
+                "source_agent_llm_source": advisor_source,
+            }
+            row.update(provenance)
+            evidence.update(provenance)
+            row["evidence"] = evidence
+            bound_values.append(row)
+
+            registry_row = {
+                **provenance,
+                "round": int(round_number),
+                "collection": collection,
+                "target_plan_id": target_plan_id,
+                "declared_index": declared_index,
+                "formal_lifecycle_scope": bool(
+                    not formal_treatment
+                    or proposal_kind == "optimization_directive"
+                ),
+                "lifecycle_closed": False,
+                "lifecycle_status": "declared_before_validation",
+            }
+            if formal_treatment and proposal_kind != "optimization_directive":
+                registry_row["lifecycle_status"] = (
+                    "compatibility_translation_disabled_by_experiment_treatment"
+                )
+                compatibility_registry.append(registry_row)
+            else:
+                registry.append(registry_row)
+        copied[collection] = bound_values
+
+    copied["advisor_proposal_registry"] = registry
+    copied["advisor_compatibility_proposal_registry"] = compatibility_registry
+    copied["advisor_proposal_registry_status"] = (
+        "proposals_declared" if registry else "no_explicit_advisor_proposals"
+    )
+    return copied
+
+
+def _advisor_semantic_payload(value: Any) -> Any:
+    """Remove only identity/audit fields while retaining proposal semantics."""
+
+    if isinstance(value, dict):
+        return {
+            str(key): _advisor_semantic_payload(child)
+            for key, child in sorted(value.items(), key=lambda pair: str(pair[0]))
+            if str(key) not in _ADVISOR_PROPOSAL_AUDIT_FIELDS
+        }
+    if isinstance(value, list):
+        return [_advisor_semantic_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return [_advisor_semantic_payload(item) for item in value]
+    return value
+
+
+def _finalize_advisor_proposal_registry(
+    registry: Any,
+    proposal_causality: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Close each registry row against exactly one trusted causal outcome."""
+
+    causal_by_id: dict[str, list[dict[str, Any]]] = {}
+    for raw in proposal_causality:
+        if not isinstance(raw, dict) or not raw.get("proposal_id"):
+            continue
+        causal_by_id.setdefault(str(raw["proposal_id"]), []).append(raw)
+    finalized: list[dict[str, Any]] = []
+    for raw in registry if isinstance(registry, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        row = deepcopy(raw)
+        outcomes = causal_by_id.get(str(row.get("proposal_id") or ""), [])
+        if len(outcomes) == 1:
+            outcome = outcomes[0]
+            row.update(
+                {
+                    "lifecycle_closed": True,
+                    "lifecycle_status": outcome.get("causal_status"),
+                    "accepted": outcome.get("accepted") is True,
+                    "consumed": outcome.get("consumed") is True,
+                    "change_observed": outcome.get("change_observed") is True,
+                    "adopted": outcome.get("adopted") is True,
+                    "causal_round": outcome.get("round"),
+                    "rejected_reason": outcome.get("rejected_reason"),
+                }
+            )
+        elif outcomes:
+            row.update(
+                {
+                    "lifecycle_closed": False,
+                    "lifecycle_status": "duplicate_causal_rows",
+                    "causal_row_count": len(outcomes),
+                }
+            )
+        else:
+            row.update(
+                {
+                    "lifecycle_closed": False,
+                    "lifecycle_status": "missing_causal_row",
+                    "causal_row_count": 0,
+                }
+            )
+        finalized.append(row)
+    return finalized
+
+
+def _advisor_registry_status(
+    *,
+    treatment: ExperimentTreatment | None,
+    advisor_invocation_count: int,
+    registry: list[dict[str, Any]],
+) -> str:
+    if treatment is not None and not treatment.optimization_advisor_enabled:
+        return "disabled_by_experiment_treatment"
+    if advisor_invocation_count <= 0:
+        return "optimization_not_triggered"
+    if not registry:
+        return "no_explicit_advisor_proposals"
+    if all(item.get("lifecycle_closed") is True for item in registry):
+        return "lifecycle_closed"
+    return "lifecycle_incomplete"
+
+
+def _causal_proposal_changed_plan(row: dict[str, Any]) -> bool:
+    """Return true only for a complete, adopted proposal change lifecycle."""
+
+    return bool(
+        str(row.get("proposal_id") or "")
+        and row.get("accepted") is True
+        and row.get("consumed") is True
+        and row.get("change_observed") is True
+        and row.get("adopted") is True
+    )
+
+
+def _guidance_change_flags(
+    causal_rows: list[dict[str, Any]],
+) -> dict[str, bool]:
+    """Classify only complete causal rows by trusted proposal provenance."""
+
+    applied = [row for row in causal_rows if _causal_proposal_changed_plan(row)]
+    return {
+        "llm": any(
+            row.get("proposal_origin") == "optimization_advisor"
+            and row.get("llm_authored") is True
+            and row.get("source_agent_llm_source") == "real_api"
+            for row in applied
+        ),
+        "algorithmic": any(
+            row.get("proposal_origin") == "optimization_advisor"
+            and row.get("llm_authored") is False
+            for row in applied
+        ),
+        "agent": any(
+            row.get("proposal_origin") != "optimization_advisor"
+            for row in applied
+        ),
+    }
+
+
 def _with_proposal_identity(row: dict[str, Any]) -> dict[str, Any]:
     """Promote an evidence-carried proposal ID into the audit row."""
 
@@ -833,6 +1223,48 @@ def _with_proposal_identity(row: dict[str, Any]) -> dict[str, Any]:
     if not copied.get("proposal_id") and isinstance(evidence, dict):
         copied["proposal_id"] = evidence.get("proposal_id")
     return copied
+
+
+def _proposal_origin_fields(row: dict[str, Any]) -> dict[str, Any]:
+    """Promote immutable proposal provenance into causal audit rows."""
+
+    evidence = row.get("evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    return {
+        "proposal_origin": row.get("proposal_origin")
+        or evidence.get("proposal_origin"),
+        "authorship": row.get("authorship") or evidence.get("authorship"),
+        "llm_authored": (
+            row.get("llm_authored")
+            if row.get("llm_authored") is not None
+            else evidence.get("llm_authored")
+        ),
+        "source_agent_llm_source": row.get("source_agent_llm_source")
+        or evidence.get("source_agent_llm_source"),
+        "triggered_by_agent_evidence": (
+            row.get("triggered_by_agent_evidence")
+            if row.get("triggered_by_agent_evidence") is not None
+            else evidence.get("triggered_by_agent_evidence")
+        ),
+        "source_opinion_hash": row.get("source_opinion_hash")
+        or evidence.get("source_opinion_hash"),
+        "source_candidate_evaluation_hash": row.get(
+            "source_candidate_evaluation_hash"
+        )
+        or evidence.get("source_candidate_evaluation_hash"),
+        "parent_proposal_id": row.get("parent_proposal_id")
+        or evidence.get("parent_proposal_id"),
+        "proposal_namespace": row.get("proposal_namespace")
+        or evidence.get("proposal_namespace"),
+        "proposal_semantic_hash": row.get("proposal_semantic_hash")
+        or evidence.get("proposal_semantic_hash"),
+        "advisor_proposal_kind": row.get("advisor_proposal_kind")
+        or evidence.get("advisor_proposal_kind"),
+        "advisor_source": row.get("advisor_source")
+        or evidence.get("advisor_source"),
+        "upstream_proposal_id": row.get("upstream_proposal_id")
+        or evidence.get("upstream_proposal_id"),
+    }
 
 
 def _build_round_proposal_causality(
@@ -924,12 +1356,24 @@ def _build_round_proposal_causality(
         )
         consumed = proposal_id in consumed_ids
         direct_change = False
+        legacy_transaction_change = False
         if executed_action is not None:
-            applied_plan_id = str(executed_action.get("applied_plan_id") or "")
-            direct_change = bool(
-                applied_plan_id and applied_plan_id in changed_plan_ids
-            )
-        change_observed = bool(consumed and (direct_change or round_change))
+            if "individual_plan_change_observed" in executed_action:
+                direct_change = (
+                    executed_action.get("individual_plan_change_observed")
+                    is True
+                )
+            else:
+                applied_plan_id = str(
+                    executed_action.get("applied_plan_id") or ""
+                )
+                legacy_transaction_change = bool(
+                    applied_plan_id and applied_plan_id in changed_plan_ids
+                )
+        change_observed = bool(
+            consumed
+            and (direct_change or legacy_transaction_change or round_change)
+        )
         adopted_for_proposal = bool(consumed and adopted)
         rejected_row = (
             rejected_parameter
@@ -937,7 +1381,9 @@ def _build_round_proposal_causality(
             or schema_rejected_action
         )
         if direct_change:
-            attribution = "direct_structural_change"
+            attribution = "direct_sequential_structural_change"
+        elif legacy_transaction_change:
+            attribution = "legacy_joint_transaction_change"
         elif change_observed:
             attribution = "joint_round_change"
         else:
@@ -957,14 +1403,12 @@ def _build_round_proposal_causality(
                 "changed": change_observed,
                 "change_observed": change_observed,
                 "change_attribution": attribution,
-                "individual_causal_effect_proven": bool(
-                    direct_change and consumed_count == 1
-                ),
+                "individual_causal_effect_proven": False,
                 "individual_plan_change_proven": bool(direct_change),
                 "individual_quality_gain_proven": False,
                 "causal_claim_scope": (
-                    "direct_plan_mutation_only"
-                    if direct_change and consumed_count == 1
+                    "direct_sequential_plan_mutation_no_quality_attribution"
+                    if direct_change
                     else "joint_round_association"
                     if change_observed
                     else "none"
@@ -975,6 +1419,13 @@ def _build_round_proposal_causality(
                     rejected_row.get("rejected_reason")
                     if isinstance(rejected_row, dict)
                     else None
+                ),
+                **_proposal_origin_fields(
+                    executed_action
+                    or schema_action
+                    or parameter_row
+                    or rejected_row
+                    or {}
                 ),
                 "consumed_by": (
                     parameter_row.get("consumed_by", [])
@@ -1173,6 +1624,10 @@ def _optimization_profile(
     candidate_plans: list[dict[str, Any]] | None = None,
     current_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    advice, role_ablation_rejections = _filter_advice_guidance_for_treatment(
+        advice,
+        treatment,
+    )
     weights = asdict(GameScoringConfig())
     freeze_evaluation_weights = bool(
         treatment is not None and treatment.freeze_evaluation_weights
@@ -1221,6 +1676,26 @@ def _optimization_profile(
             {"parameter": "deep_evaluation_top_k", "value": min(max_top_k, 5 + round_number * 5), "reason": "扩大完整算法校验候选范围"},
         ]
     )
+    if treatment is not None:
+        # A formal treatment starts from one frozen parameter baseline.  The
+        # legacy QualityGate heuristics above remain available to production
+        # compatibility runs, but are not an unregistered experimental
+        # intervention.
+        max_tasks = 1
+        low_battery_threshold = 30.0
+        deep_evaluation_top_k = 5
+        translated = [
+            item
+            for item in translated
+            if item.get("parameter")
+            not in {
+                "mrta.max_tasks_per_robot",
+                "mrta.low_battery_threshold",
+                "deep_evaluation_top_k",
+            }
+        ]
+    else:
+        deep_evaluation_top_k = min(max_top_k, 5 + round_number * 5)
     parameter_values: dict[str, float] = {
         "mrta.max_tasks_per_robot": float(max_tasks),
         "mrta.low_battery_threshold": low_battery_threshold,
@@ -1242,7 +1717,14 @@ def _optimization_profile(
         "current_plan_id": (
             current_plan.get("plan_id") if isinstance(current_plan, dict) else None
         ),
-        "target_plan_id": advice.get("target_plan_id"),
+        "target_plan_id": (
+            current_plan.get("plan_id")
+            if isinstance(current_plan, dict)
+            else advice.get("target_plan_id")
+        ),
+        "llm_requested_target_plan_id": advice.get(
+            "llm_requested_target_plan_id"
+        ),
         "observed_metrics": observed,
     }
     contextual_validator = ContextualParameterValidator()
@@ -1307,13 +1789,21 @@ def _optimization_profile(
             continue
         typed_directives.append(
             OptimizationDirective(
+                proposal_id=adjustment.get("proposal_id"),
                 agent=str(adjustment.get("source_agent") or "LLMOptimizationAdvisor"),
                 target="game_scoring",
                 parameter=weight_key,
                 operation="increase",
                 value=_clip(_num(adjustment.get("delta")), 0.0, 0.20),
                 reason=str(adjustment.get("reason") or "Increase weak-objective utility weight."),
-                evidence={"objective": adjustment.get("objective")},
+                evidence={
+                    **(
+                        adjustment.get("evidence", {})
+                        if isinstance(adjustment.get("evidence"), dict)
+                        else {}
+                    ),
+                    "objective": adjustment.get("objective"),
+                },
                 confidence=0.7,
                 expected_effect=f"Improve {adjustment.get('objective')} during candidate comparison.",
             )
@@ -1360,13 +1850,21 @@ def _optimization_profile(
                 continue
             typed_directives.append(
                 OptimizationDirective(
+                    proposal_id=legacy.get("proposal_id"),
                     agent=str(legacy.get("source_agent") or "LLMOptimizationAdvisor"),
                     target=target,
                     parameter=parameter,
                     operation=operation,
                     value=value,
                     reason=str(legacy.get("reason") or legacy.get("action")),
-                    evidence={"legacy_action": legacy.get("action")},
+                    evidence={
+                        **(
+                            legacy.get("evidence", {})
+                            if isinstance(legacy.get("evidence"), dict)
+                            else {}
+                        ),
+                        "legacy_action": legacy.get("action"),
+                    },
                     confidence=0.7,
                     expected_effect=str(legacy.get("expected_effect") or "Improve regenerated plan quality."),
                 )
@@ -1392,6 +1890,10 @@ def _optimization_profile(
         contextual_validator.annotate_rejection(item, applicability_context)
         for item in schema_directive_rejections
     )
+    patch_result["rejected"].extend(
+        contextual_validator.annotate_rejection(item, applicability_context)
+        for item in role_ablation_rejections["optimization_directives"]
+    )
     patched = patch_result["parameters"]
     patched_weights = {
         key: float(patched.get(f"game_scoring.{key}", value))
@@ -1414,6 +1916,9 @@ def _optimization_profile(
     )
     parsed_actions, rejected_actions = parse_optimization_actions(
         raw_structural_actions if structural_enabled else []
+    )
+    rejected_actions.extend(
+        role_ablation_rejections["optimization_actions"]
     )
     if raw_structural_actions and not structural_enabled:
         rejected_actions.extend(
@@ -1440,7 +1945,7 @@ def _optimization_profile(
         "global_load_penalty": float(patched["mrta.global_load_penalty"]),
         "local_load_penalty": float(patched["mrta.local_load_penalty"]),
         "enforce_global_task_capacity": False,
-        "deep_evaluation_top_k": min(max_top_k, 5 + round_number * 5),
+        "deep_evaluation_top_k": deep_evaluation_top_k,
         "planner_name": "prioritized_mapf",
         "mapf_max_time": int(patched["mapf.max_time"]),
         "traffic_parameters": {
@@ -1454,6 +1959,11 @@ def _optimization_profile(
         },
         "scoring_weights": weights,
         "evaluation_weights_frozen": freeze_evaluation_weights,
+        "formal_parameter_baseline_policy": (
+            "fixed_no_implicit_quality_gate_patch"
+            if treatment is not None
+            else "legacy_adaptive_quality_gate_policy"
+        ),
         "evaluate_all_candidates": bool(
             treatment is not None and treatment.evaluate_all_candidates
         ),
@@ -1659,6 +2169,7 @@ def _objective_adjustment(plan: dict[str, Any], objective: dict[str, Any]) -> di
         return None
     adjustment = round(_clip(adjustment, -0.10, 0.10), 4)
     return {
+        "proposal_id": objective.get("proposal_id"),
         "objective": objective_name or "unknown",
         "position": "suggest" if adjustment >= 0 else "oppose",
         "risk_level": "high" if adjustment < -0.05 else "medium" if adjustment < 0 else "low",
@@ -1690,6 +2201,7 @@ def _directive_adjustment(plan: dict[str, Any], directive: dict[str, Any]) -> di
         return None
     adjustment = round(_clip(adjustment, -0.10, 0.10), 4)
     return {
+        "proposal_id": directive.get("proposal_id"),
         "objective": objective,
         "position": "suggest" if adjustment >= 0 else "oppose",
         "risk_level": "high" if adjustment < -0.05 else "medium" if adjustment < 0 else "low",
@@ -1804,8 +2316,364 @@ def _filter_opinions_for_treatment(
         if not role:
             role = objective_roles.get(str(opinion.get("objective") or ""), "")
         if role in enabled:
-            filtered.append(opinion)
+            filtered.append(
+                _filter_nested_guidance_for_treatment(
+                    opinion,
+                    treatment,
+                    enabled,
+                    agent_roles,
+                )
+            )
     return filtered
+
+
+def _filter_advice_guidance_for_treatment(
+    advice: dict[str, Any],
+    treatment: ExperimentTreatment | None,
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+    """Fail closed for undeclared or ablated experimental guidance.
+
+    Preregistered treatments accept only the typed
+    ``optimization_directives``/``optimization_actions`` contract.  Historical
+    Advisor ``directives`` and ``score_adjustments`` are presentation and
+    backwards-compatibility fields; silently translating them into parameters
+    would create a second, unregistered execution path.
+    """
+
+    copied = deepcopy(advice)
+    rejected: dict[str, list[dict[str, Any]]] = {
+        "optimization_directives": [],
+        "optimization_actions": [],
+    }
+    if treatment is not None:
+        for collection in ("directives", "score_adjustments"):
+            values = copied.get(collection, [])
+            proposal_format = (
+                "legacy_directive"
+                if collection == "directives"
+                else "legacy_score_adjustment"
+            )
+            if not isinstance(values, list):
+                rejected["optimization_directives"].append(
+                    {
+                        "proposal_format": proposal_format,
+                        "rejected_reason": "proposal_collection_not_list",
+                    }
+                )
+                copied[collection] = []
+                continue
+            rejected["optimization_directives"].extend(
+                {
+                    **deepcopy(item),
+                    "proposal_format": proposal_format,
+                    "rejected_reason": (
+                        "legacy_advisor_translation_disabled_by_"
+                        "experiment_treatment"
+                    ),
+                    "applicability_reason": "preregistered_typed_contract",
+                }
+                for item in values
+                if isinstance(item, dict)
+            )
+            copied[collection] = []
+        copied["formal_legacy_advisor_translation"] = (
+            "disabled_by_experiment_treatment"
+        )
+    if (
+        treatment is None
+        or not treatment.strict_role_ablation
+        or not treatment.directive_execution_enabled
+    ):
+        return copied, rejected
+    enabled = set(treatment.enabled_agent_roles)
+    agent_roles = {
+        "DispatcherAgent": "dispatcher",
+        "OrderPriorityAgent": "order_priority",
+        "RobotResourceAgent": "robot_resource",
+        "TrafficSafetyAgent": "traffic_safety",
+        "ChargingResourceAgent": "charging_resource",
+        "RuleRAGAgent": "rule_rag",
+        "JudgeAgent": "judge",
+        "ReportAgent": "report",
+    }
+    advisor_names = {"LLMOptimizationAdvisor", "OptimizationAdvisor"}
+    for collection in rejected:
+        raw_values = copied.get(collection, [])
+        if not isinstance(raw_values, list):
+            copied[collection] = []
+            rejected[collection].append(
+                {"rejected_reason": "proposal_collection_not_list"}
+            )
+            continue
+        accepted: list[dict[str, Any]] = []
+        for raw in raw_values:
+            if not isinstance(raw, dict):
+                rejected[collection].append(
+                    {"rejected_reason": "proposal_not_mapping"}
+                )
+                continue
+            agent = str(raw.get("agent") or "")
+            role = agent_roles.get(agent)
+            allowed = bool(role and role in enabled)
+            if agent in advisor_names:
+                allowed = bool(treatment.optimization_advisor_enabled)
+            domain_role = _proposal_domain_role(raw)
+            dispatcher_generalist = bool(
+                treatment.treatment_id == "M1"
+                and agent == "DispatcherAgent"
+            )
+            if (
+                allowed
+                and domain_role
+                and domain_role not in enabled
+                and not dispatcher_generalist
+            ):
+                allowed = False
+                domain_rejection = True
+            else:
+                domain_rejection = False
+            if allowed:
+                accepted.append(deepcopy(raw))
+            else:
+                rejected[collection].append(
+                    {
+                        **deepcopy(raw),
+                        "rejected_reason": (
+                            "professional_domain_disabled_by_experiment_treatment"
+                            if domain_rejection
+                            else
+                            "source_role_disabled_by_experiment_treatment"
+                            if role
+                            else "proposal_source_role_unknown"
+                        ),
+                        "professional_domain_role": domain_role,
+                        "applicability_reason": (
+                            "strict_role_ablation"
+                        ),
+                    }
+                )
+        copied[collection] = accepted
+    legacy_values = copied.get("directives", [])
+    if not isinstance(legacy_values, list):
+        copied["directives"] = []
+        rejected["optimization_directives"].append(
+            {
+                "rejected_reason": "proposal_collection_not_list",
+                "proposal_format": "legacy_directive",
+            }
+        )
+    else:
+        accepted_legacy: list[dict[str, Any]] = []
+        for raw in legacy_values:
+            if not isinstance(raw, dict):
+                rejected["optimization_directives"].append(
+                    {
+                        "rejected_reason": "proposal_not_mapping",
+                        "proposal_format": "legacy_directive",
+                    }
+                )
+                continue
+            agent = str(
+                raw.get("source_agent")
+                or raw.get("agent")
+                or "LLMOptimizationAdvisor"
+            )
+            role = agent_roles.get(agent)
+            allowed = bool(role and role in enabled)
+            if agent in advisor_names:
+                allowed = bool(treatment.optimization_advisor_enabled)
+            domain_role = _proposal_domain_role(raw)
+            dispatcher_generalist = bool(
+                treatment.treatment_id == "M1"
+                and agent == "DispatcherAgent"
+            )
+            domain_rejection = bool(
+                allowed
+                and domain_role
+                and domain_role not in enabled
+                and not dispatcher_generalist
+            )
+            if allowed and not domain_rejection:
+                accepted_legacy.append(deepcopy(raw))
+                continue
+            rejected["optimization_directives"].append(
+                {
+                    **deepcopy(raw),
+                    "source_agent": agent,
+                    "proposal_format": "legacy_directive",
+                    "rejected_reason": (
+                        "professional_domain_disabled_by_experiment_treatment"
+                        if domain_rejection
+                        else
+                        "source_role_disabled_by_experiment_treatment"
+                        if role
+                        else "proposal_source_role_unknown"
+                    ),
+                    "professional_domain_role": domain_role,
+                    "applicability_reason": "strict_role_ablation",
+                }
+            )
+        copied["directives"] = accepted_legacy
+    return copied, rejected
+
+
+def _filter_nested_guidance_for_treatment(
+    opinion: dict[str, Any],
+    treatment: ExperimentTreatment,
+    enabled_roles: set[str],
+    agent_roles: dict[str, str],
+) -> dict[str, Any]:
+    """Prevent Judge or other enabled envelopes from restoring ablated roles."""
+
+    copied = deepcopy(opinion)
+    metadata = copied.get("metadata")
+    if not isinstance(metadata, dict):
+        return copied
+    rejected: list[dict[str, Any]] = []
+    for collection in ("optimization_directives", "optimization_actions"):
+        raw_values = metadata.get(collection, [])
+        if not isinstance(raw_values, list):
+            metadata[collection] = []
+            rejected.append(
+                {"proposal_kind": collection, "reason": "proposal_collection_not_list"}
+            )
+            continue
+        accepted: list[dict[str, Any]] = []
+        for index, proposal in enumerate(raw_values):
+            if not isinstance(proposal, dict):
+                rejected.append(
+                    {
+                        "proposal_kind": collection,
+                        "proposal_index": index,
+                        "reason": "proposal_not_mapping",
+                    }
+                )
+                continue
+            source_agent = str(proposal.get("agent") or "")
+            source_role = agent_roles.get(source_agent, "")
+            domain_role = _proposal_domain_role(proposal)
+            evidence = proposal.get("evidence")
+            evidence = evidence if isinstance(evidence, dict) else {}
+            provenance = proposal.get("debate_provenance")
+            if not isinstance(provenance, dict):
+                provenance = evidence.get("debate_provenance")
+            if not isinstance(provenance, dict):
+                provenance = proposal.get("execution_provenance")
+            if not isinstance(provenance, dict):
+                provenance = evidence.get("execution_provenance")
+            reason = ""
+            if not source_agent or not source_role:
+                reason = "proposal_source_role_unknown"
+            elif source_role not in enabled_roles:
+                reason = "source_role_disabled_by_experiment_treatment"
+            elif (
+                domain_role
+                and domain_role not in enabled_roles
+                and not (
+                    treatment.treatment_id == "M1"
+                    and str(copied.get("agent_name") or "")
+                    == "DispatcherAgent"
+                )
+            ):
+                reason = (
+                    "professional_domain_disabled_by_experiment_treatment"
+                )
+            elif isinstance(provenance, dict):
+                provenance_agent = str(
+                    provenance.get("source_agent_name") or ""
+                )
+                provenance_role = str(
+                    provenance.get("source_agent_role") or ""
+                )
+                # Judge execution guidance is authored by the Judge while the
+                # action.agent can identify the specialist objective.  For all
+                # other envelopes, provenance and proposal author must agree.
+                is_judge_execution = (
+                    provenance.get("materialization_stage")
+                    == "post_judge_execution_binding"
+                )
+                if (
+                    not is_judge_execution
+                    and provenance_agent
+                    and provenance_agent != source_agent
+                ):
+                    reason = "proposal_agent_source_mismatch"
+                elif (
+                    provenance_role
+                    and provenance_role not in enabled_roles
+                ):
+                    reason = "provenance_role_disabled_by_experiment_treatment"
+            if reason:
+                rejected.append(
+                    {
+                        "proposal_kind": collection,
+                        "proposal_index": index,
+                        "source_agent_name": source_agent or None,
+                        "source_agent_role": source_role or None,
+                        "professional_domain_role": domain_role,
+                        "reason": reason,
+                    }
+                )
+                continue
+            accepted.append(deepcopy(proposal))
+        metadata[collection] = accepted
+    metadata["nested_guidance_execution_filter"] = {
+        "enabled_agent_roles": sorted(enabled_roles),
+        "rejected_proposals": rejected,
+    }
+    return copied
+
+
+def _proposal_domain_role(proposal: dict[str, Any]) -> str | None:
+    """Map an executable patch to the specialist capability it mutates."""
+
+    action_type = str(proposal.get("action_type") or "").upper()
+    action_domains = {
+        "SWAP_TASK_ORDER": "order_priority",
+        "REASSIGN_TASK": "robot_resource",
+        "INSERT_CHARGE": "charging_resource",
+        "SET_MAPF_PRIORITY": "traffic_safety",
+    }
+    if action_type:
+        return action_domains.get(action_type)
+    legacy_action = str(proposal.get("action") or "")
+    legacy_domains = {
+        "increase_traffic_safety_weight": "traffic_safety",
+        "penalize_low_battery_long_distance_assignment": (
+            "charging_resource"
+        ),
+        "increase_order_fulfillment_capacity": "order_priority",
+        "rebalance_global_robot_workload": "robot_resource",
+        "increase_rule_compliance_weight": "rule_rag",
+    }
+    if legacy_action:
+        return legacy_domains.get(legacy_action)
+    target = str(proposal.get("target") or "").lower()
+    parameter = str(proposal.get("parameter") or "").lower()
+    if target in {"traffic", "mapf"}:
+        return "traffic_safety"
+    if target == "charging":
+        return "charging_resource"
+    if target in {"rule", "rule_rag"}:
+        return "rule_rag"
+    if target == "mrta":
+        if "battery" in parameter or "charging" in parameter:
+            return "charging_resource"
+        if "max_tasks" in parameter or "deadline" in parameter:
+            return "order_priority"
+        return "robot_resource"
+    if target == "game_scoring":
+        if "traffic" in parameter:
+            return "traffic_safety"
+        if "energy" in parameter or "charging" in parameter:
+            return "charging_resource"
+        if "rule" in parameter:
+            return "rule_rag"
+        if "deadline" in parameter or "fulfillment" in parameter:
+            return "order_priority"
+        if "load" in parameter:
+            return "robot_resource"
+    return None
 
 
 def _filter_compromise_opinion_for_treatment(
@@ -1875,6 +2743,11 @@ def _filter_compromise_opinion_for_treatment(
             source_agent = str(provenance.get("source_agent_name") or "")
             source_role = str(provenance.get("source_agent_role") or "")
             canonical_role = agent_roles.get(source_agent, "")
+            domain_role = _proposal_domain_role(proposal)
+            dispatcher_generalist = bool(
+                treatment.treatment_id == "M1"
+                and source_agent == "DispatcherAgent"
+            )
             reason = ""
             if not source_agent or not source_role:
                 reason = "incomplete_debate_provenance"
@@ -1884,17 +2757,26 @@ def _filter_compromise_opinion_for_treatment(
                 reason = "proposal_agent_source_mismatch"
             elif source_role not in enabled_roles:
                 reason = "source_role_disabled_by_experiment_treatment"
-            if reason:
-                rejected.append(
-                    {
-                        "proposal_kind": proposal_kind,
-                        "proposal_index": index,
-                        "source_agent_name": source_agent or None,
-                        "source_agent_role": source_role or None,
-                        "source_opinion_id": provenance.get("source_opinion_id"),
-                        "reason": reason,
-                    }
+            elif (
+                domain_role
+                and domain_role not in enabled_roles
+                and not dispatcher_generalist
+            ):
+                reason = (
+                    "professional_domain_disabled_by_experiment_treatment"
                 )
+            if reason:
+                row = {
+                    "proposal_kind": proposal_kind,
+                    "proposal_index": index,
+                    "source_agent_name": source_agent or None,
+                    "source_agent_role": source_role or None,
+                    "source_opinion_id": provenance.get("source_opinion_id"),
+                    "reason": reason,
+                }
+                if reason.startswith("professional_domain_"):
+                    row["professional_domain_role"] = domain_role
+                rejected.append(row)
                 continue
             accepted[proposal_kind].append(deepcopy(proposal))
 

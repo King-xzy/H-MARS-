@@ -13,7 +13,11 @@ class RuleRAGAgent(BaseAgent):
         super().__init__("RuleRAGAgent", AgentRole.RULE_RAG, llm_service, message_bus)
 
     def build_opinion(self, state):
-        evaluations = evaluate_candidate_plans(state.get("candidate_plans", []), "rule_compliance")
+        evaluations = evaluate_candidate_plans(
+            state.get("candidate_plans", []),
+            "rule_compliance",
+            tasks=state.get("tasks", []),
+        )
         best_plan = SchedulePlan(**selected_candidate(state, evaluations))
         opinion = self.opinion_builder.build_rule_rag_opinion(best_plan)
         rule_summary = state.get("rule_summary", {})

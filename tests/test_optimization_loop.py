@@ -9,6 +9,9 @@ from hmars.orchestration.optimization_loop import (
     _regeneration_integrity_failures,
     _select_best_candidate,
 )
+from hmars.orchestration.optimization_coordinator import (
+    _bind_compromise_proposals,
+)
 
 
 def test_optimization_loop_saves_artifacts_and_keeps_algorithm_boundary(tmp_path: Path) -> None:
@@ -69,6 +72,24 @@ class _StableQualityGate:
         }
 
 
+class _AlwaysOptimizeGate(_StableQualityGate):
+    def evaluate(self, plan, candidates, game_summary):
+        result = super().evaluate(plan, candidates, game_summary)
+        result.update(
+            {
+                "accepted": False,
+                "should_optimize": True,
+                "quality_level": "poor",
+                "soft_risks": ["low_completion"],
+                "observed_metrics": {
+                    "completion_rate": 0.5,
+                    "energy_risk_score": 0.9,
+                },
+            }
+        )
+        return result
+
+
 class _CapturingIncrementalChain:
     def __init__(self, improved_plan: dict):
         self.improved_plan = improved_plan
@@ -89,6 +110,65 @@ class _CapturingIncrementalChain:
         }
 
 
+def test_formal_no_proposal_round_cannot_execute_hidden_quality_gate_patch(
+    tmp_path: Path,
+) -> None:
+    baseline = {
+        "plan_id": "baseline-no-action",
+        "strategy_name": "game_balanced",
+        "assignments": [],
+        "total_score": 0.50,
+        "metrics": {
+            "canonical_score": 0.50,
+            "game_total_score": 0.50,
+            "hard_constraint_feasible": True,
+            "hard_violation_count": 0,
+        },
+    }
+    higher_scoring_existing_candidate = {
+        **baseline,
+        "plan_id": "preexisting-higher-score",
+        "total_score": 0.90,
+        "metrics": {
+            **baseline["metrics"],
+            "canonical_score": 0.90,
+            "game_total_score": 0.90,
+        },
+    }
+    chain = _CapturingIncrementalChain(baseline)
+
+    result = OptimizationLoop(
+        quality_gate=_AlwaysOptimizeGate(),
+        tool_chain_runner=chain,
+        output_dir=str(tmp_path),
+    ).run(
+        run_id="formal-no-action",
+        user_goal="verify treatment isolation",
+        best_plan=baseline,
+        scored_plans=[baseline, higher_scoring_existing_candidate],
+        agent_opinions=[],
+        experiment_treatment=ExperimentTreatment.preset("M1"),
+    )
+
+    assert chain.calls == []
+    round_one = result["optimization_trace"]["rounds"][1]
+    assert round_one["validated_executable_proposal_count"] == 0
+    assert round_one["regeneration_skipped_reason"] == (
+        "no_validated_executable_proposals"
+    )
+    assert round_one["translated_parameters"] == []
+    assert round_one["selection_locked_reason"] == (
+        "formal_zero_proposal_preserve_current_plan"
+    )
+    assert round_one["proposed_plan_id"] == "baseline-no-action"
+    assert round_one["new_best_plan_id"] == "baseline-no-action"
+    assert round_one["adopted"] is False
+    assert round_one["formal_parameter_baseline_policy"] == (
+        "fixed_no_implicit_quality_gate_patch"
+    )
+    assert result["best_plan"]["plan_id"] == "baseline-no-action"
+
+
 def test_g4_debate_compromise_triggers_one_algorithm_round(tmp_path: Path) -> None:
     baseline = {
         "plan_id": "baseline",
@@ -100,11 +180,14 @@ def test_g4_debate_compromise_triggers_one_algorithm_round(tmp_path: Path) -> No
             "game_total_score": 0.60,
             "hard_constraint_feasible": True,
             "hard_violation_count": 0,
+            "traffic_conflict_count": 3,
         },
     }
     improved = {
         **baseline,
-        "plan_id": "improved",
+        # Incremental regeneration preserves the candidate lineage; only the
+        # OptimizationLoop may attach the new version identifier.
+        "plan_id": "baseline",
         "total_score": 0.75,
         "metrics": {**baseline["metrics"], "canonical_score": 0.75, "game_total_score": 0.75},
     }
@@ -138,6 +221,13 @@ def test_g4_debate_compromise_triggers_one_algorithm_round(tmp_path: Path) -> No
         [opinion],
         treatment_id="G4",
         enabled_agent_roles=("traffic_safety",),
+    )
+    # Production OptimizationCoordinator binds every Round-2 proposal before
+    # handing it to OptimizationLoop.  This lower-level loop test must perform
+    # the same contract step instead of executing anonymous guidance.
+    _bind_compromise_proposals(
+        debate,
+        default_origin="native_round2",
     )
     compromise_opinion = {
         "agent_name": "A2ADebateCoordinator",
@@ -191,9 +281,9 @@ def test_g4_debate_compromise_triggers_one_algorithm_round(tmp_path: Path) -> No
     }
     assert round_one["source_plan_id"] == "baseline"
     metrics = result["best_plan"]["metrics"]
-    assert metrics["base_plan_id"] == "improved"
-    assert metrics["candidate_lineage_id"] == "improved"
-    assert metrics["parent_plan_id"] is None
+    assert metrics["base_plan_id"] == "baseline"
+    assert metrics["candidate_lineage_id"] == "baseline"
+    assert metrics["parent_plan_id"] == "baseline"
     assert metrics["optimization_phase"] == (
         f"simulation_feedback:{round_one['optimization_scope']}"
     )

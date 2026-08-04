@@ -7,6 +7,8 @@ directly to a plan.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from copy import deepcopy
 from dataclasses import asdict, dataclass
@@ -19,6 +21,7 @@ from hmars.algorithms.allocation_scoring import score_robot_task_assignment
 from hmars.algorithms.hard_constraint_validator import HardConstraintValidator
 from hmars.algorithms.task_allocator import build_assignment_fingerprint
 from hmars.core.enums import RobotStatus
+from hmars.core.plan_fingerprints import build_schedule_fingerprint
 from hmars.core.models import (
     BatteryPoint,
     ChargingAction,
@@ -80,6 +83,8 @@ class ActionExecutionResult:
     rolled_back: bool
     before_fingerprint: str
     after_fingerprint: str
+    before_assignment_fingerprint: str
+    after_assignment_fingerprint: str
     hard_validation_deferred: bool
 
     def as_dict(self) -> dict[str, Any]:
@@ -93,6 +98,8 @@ class ActionExecutionResult:
             "rolled_back": self.rolled_back,
             "before_fingerprint": self.before_fingerprint,
             "after_fingerprint": self.after_fingerprint,
+            "before_assignment_fingerprint": self.before_assignment_fingerprint,
+            "after_assignment_fingerprint": self.after_assignment_fingerprint,
             "hard_validation_deferred": self.hard_validation_deferred,
         }
 
@@ -150,6 +157,8 @@ class OptimizationActionValidator:
                 return ActionValidation(False, "swap_tasks_must_share_robot")
             if action.robot_id and first.robot_id != action.robot_id:
                 return ActionValidation(False, "swap_robot_mismatch")
+            if _preserved_duration_swap_timing(first, second) is None:
+                return ActionValidation(False, "swap_timing_invalid")
             return ActionValidation(True, "validated")
 
         if action.action_type == OptimizationActionType.INSERT_CHARGE:
@@ -207,11 +216,13 @@ class OptimizationActionExecutor:
         context = context or {}
         original = _coerce_plan(plan)
         working = deepcopy(original)
-        before = build_assignment_fingerprint(working.assignments)
+        before_assignment = build_assignment_fingerprint(working.assignments)
+        before = _action_semantic_fingerprint(working)
         accepted: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
 
-        for raw_action in actions:
+        parsed_actions: list[tuple[int, OptimizationAction]] = []
+        for requested_index, raw_action in enumerate(actions):
             try:
                 action = (
                     raw_action
@@ -226,6 +237,38 @@ class OptimizationActionExecutor:
                     }
                 )
                 continue
+            parsed_actions.append((requested_index, action))
+
+        parsed_actions, overlap_rejections = _reject_overlapping_task_mutations(
+            parsed_actions
+        )
+        rejected.extend(overlap_rejections)
+        parsed_actions, resource_rejections = _normalize_resource_actions(
+            parsed_actions,
+            working,
+        )
+        rejected.extend(resource_rejections)
+
+        # Task assignment/order mutations must settle before a charge interval
+        # is anchored to a task start.  MAPF priority is metadata consumed by a
+        # later stage and therefore remains last.  Original order is preserved
+        # within each dependency phase.
+        action_order = {
+            OptimizationActionType.REASSIGN_TASK: 0,
+            OptimizationActionType.SWAP_TASK_ORDER: 0,
+            OptimizationActionType.INSERT_CHARGE: 1,
+            OptimizationActionType.SET_MAPF_PRIORITY: 2,
+        }
+        parsed_actions.sort(
+            key=lambda item: (
+                action_order[item[1].action_type],
+                *_canonical_action_order_key(item[1], working),
+            )
+        )
+
+        for execution_index, (requested_index, action) in enumerate(
+            parsed_actions
+        ):
             decision = self.validator.validate(action, working, context)
             if not decision.accepted:
                 rejected.append(
@@ -235,23 +278,37 @@ class OptimizationActionExecutor:
                     }
                 )
                 continue
+            before_action = _action_semantic_fingerprint(working)
             self._apply_one(working, action, context)
+            after_action = _action_semantic_fingerprint(working)
             accepted.append(
                 {
                     **action.model_dump(mode="json"),
                     "validation_reason": decision.reason,
+                    "requested_action_index": requested_index,
+                    "execution_action_index": execution_index,
+                    "before_action_semantic_fingerprint": before_action,
+                    "after_action_semantic_fingerprint": after_action,
+                    "individual_plan_change_observed": (
+                        before_action != after_action
+                    ),
                 }
             )
 
-        _synchronize_plan_views(working)
-        after = build_assignment_fingerprint(working.assignments)
-        changed = bool(accepted) and (
-            before != after or _non_assignment_action_changed(accepted)
+        if accepted:
+            _synchronize_plan_views(working)
+        after_assignment = build_assignment_fingerprint(working.assignments)
+        after = _action_semantic_fingerprint(working)
+        changed = any(
+            item.get("individual_plan_change_observed") is True
+            for item in accepted
         )
         working.metrics["structural_action_count"] = len(accepted)
         working.metrics["structural_action_rejected_count"] = len(rejected)
-        working.metrics["assignment_fingerprint_before_actions"] = before
-        working.metrics["assignment_fingerprint"] = after
+        working.metrics["assignment_fingerprint_before_actions"] = before_assignment
+        working.metrics["assignment_fingerprint"] = after_assignment
+        working.metrics["schedule_semantic_fingerprint_before_actions"] = before
+        working.metrics["schedule_semantic_fingerprint_after_actions"] = after
         working.metrics["structurally_changed_by_agent"] = changed
 
         if validate_hard_constraints and accepted:
@@ -279,6 +336,8 @@ class OptimizationActionExecutor:
                     rolled_back=True,
                     before_fingerprint=before,
                     after_fingerprint=before,
+                    before_assignment_fingerprint=before_assignment,
+                    after_assignment_fingerprint=before_assignment,
                     hard_validation_deferred=False,
                 )
             working = self.hard_validator.apply_result(working, hard_result)
@@ -291,6 +350,8 @@ class OptimizationActionExecutor:
             rolled_back=False,
             before_fingerprint=before,
             after_fingerprint=after,
+            before_assignment_fingerprint=before_assignment,
+            after_assignment_fingerprint=after_assignment,
             hard_validation_deferred=not validate_hard_constraints,
         )
 
@@ -313,14 +374,13 @@ class OptimizationActionExecutor:
         if action.action_type == OptimizationActionType.SWAP_TASK_ORDER:
             first = assignments[str(action.task_id)]
             second = assignments[str(action.other_task_id)]
-            first.planned_start_time, second.planned_start_time = (
-                second.planned_start_time,
-                first.planned_start_time,
-            )
-            first.planned_end_time, second.planned_end_time = (
-                second.planned_end_time,
-                first.planned_end_time,
-            )
+            timing = _preserved_duration_swap_timing(first, second)
+            if timing is None:  # The validator owns this fail-closed branch.
+                return
+            second.planned_start_time = timing["new_second_start"]
+            second.planned_end_time = timing["new_second_end"]
+            first.planned_start_time = timing["new_first_start"]
+            first.planned_end_time = timing["new_first_end"]
             first.path = None
             second.path = None
             return
@@ -459,13 +519,281 @@ def _synchronize_plan_views(plan: SchedulePlan) -> None:
         schedule.route = []
 
 
-def _non_assignment_action_changed(accepted: list[dict[str, Any]]) -> bool:
-    return any(
-        item.get("action_type")
-        in {
-            OptimizationActionType.SWAP_TASK_ORDER.value,
-            OptimizationActionType.INSERT_CHARGE.value,
-            OptimizationActionType.SET_MAPF_PRIORITY.value,
-        }
-        for item in accepted
+def _preserved_duration_swap_timing(
+    first: Any,
+    second: Any,
+) -> dict[str, int] | None:
+    """Swap adjacent order while preserving each task's own duration and gap."""
+
+    values = (
+        first.planned_start_time,
+        first.planned_end_time,
+        second.planned_start_time,
+        second.planned_end_time,
     )
+    if any(value is None for value in values):
+        return None
+    first_start, first_end, second_start, second_end = (
+        int(value) for value in values
+    )
+    first_duration = first_end - first_start
+    second_duration = second_end - second_start
+    gap = second_start - first_end
+    if first_duration <= 0 or second_duration <= 0 or gap < 0:
+        return None
+    new_second_start = first_start
+    new_second_end = new_second_start + second_duration
+    new_first_start = new_second_end + gap
+    return {
+        "new_second_start": new_second_start,
+        "new_second_end": new_second_end,
+        "new_first_start": new_first_start,
+        "new_first_end": new_first_start + first_duration,
+    }
+
+
+def _reject_overlapping_task_mutations(
+    actions: list[tuple[int, OptimizationAction]],
+) -> tuple[list[tuple[int, OptimizationAction]], list[dict[str, Any]]]:
+    """Reject every assignment/order action in an overlapping task set.
+
+    Rejecting only the later action would make the transaction depend on input
+    order.  The complete conflicting set therefore fails closed before any
+    mutation is executed.  Charging actions are intentionally excluded: they
+    run after assignment/order mutations and compute their anchor from the
+    resulting schedule.
+    """
+
+    task_references: dict[str, list[int]] = {}
+    references_by_index: dict[int, set[str]] = {}
+    for requested_index, action in actions:
+        references: set[str] = set()
+        if action.action_type == OptimizationActionType.REASSIGN_TASK:
+            if action.task_id:
+                references.add(str(action.task_id))
+        elif action.action_type == OptimizationActionType.SWAP_TASK_ORDER:
+            references.update(
+                str(task_id)
+                for task_id in (action.task_id, action.other_task_id)
+                if task_id
+            )
+        if not references:
+            continue
+        references_by_index[requested_index] = references
+        for task_id in references:
+            task_references.setdefault(task_id, []).append(requested_index)
+
+    conflicting_tasks = {
+        task_id
+        for task_id, requested_indices in task_references.items()
+        if len(requested_indices) > 1
+    }
+    conflicting_indices = {
+        requested_index
+        for requested_index, references in references_by_index.items()
+        if references & conflicting_tasks
+    }
+    if not conflicting_indices:
+        return actions, []
+
+    executable: list[tuple[int, OptimizationAction]] = []
+    rejected: list[dict[str, Any]] = []
+    for requested_index, action in actions:
+        if requested_index not in conflicting_indices:
+            executable.append((requested_index, action))
+            continue
+        action_conflicts = sorted(
+            references_by_index.get(requested_index, set()) & conflicting_tasks
+        )
+        rejected.append(
+            {
+                **action.model_dump(mode="json"),
+                "requested_action_index": requested_index,
+                "rejected_reason": "overlapping_task_mutation_conflict",
+                "conflicting_task_ids": action_conflicts,
+            }
+        )
+    return executable, rejected
+
+
+def _normalize_resource_actions(
+    actions: list[tuple[int, OptimizationAction]],
+    plan: SchedulePlan,
+) -> tuple[list[tuple[int, OptimizationAction]], list[dict[str, Any]]]:
+    """Fail closed on ambiguous charge/priority groups and deduplicate safely."""
+
+    rejected_indices: set[int] = set()
+    duplicate_priority_indices: set[int] = set()
+
+    charge_groups: dict[tuple[str, int | None], list[int]] = {}
+    priority_groups: dict[str, list[tuple[int, OptimizationAction]]] = {}
+    for requested_index, action in actions:
+        if action.action_type == OptimizationActionType.INSERT_CHARGE:
+            robot_id = str(action.robot_id or "")
+            if robot_id:
+                charge_groups.setdefault(
+                    (robot_id, _charge_anchor_planned_start(action, plan)),
+                    [],
+                ).append(requested_index)
+        elif action.action_type == OptimizationActionType.SET_MAPF_PRIORITY:
+            robot_id = str(action.robot_id or "")
+            if robot_id:
+                priority_groups.setdefault(robot_id, []).append(
+                    (requested_index, action)
+                )
+
+    for indices in charge_groups.values():
+        if len(indices) > 1:
+            rejected_indices.update(indices)
+
+    for grouped in priority_groups.values():
+        priorities = {action.priority for _, action in grouped}
+        if len(priorities) > 1:
+            rejected_indices.update(index for index, _ in grouped)
+            continue
+        if len(grouped) > 1:
+            ordered = sorted(
+                grouped,
+                key=lambda item: _stable_action_proposal_id(item[1]),
+            )
+            duplicate_priority_indices.update(
+                index for index, _ in ordered[1:]
+            )
+
+    executable: list[tuple[int, OptimizationAction]] = []
+    rejected: list[dict[str, Any]] = []
+    for requested_index, action in actions:
+        if requested_index in rejected_indices:
+            reason = (
+                "conflicting_charge_anchor_actions"
+                if action.action_type == OptimizationActionType.INSERT_CHARGE
+                else "conflicting_mapf_priority_actions"
+            )
+            rejected.append(
+                {
+                    **action.model_dump(mode="json"),
+                    "requested_action_index": requested_index,
+                    "rejected_reason": reason,
+                    "stable_proposal_id": _stable_action_proposal_id(action),
+                }
+            )
+            continue
+        if requested_index in duplicate_priority_indices:
+            rejected.append(
+                {
+                    **action.model_dump(mode="json"),
+                    "requested_action_index": requested_index,
+                    "rejected_reason": "duplicate_mapf_priority_action",
+                    "stable_proposal_id": _stable_action_proposal_id(action),
+                }
+            )
+            continue
+        executable.append((requested_index, action))
+    return executable, rejected
+
+
+def _canonical_action_order_key(
+    action: OptimizationAction,
+    plan: SchedulePlan,
+) -> tuple[Any, ...]:
+    """Return an input-order-independent key within an execution phase."""
+
+    proposal_id = _stable_action_proposal_id(action)
+    if action.action_type == OptimizationActionType.INSERT_CHARGE:
+        start = _charge_anchor_planned_start(action, plan)
+        return (
+            str(action.robot_id or ""),
+            start if start is not None else 10**12,
+            str(action.task_id or ""),
+            proposal_id,
+        )
+    if action.action_type == OptimizationActionType.SET_MAPF_PRIORITY:
+        return (
+            str(action.robot_id or ""),
+            int(action.priority or 0),
+            proposal_id,
+        )
+    return (proposal_id,)
+
+
+def _charge_anchor_planned_start(
+    action: OptimizationAction,
+    plan: SchedulePlan,
+) -> int | None:
+    """Resolve the planned anchor used to order and group charge proposals."""
+
+    if action.task_id:
+        assignment = next(
+            (
+                item
+                for item in plan.assignments
+                if item.task_id == str(action.task_id)
+            ),
+            None,
+        )
+        if assignment is not None and assignment.planned_start_time is not None:
+            return int(assignment.planned_start_time)
+    schedule = next(
+        (
+            item
+            for item in plan.robot_schedules
+            if item.robot_id == str(action.robot_id or "")
+        ),
+        None,
+    )
+    if schedule is not None and schedule.planned_start_time is not None:
+        return int(schedule.planned_start_time)
+    return None
+
+
+def _stable_action_proposal_id(action: OptimizationAction) -> str:
+    """Use the persisted proposal identity, with a semantic fallback."""
+
+    evidence = action.evidence if isinstance(action.evidence, dict) else {}
+    proposal_id = str(evidence.get("proposal_id") or "")
+    if proposal_id:
+        return proposal_id
+    payload = {
+        "agent": action.agent,
+        "action_type": action.action_type,
+        "target_plan_id": action.target_plan_id,
+        "task_id": action.task_id,
+        "other_task_id": action.other_task_id,
+        "robot_id": action.robot_id,
+        "from_robot_id": action.from_robot_id,
+        "to_robot_id": action.to_robot_id,
+        "charging_position": (
+            action.charging_position.model_dump(mode="json")
+            if action.charging_position is not None
+            else None
+        ),
+        "target_battery": action.target_battery,
+        "priority": action.priority,
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return f"action_{hashlib.sha256(encoded).hexdigest()[:16]}"
+
+
+def _action_semantic_fingerprint(plan: SchedulePlan) -> str:
+    """Hash canonical schedule semantics plus action-consumed MAPF priority."""
+
+    payload = {
+        "schedule_fingerprint": build_schedule_fingerprint(plan),
+        "mapf_priority_overrides": plan.metrics.get(
+            "mapf_priority_overrides", {}
+        ),
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()

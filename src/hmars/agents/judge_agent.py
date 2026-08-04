@@ -26,7 +26,11 @@ class JudgeAgent(BaseAgent):
 
     def run(self, state: dict[str, Any]) -> dict[str, Any]:
         best_plan = SchedulePlan(**state["best_plan"])
-        candidate_evaluations = evaluate_candidate_plans(state.get("candidate_plans", []), "dispatch")
+        candidate_evaluations = evaluate_candidate_plans(
+            state.get("candidate_plans", []),
+            "dispatch",
+            tasks=state.get("tasks", []),
+        )
         judge_context, context_metadata = JudgeContextBuilder().build(
             state,
             candidate_evaluations,
@@ -80,6 +84,10 @@ class JudgeAgent(BaseAgent):
             "optimization_actions", []
         )
         decision["candidate_evaluations"] = candidate_evaluations
+        # Preserve the model-requested candidate separately.  The deterministic
+        # feasibility guard below may replace it, and execution guidance must
+        # never be silently rebound across those two candidate versions.
+        decision["llm_selected_plan_id"] = decision.get("selected_plan_id")
         selected_plan, selection_reason = _select_judged_plan(
             state.get("candidate_plans", []),
             best_plan.model_dump(mode="json"),

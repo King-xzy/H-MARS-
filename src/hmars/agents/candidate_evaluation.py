@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
+import json
 from typing import Any
+
+from hmars.core.plan_fingerprints import build_execution_fingerprint
+from hmars.core.run_evidence import plan_version_for
 
 
 OBJECTIVE_METRICS = {
@@ -15,8 +20,39 @@ OBJECTIVE_METRICS = {
     "rule_compliance": ("game_rule_compliance_score", "rule_compliance_score"),
 }
 
+CANDIDATE_EVIDENCE_SCHEMA_VERSION = "candidate_evidence_v4"
 
-def evaluate_candidate_plans(candidates: list[dict[str, Any]], objective: str) -> list[dict[str, Any]]:
+_OBJECTIVE_METRIC_SNAPSHOT_KEYS = {
+    "deadline": (
+        "game_deadline_satisfaction_score",
+        "deadline_satisfaction_score",
+        "deadline_satisfaction_normalized",
+        "total_task_count",
+        "completed_task_count",
+        "on_time_task_count",
+        "late_task_count",
+        "total_lateness",
+        "average_lateness",
+        "max_lateness",
+    ),
+    "load_balance": (
+        "game_load_balance_score",
+        "load_balance_score",
+        "assigned_task_count",
+        "unassigned_task_count",
+        "robot_count",
+        "active_robot_count",
+        "assignment_distribution",
+    ),
+}
+
+
+def evaluate_candidate_plans(
+    candidates: list[dict[str, Any]],
+    objective: str,
+    *,
+    tasks: list[Any] | None = None,
+) -> list[dict[str, Any]]:
     """Return compact, comparable evidence for every candidate plan."""
     rows = []
     for plan in candidates:
@@ -33,8 +69,19 @@ def evaluate_candidate_plans(candidates: list[dict[str, Any]], objective: str) -
         combined = (objective_score * 0.72) + (base_score * 0.28)
         if not feasible:
             combined -= 1.0
+        integrity = candidate_evaluation_integrity(
+            plan, objective, tasks=tasks
+        )
         rows.append({
             "plan_id": str(plan.get("plan_id")),
+            "plan_version": integrity["plan_version"],
+            "candidate_identity_hash": integrity["candidate_identity_hash"],
+            "candidate_fingerprint": integrity["candidate_fingerprint"],
+            "metric_snapshot": integrity["metric_snapshot"],
+            "metric_snapshot_hash": integrity["metric_snapshot_hash"],
+            "task_evidence_hash": integrity["task_evidence_hash"],
+            "task_evidence_count": integrity["task_evidence_count"],
+            "evidence_schema_version": CANDIDATE_EVIDENCE_SCHEMA_VERSION,
             "strategy_name": plan.get("strategy_name"),
             "objective": objective,
             "objective_score": round(objective_score, 4),
@@ -47,6 +94,253 @@ def evaluate_candidate_plans(candidates: list[dict[str, Any]], objective: str) -
             "evidence": _objective_evidence(metrics, objective, plan),
         })
     return sorted(rows, key=lambda item: (item["feasible"], item["agent_utility"]), reverse=True)
+
+
+def candidate_plan_evidence_fingerprint(plan: dict[str, Any]) -> str:
+    """Hash executable semantics without conflating identity or forecasts.
+
+    The canonical core fingerprint covers assignment wave/timing/path,
+    task-record, charging, and terminal-egress semantics while deliberately
+    excluding derived ``battery_curve`` and aggregate route projections.  The
+    candidate evidence layer adds the MAPF priority override consumed by the
+    next path-planning call plus task/assignment statuses.  Plan ID and version
+    are intentionally validated through a separate identity hash.
+    """
+
+    execution_fingerprint = build_execution_fingerprint(plan)
+    if not execution_fingerprint:
+        return ""
+    metrics = plan.get("metrics")
+    metrics = metrics if isinstance(metrics, dict) else {}
+    assignments = [
+        {
+            "task_id": item.get("task_id"),
+            "wave_id": item.get("wave_id"),
+            "status": item.get("status"),
+        }
+        for item in plan.get("assignments", [])
+        if isinstance(item, dict)
+    ]
+    task_records = [
+        {
+            "task_id": item.get("task_id"),
+            "wave_id": item.get("wave_id"),
+            "status": item.get("status"),
+        }
+        for item in plan.get("task_records", [])
+        if isinstance(item, dict)
+    ]
+    return _stable_hash(
+        {
+            "schema_version": CANDIDATE_EVIDENCE_SCHEMA_VERSION,
+            "execution_fingerprint": execution_fingerprint,
+            "plan_scope": plan.get("plan_scope") or "single_wave",
+            "wave_ids": sorted(str(item) for item in plan.get("wave_ids", [])),
+            "assignment_execution_state": sorted(
+                assignments,
+                key=lambda item: (
+                    str(item.get("task_id") or ""),
+                    str(item.get("wave_id") or ""),
+                ),
+            ),
+            "task_record_execution_state": sorted(
+                task_records,
+                key=lambda item: str(item.get("task_id") or ""),
+            ),
+            "mapf_priority_overrides": _stable_mapping(
+                metrics.get("mapf_priority_overrides", {})
+            ),
+        }
+    )
+
+
+def candidate_evaluation_integrity(
+    plan: dict[str, Any],
+    objective: str,
+    *,
+    tasks: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Build identity, executable, metric, and task-evidence bindings."""
+
+    version = _plan_version(plan)
+    metric_snapshot = candidate_metric_snapshot(plan, objective)
+    task_snapshot = candidate_task_evidence_snapshot(plan, tasks=tasks)
+    return {
+        "plan_version": version,
+        "candidate_identity_hash": _stable_hash(
+            {"plan_id": str(plan.get("plan_id") or ""), "plan_version": version}
+        ),
+        "candidate_fingerprint": candidate_plan_evidence_fingerprint(plan),
+        "metric_snapshot": metric_snapshot,
+        "metric_snapshot_hash": _stable_hash(metric_snapshot),
+        "task_evidence_hash": _stable_hash(task_snapshot),
+        "task_evidence_count": len(task_snapshot.get("tasks", [])),
+    }
+
+
+def candidate_metric_snapshot(
+    plan: dict[str, Any], objective: str
+) -> dict[str, Any]:
+    """Return the objective metrics whose values justified an Agent vote."""
+
+    metrics = plan.get("metrics")
+    metrics = metrics if isinstance(metrics, dict) else {}
+    keys = _OBJECTIVE_METRIC_SNAPSHOT_KEYS.get(
+        objective,
+        (*OBJECTIVE_METRICS.get(objective, OBJECTIVE_METRICS["dispatch"]),),
+    )
+    objective_score = _first(
+        metrics,
+        OBJECTIVE_METRICS.get(objective, OBJECTIVE_METRICS["dispatch"]),
+    )
+    feasible = (
+        metrics.get("hard_constraint_feasible") is True
+        and "hard_violation_count" in metrics
+        and _is_zero_number(metrics.get("hard_violation_count"))
+    )
+    return {
+        "objective": objective,
+        "objective_score": round(objective_score, 4),
+        "risk": _objective_risk(metrics, objective),
+        "feasible": feasible,
+        "hard_constraint_feasible": metrics.get(
+            "hard_constraint_feasible"
+        ),
+        "hard_violation_count": metrics.get("hard_violation_count"),
+        "metrics": {
+            key: deepcopy(metrics.get(key)) for key in keys if key in metrics
+        },
+    }
+
+
+def candidate_task_evidence_snapshot(
+    plan: dict[str, Any], *, tasks: list[Any] | None = None
+) -> dict[str, Any]:
+    """Normalize task inputs shared by plan records and current WES tasks."""
+
+    records = [
+        item for item in plan.get("task_records", []) if isinstance(item, dict)
+    ]
+    assignment_rows = [
+        item for item in plan.get("assignments", []) if isinstance(item, dict)
+    ]
+    task_ids = sorted(
+        {
+            str(item.get("task_id"))
+            for item in [*records, *assignment_rows]
+            if item.get("task_id")
+        }
+    )
+    if records:
+        if tasks is None:
+            rows = [_task_record_input(item) for item in records]
+        else:
+            current = {
+                str(item.get("task_id")): item
+                for raw in tasks
+                for item in [_as_mapping(raw)]
+                if item.get("task_id")
+            }
+            rows = [
+                _task_input(current.get(task_id, {"task_id": task_id}))
+                for task_id in task_ids
+            ]
+        mode = "global_task_input"
+    else:
+        rows = [
+            {
+                "task_id": str(item.get("task_id") or ""),
+                "order_id": item.get("order_id"),
+            }
+            for item in assignment_rows
+        ]
+        mode = "legacy_assignment_identity"
+    return {
+        "schema_version": CANDIDATE_EVIDENCE_SCHEMA_VERSION,
+        "mode": mode,
+        "tasks": sorted(rows, key=lambda item: str(item.get("task_id") or "")),
+    }
+
+
+def _task_record_input(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "task_id": item.get("task_id"),
+        "order_id": item.get("order_id"),
+        "pickup": _position(item.get("pickup")),
+        "delivery": _position(item.get("delivery")),
+        "deadline": item.get("deadline"),
+        "release_time": item.get("release_time", 0),
+    }
+
+
+def _task_input(item: dict[str, Any]) -> dict[str, Any]:
+    metadata = item.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    return {
+        "task_id": item.get("task_id"),
+        "order_id": item.get("order_id"),
+        "pickup": _position(item.get("pickup_location")),
+        "delivery": _position(item.get("delivery_location")),
+        "deadline": item.get("deadline"),
+        "required_payload": item.get("required_payload"),
+        "priority": item.get("priority"),
+        "status": item.get("status"),
+        "assigned_robot_id": item.get("assigned_robot_id"),
+        "release_time": metadata.get(
+            "release_time", metadata.get("created_time", 0)
+        ),
+        # WES derives effective priority, order type, fragility, weight and
+        # other business semantics into metadata.  Hash the complete stable
+        # mapping so an Agent vote cannot be replayed after any of those task
+        # inputs changes.
+        "metadata": _stable_mapping(metadata),
+    }
+
+
+def _plan_version(plan: dict[str, Any]) -> Any:
+    metrics = plan.get("metrics")
+    metrics = metrics if isinstance(metrics, dict) else {}
+    return (
+        plan.get("plan_version")
+        or metrics.get("plan_version")
+        or plan_version_for(str(plan.get("plan_id") or ""))
+    )
+
+
+def _as_mapping(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "model_dump"):
+        dumped = value.model_dump(mode="json")
+        return dumped if isinstance(dumped, dict) else {}
+    return {}
+
+
+def _position(value: Any) -> dict[str, Any] | None:
+    item = _as_mapping(value)
+    if not item or "x" not in item or "y" not in item:
+        return None
+    return {"x": item.get("x"), "y": item.get("y")}
+
+
+def _stable_mapping(value: Any) -> dict[str, Any]:
+    return {
+        str(key): deepcopy(item)
+        for key, item in sorted(
+            value.items(), key=lambda pair: str(pair[0])
+        )
+    } if isinstance(value, dict) else {"__invalid__": type(value).__name__}
+
+
+def _stable_hash(value: Any) -> str:
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def selected_candidate(state: dict[str, Any], evaluations: list[dict[str, Any]]) -> dict[str, Any]:
