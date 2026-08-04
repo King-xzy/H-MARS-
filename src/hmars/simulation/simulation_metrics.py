@@ -52,6 +52,9 @@ class SimulationMetricsCalculator:
         applied_replan_count = sum(
             1 for result in replan_results if _is_applied_replan(result)
         )
+        benign_skipped_replan_count = sum(
+            1 for result in replan_results if _is_benign_skipped_replan(result)
+        )
         observed_egress_versions = {
             schedule.terminal_egress.egress_id
             for candidate_plan in [
@@ -104,7 +107,13 @@ class SimulationMetricsCalculator:
             "average_task_finish_time": round(mean([task.finish_time for task in completed if task.finish_time is not None]), 4) if completed else 0.0,
             "total_replan_count": len(replan_results),
             "successful_replan_count": applied_replan_count,
-            "failed_replan_count": len(replan_results) - applied_replan_count,
+            "benign_skipped_replan_count": benign_skipped_replan_count,
+            "failed_replan_count": max(
+                0,
+                len(replan_results)
+                - applied_replan_count
+                - benign_skipped_replan_count,
+            ),
             "robot_fault_count": sum(1 for robot in robot_states if robot.status == RobotStatus.FAULT),
             "battery_failure_count": energy_metrics["energy_failure_count"],
             "event_count": sum(len(frame.active_events) for frame in frames),
@@ -405,7 +414,31 @@ def _is_applied_replan(result: ReplanResult) -> bool:
     """Treat a replan as successful only after it changed the active plan."""
 
     metadata = result.metadata if isinstance(result.metadata, dict) else {}
-    return bool(result.success and metadata.get("execution_plan_applied") is True)
+    return bool(
+        result.success
+        and not result.skipped
+        and bool(result.old_plan_id)
+        and bool(result.new_plan_id)
+        and result.old_plan_id != result.new_plan_id
+        and metadata.get("execution_plan_applied") is True
+    )
+
+
+def _is_benign_skipped_replan(result: ReplanResult) -> bool:
+    """Return true only for an explicit, evidence-backed no-op outcome."""
+
+    metadata = result.metadata if isinstance(result.metadata, dict) else {}
+    return bool(
+        result.success
+        and result.skipped
+        and result.skipped_reason == "no_replan_required"
+        and bool(result.old_plan_id)
+        and result.old_plan_id == result.new_plan_id
+        and result.new_plan is None
+        and metadata.get("benign_skip") is True
+        and "execution_plan_applied" in metadata
+        and metadata.get("execution_plan_applied") is False
+    )
 
 
 def _status(robot: RuntimeRobotState) -> str:

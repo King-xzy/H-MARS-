@@ -1,5 +1,6 @@
 .env
 .venv/
+.venv-research/
 .uv-cache/
 venv/
 __pycache__/
@@ -14,6 +15,7 @@ outputs/
 tmp/
 validation_outputs/
 .tmp_pytest/
+.tmp/
 runtime_pytest*/
 
 outputs/logs/*.log

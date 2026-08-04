@@ -340,9 +340,14 @@ class OptimizationActionExecutor:
                 ),
             )
             robot = _robots_by_id(context)[robot_id]
+            eligible_points = [
+                point
+                for point in schedule.battery_curve
+                if int(point.time_step) <= start
+            ]
             before = (
-                schedule.battery_curve[-1].battery
-                if schedule.battery_curve
+                max(eligible_points, key=lambda point: point.time_step).battery
+                if eligible_points
                 else float(robot.battery)
             )
             target = max(before, float(action.target_battery))
@@ -464,4 +469,3 @@ def _non_assignment_action_changed(accepted: list[dict[str, Any]]) -> bool:
         }
         for item in accepted
     )
-

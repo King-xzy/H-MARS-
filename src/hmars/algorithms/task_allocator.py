@@ -11,7 +11,11 @@ from pathlib import Path
 from statistics import mean
 from typing import Any
 
-from hmars.algorithms.allocation_scoring import estimate_task_distance, score_robot_task_assignment
+from hmars.algorithms.allocation_scoring import (
+    estimate_task_distance,
+    required_robot_id_for_task,
+    score_robot_task_assignment,
+)
 from hmars.algorithms.auction_allocator import AuctionAllocator
 from hmars.algorithms.battery_model import BatteryModel
 from hmars.algorithms.ortools_allocator import ORToolsAllocator
@@ -60,6 +64,7 @@ class TaskAllocationConfig:
     low_battery_threshold: float = 30.0
     global_load_penalty: float = 0.015
     local_load_penalty: float = 0.01
+    enforce_global_task_capacity: bool = False
     enable_ortools: bool = True
     strict_solver: bool = False
     ortools_max_solve_seconds: float = 5.0
@@ -206,6 +211,12 @@ class TaskAllocator:
                 strategy,
                 self.config.max_tasks_per_robot,
             )
+            _attach_required_robot_constraint_audit(
+                plan,
+                wave.tasks,
+                robots,
+                self.config.low_battery_threshold,
+            )
             plan.plan_id = f"{plan.plan_id}_{wave.wave_id}"
             plan.metrics["wave_id"] = wave.wave_id
             plan.metrics["wave_type"] = wave.metadata.get("wave_type")
@@ -261,6 +272,7 @@ class TaskAllocator:
         actual_strategies: dict[str, str] = {}
         wave_strategy_provenance: dict[str, dict[str, Any]] = {}
         task_strategy_provenance: dict[str, dict[str, Any]] = {}
+        required_robot_constraint_unassigned: list[dict[str, Any]] = []
         battery_model = BatteryModel()
         operational_robot_count = sum(RobotStatus(robot.status) == RobotStatus.IDLE for robot in robots)
         global_task_capacity = math.ceil(
@@ -318,6 +330,15 @@ class TaskAllocator:
                 strategy,
                 max_tasks,
             )
+            required_robot_audit = _attach_required_robot_constraint_audit(
+                wave_plan,
+                wave.tasks,
+                list(virtual_robots.values()),
+                self.config.low_battery_threshold,
+            )
+            required_robot_constraint_unassigned.extend(
+                required_robot_audit["unassigned"]
+            )
             _attach_strategy_provenance(wave_plan, strategy)
             actual_strategy = str(wave_plan.metrics.get("actual_strategy") or wave_plan.strategy_name)
             actual_strategies[wave.wave_id] = actual_strategy
@@ -330,6 +351,10 @@ class TaskAllocator:
                 "solver_wall_time_seconds": wave_plan.metrics.get("solver_wall_time_seconds"),
                 "fallback_used": bool(wave_plan.metrics.get("fallback_used", False)),
                 "fallback_reason": wave_plan.metrics.get("fallback_reason"),
+                "required_robot_assignment_count": required_robot_audit["constraint_count"],
+                "required_robot_constraint_satisfied_count": required_robot_audit["satisfied_count"],
+                "required_robot_constraint_unassigned": required_robot_audit["unassigned"],
+                "required_robot_assignment_override_count": 0,
             }
             source_task_ids = [task.task_id for task in wave.tasks]
             for source_task in wave.tasks:
@@ -356,6 +381,19 @@ class TaskAllocator:
                 existing_provenance.setdefault("task_ids", []).extend(
                     source_task_ids
                 )
+                existing_provenance["required_robot_assignment_count"] = int(
+                    existing_provenance.get("required_robot_assignment_count", 0)
+                ) + int(required_robot_audit["constraint_count"])
+                existing_provenance[
+                    "required_robot_constraint_satisfied_count"
+                ] = int(
+                    existing_provenance.get(
+                        "required_robot_constraint_satisfied_count", 0
+                    )
+                ) + int(required_robot_audit["satisfied_count"])
+                existing_provenance.setdefault(
+                    "required_robot_constraint_unassigned", []
+                ).extend(required_robot_audit["unassigned"])
                 existing_provenance["solver_wall_time_seconds"] = round(
                     float(existing_provenance.get("solver_wall_time_seconds") or 0.0)
                     + float(invocation_provenance.get("solver_wall_time_seconds") or 0.0),
@@ -479,6 +517,12 @@ class TaskAllocator:
         assigned_task_ids = {assignment.task_id for assignment in assignments}
         all_task_ids = [task.task_id for wave in waves for task in wave.tasks]
         unassigned = [task_id for task_id in all_task_ids if task_id not in assigned_task_ids]
+        required_robot_constraint_count = sum(
+            1
+            for wave in waves
+            for task in wave.tasks
+            if required_robot_id_for_task(task)
+        )
         scores = [assignment.score for assignment in assignments]
         unique_actual_strategies = sorted(set(actual_strategies.values()))
         global_actual_strategy = (
@@ -546,6 +590,9 @@ class TaskAllocator:
                 "assignment_fingerprint": assignment_fingerprint,
                 "mrta_global_load_penalty": self.config.global_load_penalty,
                 "mrta_local_load_penalty": self.config.local_load_penalty,
+                "mrta_global_task_capacity_enforced": (
+                    self.config.enforce_global_task_capacity
+                ),
                 "global_deadline_ordering": strategy == "deadline_aware",
                 "deadline_release_policy": (
                     "non_idling_earliest_deadline_among_released"
@@ -553,6 +600,18 @@ class TaskAllocator:
                     else None
                 ),
                 "time_semantics": "absolute_tick_one_grid_edge_per_step",
+                "required_robot_assignment_count": required_robot_constraint_count,
+                "required_robot_assignment_override_count": 0,
+                "required_robot_constraint_satisfied_count": (
+                    required_robot_constraint_count
+                    - len(required_robot_constraint_unassigned)
+                ),
+                "required_robot_constraint_unassigned": (
+                    required_robot_constraint_unassigned
+                ),
+                "required_robot_constraint_enforcement": (
+                    "pre_solver_feasible_pair_hard_constraint"
+                ),
             },
             violations=[f"unassigned_task:{task_id}" for task_id in unassigned],
             explanation=(
@@ -866,9 +925,9 @@ class TaskAllocator:
                 global_load = int(robot.metadata.get("global_task_load", 0))
                 global_capacity = int(robot.metadata.get("global_task_capacity", 0) or 0)
                 if (
-                    self.config.global_load_penalty >= 0.03
+                    self.config.enforce_global_task_capacity
                     and global_capacity > 0
-                    and global_load >= global_capacity
+                    and global_load + local_load >= global_capacity
                 ):
                     continue
                 balance_bonus -= local_load * self.config.local_load_penalty
@@ -1307,6 +1366,79 @@ def build_assignment_fingerprint(assignments: list[ScheduleAssignment] | list[di
         rows.append((str(wave_id or ""), str(task_id or ""), str(robot_id or "")))
     payload = json.dumps(sorted(rows), ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _attach_required_robot_constraint_audit(
+    plan: SchedulePlan,
+    tasks: list[Task],
+    robots: list[Robot],
+    low_battery_threshold: float,
+) -> dict[str, Any]:
+    """Record, without mutating assignments, physical-ownership enforcement.
+
+    Runtime replanning marks picked tasks with ``required_robot_id``.  A
+    transfer to another robot would require an explicit hand-off operation,
+    which H-MARS does not currently model.  The common pair-feasibility gate
+    therefore excludes every non-owner before any MRTA strategy constructs
+    bids, rankings, local-search moves, or CP-SAT decision variables.
+    """
+
+    required_by_task = {
+        task.task_id: required_robot_id
+        for task in tasks
+        if (required_robot_id := required_robot_id_for_task(task)) is not None
+    }
+    assignments_by_task = {
+        assignment.task_id: assignment for assignment in plan.assignments
+    }
+    robots_by_id = {robot.robot_id: robot for robot in robots}
+    tasks_by_id = {task.task_id: task for task in tasks}
+    satisfied = 0
+    unassigned = []
+    for task_id, required_robot_id in sorted(required_by_task.items()):
+        assignment = assignments_by_task.get(task_id)
+        if assignment is not None and assignment.robot_id == required_robot_id:
+            satisfied += 1
+            continue
+        required_robot = robots_by_id.get(required_robot_id)
+        if required_robot is None:
+            reason_code = "required_robot_not_present"
+            reason = f"Required robot {required_robot_id} is not in the planning state."
+        else:
+            score = score_robot_task_assignment(
+                required_robot,
+                tasks_by_id[task_id],
+                context={"low_battery_threshold": low_battery_threshold},
+            )
+            if not score.feasible:
+                reason_code = "required_robot_infeasible"
+                reason = score.reason
+            else:
+                reason_code = "required_robot_capacity_or_solver_unassigned"
+                reason = (
+                    "The required robot is pair-feasible but its bounded task "
+                    "capacity or the solver's unassigned decision prevented assignment."
+                )
+        unassigned.append(
+            {
+                "task_id": task_id,
+                "required_robot_id": required_robot_id,
+                "reason_code": reason_code,
+                "reason": reason,
+            }
+        )
+    plan.metrics["required_robot_assignment_count"] = len(required_by_task)
+    plan.metrics["required_robot_constraint_satisfied_count"] = satisfied
+    plan.metrics["required_robot_constraint_unassigned"] = unassigned
+    plan.metrics["required_robot_assignment_override_count"] = 0
+    plan.metrics["required_robot_constraint_enforcement"] = (
+        "pre_solver_feasible_pair_hard_constraint"
+    )
+    return {
+        "constraint_count": len(required_by_task),
+        "satisfied_count": satisfied,
+        "unassigned": unassigned,
+    }
 
 
 def _attach_strategy_provenance(plan: SchedulePlan, requested_strategy: str) -> None:

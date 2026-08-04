@@ -38,6 +38,10 @@ class TaskAllocatorTool(BaseTool):
             config_values["global_load_penalty"] = max(0.0, float(payload["global_load_penalty"]))
         if payload.get("local_load_penalty") is not None:
             config_values["local_load_penalty"] = max(0.0, float(payload["local_load_penalty"]))
+        if payload.get("enforce_global_task_capacity") is not None:
+            config_values["enforce_global_task_capacity"] = bool(
+                payload["enforce_global_task_capacity"]
+            )
         if payload.get("strict_solver") is not None:
             config_values["strict_solver"] = bool(payload["strict_solver"])
         if payload.get("enable_ortools") is not None:

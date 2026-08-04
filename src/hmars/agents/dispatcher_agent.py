@@ -34,6 +34,11 @@ class DispatcherAgent(BaseAgent):
             if isinstance(state.get("metadata"), dict)
             else None
         )
+        dispatcher_llm_disabled = bool(
+            treatment is not None
+            and treatment.strict_role_ablation
+            and AgentRole.DISPATCHER.value not in treatment.enabled_agent_roles
+        )
         run_kwargs: dict[str, Any] = {
             "data_dir": state.get("data_dir", "data/sample"),
             "deep_evaluation_top_k": 5,
@@ -45,18 +50,63 @@ class DispatcherAgent(BaseAgent):
         state["tool_logs"] = to_jsonable(self.tool_registry.get_call_logs())
         state["metadata"]["tool_count"] = len(self.tool_registry.list_tools())
         if not result.get("success"):
-            state.setdefault("errors", []).append(f"Dispatcher tool chain failed: {result.get('failed_tool_name')}")
+            failed_tool_name = result.get("failed_tool_name")
+            failed_step = next(
+                (
+                    step
+                    for step in reversed(result.get("steps", []))
+                    if isinstance(step, dict) and step.get("success") is False
+                ),
+                {},
+            )
+            root_error = failed_step.get("error") if isinstance(failed_step, dict) else None
+            error_message = f"Dispatcher tool chain failed: {failed_tool_name}"
+            if root_error:
+                error_message = f"{error_message}: {root_error}"
+            state.setdefault("errors", []).append(error_message)
+            state["metadata"]["dispatcher_failure"] = {
+                "failed_tool_name": failed_tool_name,
+                "root_error": root_error,
+                "failed_step": to_jsonable(failed_step),
+            }
+            if dispatcher_llm_disabled:
+                state["metadata"].setdefault("observed_role_ablation", {})[
+                    AgentRole.DISPATCHER.value
+                ] = "algorithm_stage_failed_agent_llm_skipped"
+                state.setdefault("agent_llm_sources", {})["DispatcherAgent"] = (
+                    "disabled_by_experiment_treatment"
+                )
+                return append_event(
+                    state,
+                    "dispatcher",
+                    "Tool chain failed; Dispatcher Agent/LLM role remained disabled by experiment treatment.",
+                    {
+                        "failed_tool_name": failed_tool_name,
+                        "root_error": root_error,
+                    },
+                )
             response = self.call_llm(
                 "dispatcher",
                 {
                     "objective": state.get("user_goal", ""),
-                    "tool_chain_summary": to_jsonable({"success": False, "failed_tool_name": result.get("failed_tool_name")}),
+                    "tool_chain_summary": to_jsonable(
+                        {
+                            "success": False,
+                            "failed_tool_name": failed_tool_name,
+                            "root_error": root_error,
+                        }
+                    ),
                 },
                 response_format="json",
             )
             analysis = self.build_llm_analysis(response, "Dispatcher tool chain failed and requires manual inspection.")
             self.record_llm_analysis(state, "dispatcher_llm_analysis", analysis)
-            return append_event(state, "dispatcher", "Tool chain failed.", {"failed_tool_name": result.get("failed_tool_name")})
+            return append_event(
+                state,
+                "dispatcher",
+                "Tool chain failed.",
+                {"failed_tool_name": failed_tool_name, "root_error": root_error},
+            )
         summary = result.get("summary", {})
         best_plan = result.get("best_plan")
         scored_plans = result.get("scored_plans", [])
@@ -77,11 +127,7 @@ class DispatcherAgent(BaseAgent):
                 "tool_log_path": result.get("tool_log_path"),
             }
         )
-        if (
-            treatment is not None
-            and treatment.strict_role_ablation
-            and AgentRole.DISPATCHER.value not in treatment.enabled_agent_roles
-        ):
+        if dispatcher_llm_disabled:
             state["metadata"].setdefault("observed_role_ablation", {})[
                 AgentRole.DISPATCHER.value
             ] = "algorithm_stage_executed_agent_llm_skipped"

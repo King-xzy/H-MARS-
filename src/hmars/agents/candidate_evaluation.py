@@ -44,7 +44,7 @@ def evaluate_candidate_plans(candidates: list[dict[str, Any]], objective: str) -
             "assignment_count": len(plan.get("assignments", [])),
             "robot_count": len({item.get("robot_id") for item in plan.get("assignments", []) if isinstance(item, dict)}),
             "risk": _objective_risk(metrics, objective),
-            "evidence": _objective_evidence(metrics, objective),
+            "evidence": _objective_evidence(metrics, objective, plan),
         })
     return sorted(rows, key=lambda item: (item["feasible"], item["agent_utility"]), reverse=True)
 
@@ -68,7 +68,12 @@ def enrich_candidate_analysis(
     selected_id = requested if requested in valid_ids else (evaluations[0]["plan_id"] if evaluations else None)
     directives, actions = split_optimization_guidance(raw, agent_name)
     if not directives and not actions:
-        directives = default_directives(agent_name, objective, evaluations)
+        selected_evaluations = _selected_evaluations(evaluations, selected_id)
+        directives, actions = default_guidance(
+            agent_name,
+            objective,
+            selected_evaluations,
+        )
     analysis["selected_plan_id"] = selected_id
     analysis["candidate_evaluations"] = evaluations
     analysis["optimization_directives"] = directives
@@ -135,43 +140,142 @@ def split_optimization_guidance(
     return directives, actions
 
 
-def default_directives(agent_name: str, objective: str, evaluations: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Produce bounded algorithm-changing directives when LLM actions are absent."""
+def default_guidance(
+    agent_name: str,
+    objective: str,
+    evaluations: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Produce evidence-conditioned fallback guidance.
+
+    The fallback is deliberately conservative.  A specialist emits nothing
+    when its observed risk is absent, and it never describes a detector or
+    validator parameter as though it could mutate a schedule.
+    """
+
     evidence = evaluations[0].get("evidence", {}) if evaluations else {}
     selected = evaluations[0].get("plan_id") if evaluations else None
+    strategy = str(evaluations[0].get("strategy_name") or "") if evaluations else ""
     common = {"agent": agent_name, "reason": f"Improve {objective} after comparing all candidates.",
               "evidence": {"selected_plan_id": selected, **evidence}, "confidence": 0.78}
-    mapping = {
-        "deadline": [
-            {**common, "target": "mrta", "parameter": "global_load_penalty", "operation": "set", "value": 0.015,
-             "expected_effect": "Relax an over-constrained cross-wave cap and regenerate deadline-capable task sequences."},
-        ],
-        "load_balance": [
-            {**common, "target": "mrta", "parameter": "global_load_penalty", "operation": "set", "value": 0.015,
-             "expected_effect": "Replace the over-constrained baseline with the validated repository-wide load default."},
-        ],
-        "traffic_safety": [
-            {**common, "target": "mapf", "parameter": "max_time", "operation": "increase", "value": 100,
-             "expected_effect": "Allow MAPF to search safer priority-respecting paths."},
-            {**common, "target": "traffic", "parameter": "critical_conflict_threshold", "operation": "decrease", "value": 1,
-             "expected_effect": "Trigger replanning for lower conflict counts."},
-        ],
-        "energy_safety": [
-            {**common, "target": "mrta", "parameter": "low_battery_threshold", "operation": "increase", "value": 15,
-             "expected_effect": "Prevent unsafe low-battery task assignment."},
-            {**common, "target": "charging", "parameter": "reserve_battery", "operation": "increase", "value": 5,
-             "expected_effect": "Insert safer charging actions before battery exhaustion."},
-        ],
-        "rule_compliance": [
-            {**common, "target": "game_scoring", "parameter": "rule_compliance_weight", "operation": "increase", "value": 0.02,
-             "expected_effect": "Prefer compliant candidates during algorithm-validated selection."},
-        ],
-        "dispatch": [
-            {**common, "target": "mrta", "parameter": "global_load_penalty", "operation": "set", "value": 0.015,
-             "expected_effect": "Regenerate a distinct global task assignment using the multi-agent compromise."},
-        ],
-    }
-    return mapping.get(objective, [])
+    directives: list[dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
+    if objective == "traffic_safety":
+        path_failures = _num(evidence.get("path_failed_count")) + _num(
+            evidence.get("terminal_egress_failed_count")
+        )
+        conflicts = _num(evidence.get("traffic_conflict_count"))
+        if path_failures > 0:
+            directives.append(
+                {
+                    **common,
+                    "target": "mapf",
+                    "parameter": "max_time",
+                    "operation": "increase",
+                    "value": 100,
+                    "expected_effect": (
+                        "Expand the deterministic MAPF feasibility search horizon "
+                        "for observed path failures."
+                    ),
+                }
+            )
+        if conflicts > 0:
+            directives.append(
+                {
+                    **common,
+                    "target": "traffic",
+                    "parameter": "critical_conflict_threshold",
+                    "operation": "decrease",
+                    "value": 1,
+                    "expected_effect": (
+                        "Escalate classification of observed traffic conflicts for "
+                        "the next validated planning decision."
+                    ),
+                }
+            )
+    elif objective == "energy_safety":
+        action_evidence = evidence.get("energy_action_candidate")
+        if isinstance(action_evidence, dict):
+            actions.append(
+                {
+                    "agent": agent_name,
+                    "action_type": "INSERT_CHARGE",
+                    "target_plan_id": selected,
+                    "task_id": action_evidence.get("task_id"),
+                    "robot_id": action_evidence.get("robot_id"),
+                    "charging_position": action_evidence.get("charging_position"),
+                    "target_battery": action_evidence.get("target_battery", 90.0),
+                    "reason": (
+                        "Insert a validated charging interval before the evidenced "
+                        "post-route battery risk."
+                    ),
+                    "evidence": {
+                        "selected_plan_id": selected,
+                        **action_evidence,
+                    },
+                    "confidence": 0.78,
+                    "expected_effect": (
+                        "Add an executable charging action, then rerun MAPF, energy "
+                        "validation, and scoring."
+                    ),
+                }
+            )
+    elif objective in {"deadline", "load_balance"} and strategy == "game_balanced":
+        score_key = (
+            "game_deadline_satisfaction_score"
+            if objective == "deadline"
+            else "game_load_balance_score"
+        )
+        threshold = 0.80 if objective == "deadline" else 0.75
+        observed = _num(evidence.get(score_key), 1.0)
+        if observed < threshold:
+            directives.append(
+                {
+                    **common,
+                    "target": "mrta",
+                    "parameter": "global_load_penalty",
+                    "operation": "increase",
+                    "value": 0.01,
+                    "expected_effect": (
+                        "Continuously penalize cross-wave load in the game-balanced "
+                        "allocator without enabling a hidden capacity constraint."
+                    ),
+                }
+            )
+    elif objective == "dispatch" and _num(evidence.get("unassigned_task_count")) > 0:
+        directives.append(
+            {
+                **common,
+                "target": "mrta",
+                "parameter": "max_tasks_per_robot",
+                "operation": "increase",
+                "value": 1,
+                "expected_effect": (
+                    "Increase bounded MRTA assignment capacity for observed "
+                    "unassigned tasks."
+                ),
+            }
+        )
+    return directives, actions
+
+
+def default_directives(
+    agent_name: str,
+    objective: str,
+    evaluations: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Backward-compatible parameter-only view of fallback guidance."""
+
+    return default_guidance(agent_name, objective, evaluations)[0]
+
+
+def default_actions(
+    agent_name: str,
+    objective: str,
+    evaluations: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return fallback structural actions separately from parameters."""
+
+    return default_guidance(agent_name, objective, evaluations)[1]
 
 
 def candidate_prompt_contract(evaluations: list[dict[str, Any]]) -> dict[str, Any]:
@@ -224,16 +328,119 @@ def _looks_like_action(item: Any, fallback_agent: str) -> bool:
     return True
 
 
-def _objective_evidence(metrics: dict[str, Any], objective: str) -> dict[str, Any]:
+def _objective_evidence(
+    metrics: dict[str, Any],
+    objective: str,
+    plan: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     keys = {
         "deadline": ["deadline_satisfaction_score", "game_deadline_satisfaction_score", "assigned_task_count", "unassigned_task_count"],
         "load_balance": ["game_load_balance_score", "load_balance_score", "idle_robot_count", "assigned_task_count"],
-        "traffic_safety": ["game_traffic_safety_score", "traffic_conflict_count", "traffic_severity_score", "deadlock_risk_count"],
+        "traffic_safety": [
+            "game_traffic_safety_score",
+            "traffic_conflict_count",
+            "traffic_severity_score",
+            "deadlock_risk_count",
+            "path_failed_count",
+            "terminal_egress_failed_count",
+        ],
         "energy_safety": ["game_energy_safety_score", "energy_risk_score", "energy_low_battery_robot_count", "queue_for_charging_count"],
         "rule_compliance": ["game_rule_compliance_score", "rule_compliance_score", "rule_violation_count", "rule_critical_violation_count"],
         "dispatch": ["game_total_score", "completion_rate", "assigned_task_count", "unassigned_task_count"],
     }.get(objective, ["game_total_score"])
-    return {key: metrics.get(key) for key in keys if key in metrics}
+    evidence = {key: metrics.get(key) for key in keys if key in metrics}
+    if objective == "energy_safety" and isinstance(plan, dict):
+        action_candidate = _energy_action_candidate(plan, metrics)
+        if action_candidate is not None:
+            evidence["energy_action_candidate"] = action_candidate
+    return evidence
+
+
+def _selected_evaluations(
+    evaluations: list[dict[str, Any]], selected_id: str | None
+) -> list[dict[str, Any]]:
+    if not selected_id:
+        return evaluations
+    return sorted(
+        evaluations,
+        key=lambda item: str(item.get("plan_id") or "") != str(selected_id),
+    )
+
+
+def _energy_action_candidate(
+    plan: dict[str, Any], metrics: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Build one complete, referenced charge action or fail closed."""
+
+    assignments = {
+        str(item.get("task_id")): str(item.get("robot_id"))
+        for item in plan.get("assignments", [])
+        if isinstance(item, dict) and item.get("task_id") and item.get("robot_id")
+    }
+    schedules = [
+        item for item in plan.get("robot_schedules", []) if isinstance(item, dict)
+    ]
+    charging_positions: list[dict[str, Any]] = []
+    for schedule in schedules:
+        for action in schedule.get("charging_actions", []) or []:
+            if not isinstance(action, dict):
+                continue
+            position = action.get("charging_position")
+            if isinstance(position, dict) and {"x", "y"}.issubset(position):
+                charging_positions.append(
+                    {"x": int(position["x"]), "y": int(position["y"])}
+                )
+    if not charging_positions:
+        return None
+    unique_positions = {
+        (item["x"], item["y"]): item for item in charging_positions
+    }
+    position = unique_positions[sorted(unique_positions)[0]]
+
+    details = [
+        item
+        for item in metrics.get("energy_robot_details", []) or []
+        if isinstance(item, dict)
+        and item.get("segment_type", "task_assignment") == "task_assignment"
+        and int(item.get("applied_planned_charging_actions", 0) or 0) == 0
+    ]
+    severity = {"infeasible": 0, "critical": 1, "low_battery": 2, "warning": 3}
+    details.sort(
+        key=lambda item: (
+            severity.get(str(item.get("risk_level") or ""), 9),
+            float(
+                item["remaining_battery"]
+                if item.get("remaining_battery") is not None
+                else 101.0
+            ),
+            int(
+                item["sequence_index"]
+                if item.get("sequence_index") is not None
+                else 10**9
+            ),
+            str(item.get("task_id") or ""),
+        )
+    )
+    for detail in details:
+        risk_level = str(detail.get("risk_level") or "")
+        if risk_level not in severity and detail.get("feasible") is not False:
+            continue
+        task_id = str(detail.get("task_id") or "")
+        robot_id = str(detail.get("robot_id") or "")
+        if not task_id or not robot_id or assignments.get(task_id) != robot_id:
+            continue
+        return {
+            "task_id": task_id,
+            "robot_id": robot_id,
+            "charging_position": position,
+            "target_battery": 90.0,
+            "risk_level": risk_level or "infeasible",
+            "remaining_battery": detail.get("remaining_battery"),
+            "battery_before": detail.get("battery_before"),
+            "sequence_index": detail.get("sequence_index"),
+            "evidence_source": "energy_robot_details",
+        }
+    return None
 
 
 def _objective_risk(metrics: dict[str, Any], objective: str) -> str:

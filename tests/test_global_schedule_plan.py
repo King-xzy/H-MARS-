@@ -1,5 +1,6 @@
 """Regression tests for repository-wide schedule semantics."""
 
+import math
 from statistics import pstdev
 
 from hmars.algorithms.path_planning_service import PathPlanningService
@@ -104,3 +105,44 @@ def test_global_load_penalty_changes_assignments_and_reduces_maximum_queue() -> 
     assert optimized_signature != baseline_signature
     assert optimized_max <= baseline_max
     assert pstdev(optimized_loads) < pstdev(baseline_loads)
+    assert baseline.metrics["mrta_global_task_capacity_enforced"] is False
+    assert optimized.metrics["mrta_global_task_capacity_enforced"] is False
+
+
+def test_global_capacity_is_an_explicit_gate_not_a_penalty_side_effect() -> None:
+    state = WarehouseRepository("data/sample").load_state()
+    waves = WESService(current_time=0).run(state)["waves"]
+
+    continuous = TaskAllocator(
+        TaskAllocationConfig(
+            strategies=["game_balanced"],
+            global_load_penalty=0.20,
+            enforce_global_task_capacity=False,
+        )
+    ).allocate_waves(waves, state.robots, state.warehouse_map)[0]
+    capacity_gated = TaskAllocator(
+        TaskAllocationConfig(
+            strategies=["game_balanced"],
+            global_load_penalty=0.20,
+            enforce_global_task_capacity=True,
+        )
+    ).allocate_waves(waves, state.robots, state.warehouse_map)[0]
+
+    assert continuous.metrics["mrta_global_load_penalty"] == 0.20
+    assert continuous.metrics["mrta_global_task_capacity_enforced"] is False
+    assert capacity_gated.metrics["mrta_global_load_penalty"] == 0.20
+    assert capacity_gated.metrics["mrta_global_task_capacity_enforced"] is True
+    operational_robot_count = sum(
+        not item.status.startswith("ineligible_")
+        for item in capacity_gated.robot_schedules
+    )
+    expected_capacity = math.ceil(
+        len(capacity_gated.task_records) / operational_robot_count
+    )
+    gated_loads = [
+        len(item.task_sequence)
+        for item in capacity_gated.robot_schedules
+        if not item.status.startswith("ineligible_")
+    ]
+    assert max(gated_loads) <= expected_capacity
+    assert capacity_gated.metrics["unassigned_task_count"] == 0

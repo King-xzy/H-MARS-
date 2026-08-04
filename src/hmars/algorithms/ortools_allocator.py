@@ -5,7 +5,10 @@ from __future__ import annotations
 import time
 from statistics import mean
 
-from hmars.algorithms.allocation_scoring import score_robot_task_assignment
+from hmars.algorithms.allocation_scoring import (
+    AllocationScoreResult,
+    score_robot_task_assignment,
+)
 from hmars.algorithms.auction_allocator import AuctionAllocator
 from hmars.core.models import Robot, ScheduleAssignment, SchedulePlan, Task
 
@@ -53,29 +56,10 @@ class ORToolsAllocator:
         except ImportError:
             return self._unavailable_or_fallback(tasks, robots, "OR-Tools import failed", started)
 
-        feasible_scores: dict[tuple[int, int], float] = {}
-        score_records: dict[tuple[int, int], object] = {}
-        hard_risk_proxy: dict[tuple[int, int], int] = {}
-        for robot_index, robot in enumerate(robots):
-            for task_index, task in enumerate(tasks):
-                score = score_robot_task_assignment(
-                    robot,
-                    task,
-                    self.current_time,
-                    {"low_battery_threshold": self.low_battery_threshold},
-                )
-                if score.feasible:
-                    feasible_scores[(robot_index, task_index)] = score.score
-                    score_records[(robot_index, task_index)] = score
-                    distance = float(score.components.get("estimated_distance", 0.0))
-                    projected_battery = float(robot.battery) - distance * 0.35
-                    hard_risk_proxy[(robot_index, task_index)] = int(
-                        projected_battery < 10.0
-                        or (
-                            float(robot.battery) < self.low_battery_threshold
-                            and distance > 20.0
-                        )
-                    )
+        feasible_scores, score_records, hard_risk_proxy = self._feasible_pair_domain(
+            tasks,
+            robots,
+        )
 
         if not feasible_scores:
             return self._fallback(
@@ -164,6 +148,42 @@ class ORToolsAllocator:
             elapsed_seconds=time.perf_counter() - started,
             hard_risk_pair_count=sum(hard_risk_proxy.values()),
         )
+
+    def _feasible_pair_domain(
+        self,
+        tasks: list[Task],
+        robots: list[Robot],
+    ) -> tuple[
+        dict[tuple[int, int], float],
+        dict[tuple[int, int], AllocationScoreResult],
+        dict[tuple[int, int], int],
+    ]:
+        """Build the only robot-task pairs allowed to become CP-SAT variables."""
+
+        feasible_scores: dict[tuple[int, int], float] = {}
+        score_records: dict[tuple[int, int], AllocationScoreResult] = {}
+        hard_risk_proxy: dict[tuple[int, int], int] = {}
+        for robot_index, robot in enumerate(robots):
+            for task_index, task in enumerate(tasks):
+                score = score_robot_task_assignment(
+                    robot,
+                    task,
+                    self.current_time,
+                    {"low_battery_threshold": self.low_battery_threshold},
+                )
+                if score.feasible:
+                    feasible_scores[(robot_index, task_index)] = score.score
+                    score_records[(robot_index, task_index)] = score
+                    distance = float(score.components.get("estimated_distance", 0.0))
+                    projected_battery = float(robot.battery) - distance * 0.35
+                    hard_risk_proxy[(robot_index, task_index)] = int(
+                        projected_battery < 10.0
+                        or (
+                            float(robot.battery) < self.low_battery_threshold
+                            and distance > 20.0
+                        )
+                    )
+        return feasible_scores, score_records, hard_risk_proxy
 
     def _unavailable_or_fallback(
         self,

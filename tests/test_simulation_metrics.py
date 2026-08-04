@@ -180,3 +180,57 @@ def test_replan_success_counts_only_plan_changes_applied_to_runtime() -> None:
     assert metrics["total_replan_count"] == 2
     assert metrics["successful_replan_count"] == 1
     assert metrics["failed_replan_count"] == 1
+
+
+def test_benign_no_replan_required_is_neither_applied_nor_failed() -> None:
+    frame = SimulationFrame(time_step=0, robot_states=[], task_states=[])
+    benign = ReplanResult(
+        replan_id="benign-noop",
+        reason="impact already resolved",
+        affected_tasks=[],
+        old_plan_id="plan-0",
+        new_plan_id="plan-0",
+        success=True,
+        skipped=True,
+        skipped_reason="no_replan_required",
+        metadata={
+            "execution_plan_applied": False,
+            "benign_skip": True,
+        },
+    )
+
+    metrics = SimulationMetricsCalculator().calculate(
+        [frame],
+        SchedulePlan(plan_id="plan-0", strategy_name="s", assignments=[]),
+        [benign],
+    )
+
+    assert metrics["total_replan_count"] == 1
+    assert metrics["successful_replan_count"] == 0
+    assert metrics["failed_replan_count"] == 0
+    assert metrics["benign_skipped_replan_count"] == 1
+
+
+def test_ambiguous_benign_label_counts_as_failed_replan() -> None:
+    frame = SimulationFrame(time_step=0, robot_states=[], task_states=[])
+    ambiguous = ReplanResult(
+        replan_id="ambiguous-noop",
+        reason="unverified label",
+        affected_tasks=[],
+        old_plan_id="plan-0",
+        new_plan_id="plan-0",
+        success=True,
+        skipped=True,
+        skipped_reason="no_replan_required",
+        metadata={"benign_skip": True},
+    )
+
+    metrics = SimulationMetricsCalculator().calculate(
+        [frame],
+        SchedulePlan(plan_id="plan-0", strategy_name="s", assignments=[]),
+        [ambiguous],
+    )
+
+    assert metrics["successful_replan_count"] == 0
+    assert metrics["benign_skipped_replan_count"] == 0
+    assert metrics["failed_replan_count"] == 1

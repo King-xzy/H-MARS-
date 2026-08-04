@@ -14,15 +14,23 @@ from hmars.core.models import (
     RobotTaskSequence,
     ScheduleAssignment,
     SchedulePlan,
+    TerminalEgressPlan,
     WarehouseMap,
+    WarehouseState,
 )
 from hmars.simulation.replan_service import (
     ReplanConfig,
     ReplanService,
+    _expand_path_dependent_suffix,
     _execution_start_time,
+    _fingerprint_comparison,
     _merge_local_plan,
+    _persistent_blocked_cells,
+    _terminal_egress_replacement_robot_ids,
 )
+from hmars.simulation.impact_analyzer import ReplanImpact
 from hmars.simulation.runtime_reservations import (
+    MergedPlanSafetyResult,
     MergedPlanSafetyValidator,
     RuntimeReservationContext,
 )
@@ -613,3 +621,392 @@ def test_replan_local_safe_policy_never_expands_or_uses_global_fallback() -> Non
     )
 
     assert scopes == [("local", {"t1"}, {"r1"})]
+
+
+def test_path_dependency_closure_replans_downstream_robot_suffix_only() -> None:
+    plan = SchedulePlan(
+        plan_id="dependency-chain",
+        strategy_name="test",
+        assignments=[
+            _assignment("before", "r1", [(1, 0, 0)]),
+            _assignment("affected", "r1", [(2, 1, 0)]),
+            _assignment("after", "r1", [(3, 2, 0)]),
+            _assignment("independent", "r2", [(2, 0, 1)]),
+        ],
+    )
+
+    expanded = _expand_path_dependent_suffix(
+        plan,
+        {"affected"},
+        {"before", "affected", "after", "independent"},
+    )
+
+    assert expanded == {"affected", "after"}
+
+
+def test_global_scope_plan_id_and_dual_fingerprints_are_truthful() -> None:
+    current = SchedulePlan(
+        plan_id="active",
+        strategy_name="test",
+        assignments=[_assignment("task", "r1", [(1, 0, 0)])],
+    )
+    local = SchedulePlan(
+        plan_id="candidate",
+        strategy_name="test",
+        assignments=[_assignment("task", "r1", [(2, 0, 0), (3, 1, 0)])],
+    )
+
+    merged = _merge_local_plan(
+        current,
+        local,
+        {"task"},
+        1,
+        paths_are_absolute=True,
+        scope_name="global",
+    )
+
+    assert "_global_replan_" in merged.plan_id
+    assert "_local_replan_" not in merged.plan_id
+    assert merged.metrics["runtime_global_replan"] is True
+    assert merged.metrics["runtime_local_replan"] is False
+    assert len(merged.metrics["schedule_fingerprint"]) == 64
+    assert len(merged.metrics["path_fingerprint"]) == 64
+
+
+def test_persistent_blocked_cells_survive_unrelated_later_event() -> None:
+    store = _store([("r1", 0, 0)], ["task"])
+    store.blocked_cells.add((1, 2))
+    trigger = ReplanTrigger(
+        trigger_id="battery-event",
+        time_step=10,
+        reason="battery deviation",
+        metadata={"blocked_cells": [{"x": 3, "y": 4}]},
+    )
+
+    assert _persistent_blocked_cells(trigger, store) == {(1, 2), (3, 4)}
+
+
+def test_task_transfer_replaces_source_and_destination_terminal_egress() -> None:
+    def egress(robot_id: str, task_id: str, y: int) -> TerminalEgressPlan:
+        path = _path(robot_id, [(5, 2, y), (6, 1, y)])
+        return TerminalEgressPlan(
+            egress_id=f"egress-{robot_id}-{task_id}",
+            robot_id=robot_id,
+            after_task_id=task_id,
+            planned_start_time=5,
+            planned_end_time=6,
+            path=path,
+            destination_id=f"parking-{robot_id}",
+            destination_position=Position(x=1, y=y),
+        )
+
+    current = SchedulePlan(
+        plan_id="active",
+        strategy_name="test",
+        assignments=[_assignment("transferred", "r1", [(1, 0, 0), (4, 2, 0)])],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                task_sequence=["transferred"],
+                terminal_egress=egress("r1", "transferred", 0),
+            )
+        ],
+    )
+    local = SchedulePlan(
+        plan_id="local",
+        strategy_name="test",
+        assignments=[_assignment("transferred", "r2", [(2, 0, 1), (4, 2, 1)])],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r2",
+                task_sequence=["transferred"],
+                terminal_egress=egress("r2", "transferred", 1),
+            )
+        ],
+    )
+    replacement_ids = _terminal_egress_replacement_robot_ids(
+        current,
+        local,
+        {"transferred"},
+    )
+
+    merged = _merge_local_plan(
+        current,
+        local,
+        {"transferred"},
+        1,
+        paths_are_absolute=True,
+        terminal_egress_replacement_robot_ids=replacement_ids,
+    )
+    schedules = {item.robot_id: item for item in merged.robot_schedules}
+
+    assert replacement_ids == {"r1", "r2"}
+    assert schedules["r1"].terminal_egress is None
+    assert schedules["r2"].terminal_egress is not None
+    assert schedules["r2"].terminal_egress.after_task_id == "transferred"
+
+
+def test_validator_rejects_reassignment_of_already_carried_payload() -> None:
+    plan = SchedulePlan(
+        plan_id="illegal-handoff",
+        strategy_name="test",
+        assignments=[_assignment("carried", "r2", [(1, 1, 0)])],
+    )
+    store = RuntimeStateStore(
+        [
+            RuntimeRobotState(
+                robot_id="r1",
+                position=Position(x=0, y=0),
+                battery=80,
+                status=RobotStatus.BUSY,
+            ),
+            RuntimeRobotState(
+                robot_id="r2",
+                position=Position(x=1, y=0),
+                battery=80,
+                status=RobotStatus.IDLE,
+            ),
+        ],
+        [
+            RuntimeTaskState(
+                task_id="carried",
+                assigned_robot_id="r1",
+                status=TaskStatus.RUNNING,
+                pickup_done=True,
+            )
+        ],
+    )
+
+    result = MergedPlanSafetyValidator().validate(
+        plan,
+        store,
+        _map(),
+        [],
+        current_time=0,
+    )
+
+    assert result.feasible is False
+    assert "carried_task_robot_mismatch" in {
+        item["code"] for item in result.violations
+    }
+
+
+def test_execution_preview_detects_hold_collision_hidden_by_ideal_paths() -> None:
+    plan = SchedulePlan(
+        plan_id="execution-semantic-conflict",
+        strategy_name="test",
+        assignments=[
+            _assignment(
+                "delayed",
+                "r1",
+                [(1, 0, 0), (2, 1, 0), (3, 2, 0)],
+            ),
+            _assignment(
+                "moving",
+                "r2",
+                [(1, 0, 1), (2, 0, 0), (3, 0, 0)],
+            ),
+        ],
+        metrics={"task_service_start_times": {"delayed": 3, "moving": 1}},
+    )
+    store = _store(
+        [("r1", 0, 0), ("r2", 0, 1)],
+        ["delayed", "moving"],
+    )
+
+    result = MergedPlanSafetyValidator().validate(
+        plan,
+        store,
+        _map(),
+        [],
+        current_time=0,
+        execution_affected_task_ids={"delayed", "moving"},
+    )
+
+    codes = {item["code"] for item in result.violations}
+    assert result.feasible is False
+    assert "execution_preview_vertex_conflict" in codes
+    assert "execution_preview_path_discontinuity" in codes
+
+
+def test_execution_preview_is_fail_closed_for_every_replan_scope() -> None:
+    """All scope labels use the same runtime-semantic acceptance boundary."""
+
+    scopes = {
+        "local": "_local_replan_",
+        "expanded_local": "_expanded_local_replan_",
+        "global": "_global_replan_",
+        "global_fallback": "_global_fallback_replan_",
+    }
+    current = SchedulePlan(
+        plan_id="active",
+        strategy_name="test",
+        assignments=[],
+    )
+    safe_candidate = SchedulePlan(
+        plan_id="safe-candidate",
+        strategy_name="test",
+        assignments=[
+            _assignment("left", "r1", [(1, 0, 0), (2, 1, 0)]),
+            _assignment("right", "r2", [(1, 0, 2), (2, 1, 2)]),
+        ],
+        metrics={"task_service_start_times": {"left": 1, "right": 1}},
+    )
+    unsafe_candidate = SchedulePlan(
+        plan_id="unsafe-candidate",
+        strategy_name="test",
+        assignments=[
+            _assignment("delayed", "r1", [(1, 0, 0), (2, 1, 0), (3, 2, 0)]),
+            _assignment("moving", "r2", [(1, 0, 1), (2, 0, 0), (3, 0, 0)]),
+        ],
+        metrics={"task_service_start_times": {"delayed": 3, "moving": 1}},
+    )
+
+    outcomes: dict[str, tuple[bool, bool]] = {}
+    for scope_name, expected_id_token in scopes.items():
+        safe_store = _store(
+            [("r1", 0, 0), ("r2", 0, 2)],
+            ["left", "right"],
+        )
+        safe_plan = _merge_local_plan(
+            current,
+            safe_candidate,
+            {"left", "right"},
+            0,
+            paths_are_absolute=True,
+            scope_name=scope_name,
+        )
+        safe_result = MergedPlanSafetyValidator().validate(
+            safe_plan,
+            safe_store,
+            _map(),
+            [],
+            current_time=0,
+            execution_affected_task_ids={"left", "right"},
+        )
+
+        unsafe_store = _store(
+            [("r1", 0, 0), ("r2", 0, 1)],
+            ["delayed", "moving"],
+        )
+        unsafe_plan = _merge_local_plan(
+            current,
+            unsafe_candidate,
+            {"delayed", "moving"},
+            0,
+            paths_are_absolute=True,
+            scope_name=scope_name,
+        )
+        unsafe_result = MergedPlanSafetyValidator().validate(
+            unsafe_plan,
+            unsafe_store,
+            _map(),
+            [],
+            current_time=0,
+            execution_affected_task_ids={"delayed", "moving"},
+        )
+        unsafe_codes = {item["code"] for item in unsafe_result.violations}
+
+        assert expected_id_token in safe_plan.plan_id
+        assert safe_result.feasible is True, (scope_name, safe_result.violations)
+        assert unsafe_result.feasible is False
+        assert "execution_preview_vertex_conflict" in unsafe_codes
+        outcomes[scope_name] = (safe_result.feasible, unsafe_result.feasible)
+
+    assert outcomes == {
+        "local": (True, False),
+        "expanded_local": (True, False),
+        "global": (True, False),
+        "global_fallback": (True, False),
+    }
+
+
+def test_replan_fingerprint_comparison_does_not_treat_missing_as_equal() -> None:
+    empty = SchedulePlan(plan_id="empty", strategy_name="test", assignments=[])
+    planned = SchedulePlan(
+        plan_id="planned",
+        strategy_name="test",
+        assignments=[_assignment("task", "r1", [(1, 0, 0), (2, 1, 0)])],
+    )
+
+    evidence = _fingerprint_comparison(empty, planned)
+
+    assert evidence["fingerprint_comparison"] == "unverifiable"
+    assert evidence["fingerprint_verifiable"] is False
+    assert evidence["execution_changed"] is False
+
+
+def test_replan_result_propagates_terminal_egress_replacement_robot_ids(
+    monkeypatch,
+) -> None:
+    current = SchedulePlan(
+        plan_id="active",
+        strategy_name="test",
+        assignments=[_assignment("task", "r1", [(1, 0, 0), (2, 1, 0)])],
+    )
+    proposed = SchedulePlan(
+        plan_id="proposed",
+        strategy_name="test",
+        assignments=[_assignment("task", "r2", [(1, 0, 1), (2, 1, 1)])],
+        metrics={
+            "runtime_terminal_egress_replacement_robot_ids": ["r1", "r2"]
+        },
+    )
+    store = _store([("r1", 0, 0), ("r2", 0, 1)], ["task"])
+    store.get_task("task").assigned_robot_id = "r1"
+    state = WarehouseState(
+        warehouse_map=_map(),
+        orders=[],
+        robots=[],
+        shelves=[],
+        chargers=[],
+        items=[],
+    )
+    trigger = ReplanTrigger(
+        trigger_id="transfer-trigger",
+        event_id="transfer-event",
+        time_step=0,
+        reason="task transfer",
+        affected_robot_ids=["r1"],
+        affected_task_ids=["task"],
+    )
+
+    class Context:
+        @staticmethod
+        def to_metadata() -> dict:
+            return {}
+
+    service = ReplanService(config=ReplanConfig(policy="local_safe"))
+    monkeypatch.setattr(
+        service.impact_analyzer,
+        "analyze",
+        lambda *args, **kwargs: ReplanImpact(
+            affected_task_ids=("task",),
+            affected_robot_ids=("r1",),
+            candidate_robot_ids=("r1", "r2"),
+            reason="test",
+        ),
+    )
+    monkeypatch.setattr(
+        service,
+        "_attempt_replan",
+        lambda **kwargs: {
+            "trace": {"scope": "local", "accepted": True},
+            "new_plan": proposed,
+            "local_plan": proposed,
+            "validation": MergedPlanSafetyResult(feasible=True),
+            "reservation_context": Context(),
+            "affected_egress_robot_ids": ["r1", "r2"],
+        },
+    )
+
+    result = service.replan(
+        trigger,
+        state,
+        current,
+        store,
+        list(store.tasks.values()),
+    )
+
+    assert result.success is True
+    assert result.metadata["affected_egress_robot_ids"] == ["r1", "r2"]

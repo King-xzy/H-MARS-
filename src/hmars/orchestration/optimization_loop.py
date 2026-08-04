@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from copy import deepcopy
 from dataclasses import asdict, dataclass
@@ -19,7 +20,11 @@ from hmars.orchestration.experiment_treatment import (
 )
 from hmars.orchestration.llm_optimization_advisor import LLMOptimizationAdvisor
 from hmars.orchestration.optimization_action import parse_optimization_actions
-from hmars.orchestration.optimization_directive import OptimizationDirective, ParameterValidator
+from hmars.orchestration.optimization_directive import (
+    ContextualParameterValidator,
+    OptimizationDirective,
+    ParameterValidator,
+)
 from hmars.orchestration.optimization_scope import OptimizationScope
 from hmars.orchestration.plan_quality_gate import PlanQualityGate, PlanQualityGateConfig
 from hmars.rag.serialization import to_jsonable
@@ -81,6 +86,8 @@ class OptimizationLoop:
         agent_opinions: list[dict[str, Any]] | None = None,
         data_dir: str = "data/sample",
         experiment_treatment: ExperimentTreatment | dict[str, Any] | str | None = None,
+        workflow_phase: str = "primary",
+        optimization_session_id: str | None = None,
     ) -> dict[str, Any]:
         """Run bounded multi-round optimization while preserving the algorithm validation boundary."""
 
@@ -137,6 +144,7 @@ class OptimizationLoop:
             stopped_reason = "max_optimization_rounds_reached"
             for round_number in range(1, max_rounds + 1):
                 previous_candidates = final_candidates
+                source_plan_id = final_best.get("plan_id")
                 if treatment is None or treatment.optimization_advisor_enabled:
                     latest_advice = LLMOptimizationAdvisor(self.llm_service).advise(
                         user_goal,
@@ -157,6 +165,8 @@ class OptimizationLoop:
                     self.config.max_deep_evaluation_top_k,
                     run_id,
                     treatment,
+                    candidate_plans=final_candidates,
+                    current_plan=final_best,
                 )
                 generated_result: dict[str, Any] = {}
                 regenerated = False
@@ -178,8 +188,23 @@ class OptimizationLoop:
                     if generated_result.get("success"):
                         regenerated_plans = generated_result.get("scored_plans", [])
                         if isinstance(regenerated_plans, list) and regenerated_plans:
+                            guidance_consumed = _accepted_guidance_was_consumed(
+                                profile, generated_result
+                            )
                             final_candidates = _version_regenerated_plans(
-                                regenerated_plans, run_id, round_number
+                                regenerated_plans,
+                                run_id,
+                                round_number,
+                                optimization_phase=(
+                                    f"{workflow_phase}:{optimization_scope.value}"
+                                ),
+                                optimization_content={
+                                    "optimization_session_id": optimization_session_id,
+                                    "source_plan_id": source_plan_id,
+                                    "profile": profile,
+                                },
+                                previous_candidates=previous_candidates,
+                                generated_by_agent_directives=guidance_consumed,
                             )
                             regenerated = True
 
@@ -193,6 +218,10 @@ class OptimizationLoop:
                     )
                 score_adjustments.extend({"round": round_number, **item} for item in round_adjustments)
                 proposed_best = _select_best_candidate(ranked_candidates, final_best)
+                regenerated_candidate_summary = _summarize_regenerated_candidates(
+                    previous_candidates,
+                    ranked_candidates,
+                )
                 proposed_gate = self.quality_gate.evaluate(
                     proposed_best,
                     ranked_candidates,
@@ -211,6 +240,18 @@ class OptimizationLoop:
                         self.tool_chain_runner.restore_cache(cache_snapshot)
                     stagnant_rounds += 1
                 round_score = _base_score(final_best)
+                proposal_causality = _build_round_proposal_causality(
+                    profile,
+                    generated_result,
+                    regenerated_candidate_summary,
+                    round_number=round_number,
+                    regenerated=regenerated,
+                    adopted=adopted,
+                    proposed_plan_id=proposed_best.get("plan_id"),
+                    adopted_plan_id=(
+                        final_best.get("plan_id") if adopted else None
+                    ),
+                )
                 rounds.append(
                     {
                         "round": round_number,
@@ -224,12 +265,18 @@ class OptimizationLoop:
                         "rejected_structural_actions": profile.get("rejected_structural_actions", []),
                         "structural_action_report": generated_result.get("structural_action_report", {}),
                         "optimization_scope": optimization_scope.value,
+                        "workflow_phase": workflow_phase,
+                        "optimization_session_id": optimization_session_id,
+                        "source_plan_id": source_plan_id,
                         "recomputed_stages": list(optimization_scope.stages),
                         "candidate_count": len(ranked_candidates),
                         "regenerated_candidate_count": len(ranked_candidates) if regenerated else 0,
                         "regeneration_integrity_failures": regeneration_integrity_failures,
                         "reranked_candidate_count": len(ranked_candidates),
                         "proposed_plan_id": proposed_best.get("plan_id"),
+                        "proposed_rerank_winner_id": proposed_best.get("plan_id"),
+                        "regenerated_candidate_summary": regenerated_candidate_summary,
+                        "proposal_causality": proposal_causality,
                         "new_best_plan_id": final_best.get("plan_id"),
                         "new_best_score": round_score,
                         "selection_score": _plan_score(final_best),
@@ -279,12 +326,20 @@ class OptimizationLoop:
 
         trace = {
             "run_id": run_id,
+            "workflow_phase": workflow_phase,
+            "optimization_session_id": optimization_session_id,
             "created_at": utc_now_str(),
             "max_optimization_rounds": max_rounds,
             "experiment_treatment": (
                 treatment.model_dump(mode="json") if treatment is not None else None
             ),
             "rounds": rounds,
+            "proposal_causality": [
+                item
+                for round_item in rounds[1:]
+                for item in round_item.get("proposal_causality", [])
+                if isinstance(item, dict)
+            ],
             "initial_plan_id": current_best.get("plan_id"),
             "initial_quality_level": initial_gate.get("quality_level"),
             "final_plan_id": final_best.get("plan_id"),
@@ -367,7 +422,9 @@ def _merge_agent_guidance(advice: dict[str, Any], opinions: list[dict[str, Any]]
         )
         for item in structural_actions
     }
-    agents_with_parameter_directives = {str(item.get("agent")) for item in parameter_directives}
+    agents_with_executable_guidance = {
+        str(item.get("agent")) for item in parameter_directives
+    } | {str(item.get("agent")) for item in structural_actions}
     for opinion in opinions:
         if not isinstance(opinion, dict):
             continue
@@ -378,7 +435,7 @@ def _merge_agent_guidance(advice: dict[str, Any], opinions: list[dict[str, Any]]
             key = (str(directive.get("agent")), str(directive.get("target")), str(directive.get("parameter")))
             if key not in directive_keys:
                 parameter_directives.append(deepcopy(directive)); directive_keys.add(key)
-                agents_with_parameter_directives.add(str(directive.get("agent")))
+                agents_with_executable_guidance.add(str(directive.get("agent")))
         for action in metadata.get("optimization_actions", []):
             if not isinstance(action, dict):
                 continue
@@ -392,8 +449,9 @@ def _merge_agent_guidance(advice: dict[str, Any], opinions: list[dict[str, Any]]
             if key not in structural_keys:
                 structural_actions.append(deepcopy(action))
                 structural_keys.add(key)
+                agents_with_executable_guidance.add(str(action.get("agent")))
     for item in _agent_guidance_summary(opinions):
-        if str(item.get("agent_name")) in agents_with_parameter_directives:
+        if str(item.get("agent_name")) in agents_with_executable_guidance:
             continue
         action = item.get("action")
         objective = item.get("objective")
@@ -426,24 +484,649 @@ def _merge_agent_guidance(advice: dict[str, Any], opinions: list[dict[str, Any]]
 
 
 def _version_regenerated_plans(
-    plans: list[dict[str, Any]], run_id: str, round_number: int,
+    plans: list[dict[str, Any]],
+    run_id: str,
+    round_number: int,
+    *,
+    optimization_phase: str = "algorithm_regeneration",
+    optimization_content: dict[str, Any] | None = None,
+    previous_candidates: list[dict[str, Any]] | None = None,
+    generated_by_agent_directives: bool = False,
 ) -> list[dict[str, Any]]:
-    """Give algorithm-regenerated candidates immutable, traceable plan versions."""
+    """Give regenerated candidates deterministic, content-bound versions.
+
+    A run/round token alone is insufficient: retries or distinct incremental
+    phases inside the same run can otherwise overwrite one another.  The
+    version digest therefore binds the full run identity, round, phase,
+    executable profile, candidate lineage, and semantic plan content.
+    """
 
     versioned = []
-    run_token = str(run_id).replace("-", "")[:8] or "run"
+    content_hash = _stable_digest(
+        _stable_optimization_content(optimization_content or {})
+    )
+    previous = [
+        item
+        for item in (previous_candidates or [])
+        if isinstance(item, dict)
+    ]
     for plan in plans:
         if not isinstance(plan, dict):
             continue
         item = deepcopy(plan)
-        base_plan_id = str(item.get("plan_id") or "candidate")
-        item["plan_id"] = f"{base_plan_id}__opt_r{round_number}_{run_token}"
         metrics = item.setdefault("metrics", {})
-        metrics["base_plan_id"] = base_plan_id
+        lineage_id = _candidate_lineage_id(item)
+        parent = _match_lineage_candidate(item, previous)
+        parent_plan_id = parent.get("plan_id") if isinstance(parent, dict) else None
+        semantic_hash = _stable_digest(_semantic_plan_content(item))
+        version_hash = _stable_digest(
+            {
+                "run_id": str(run_id),
+                "optimization_round": int(round_number),
+                "optimization_phase": str(optimization_phase),
+                "optimization_content_hash": content_hash,
+                "candidate_lineage_id": lineage_id,
+                "semantic_plan_hash": semantic_hash,
+            }
+        )
+        item["plan_id"] = (
+            f"{lineage_id}__opt_r{round_number}_{version_hash[:12]}"
+        )
+        metrics["base_plan_id"] = lineage_id
+        metrics["candidate_lineage_id"] = lineage_id
+        metrics["parent_plan_id"] = parent_plan_id
         metrics["optimization_round"] = round_number
-        metrics["generated_by_agent_directives"] = True
+        metrics["optimization_phase"] = str(optimization_phase)
+        metrics["optimization_session_id"] = (
+            (optimization_content or {}).get("optimization_session_id")
+        )
+        metrics["optimization_source_plan_id"] = (
+            (optimization_content or {}).get("source_plan_id")
+        )
+        metrics["optimization_content_hash"] = content_hash
+        metrics["semantic_plan_hash"] = semantic_hash
+        metrics["plan_version_hash"] = version_hash
+        metrics["generated_by_agent_directives"] = bool(
+            generated_by_agent_directives
+        )
         versioned.append(item)
     return versioned
+
+
+def _summarize_regenerated_candidates(
+    before_candidates: list[dict[str, Any]],
+    after_candidates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Persist compact before/after evidence even when a round is rejected."""
+
+    before_by_id = {
+        str(item.get("plan_id") or ""): item
+        for item in before_candidates
+        if isinstance(item, dict)
+    }
+    before_by_lineage: dict[str, list[dict[str, Any]]] = {}
+    for item in before_candidates:
+        if isinstance(item, dict):
+            before_by_lineage.setdefault(
+                _candidate_lineage_id(item), []
+            ).append(item)
+    metric_names = (
+        "game_total_score",
+        "deadline_satisfaction_score",
+        "path_efficiency_score",
+        "traffic_safety_score",
+        "energy_safety_score",
+        "charging_efficiency_score",
+        "load_balance_score",
+        "rule_compliance_score",
+        "traffic_conflict_count",
+        "energy_risk_score",
+        "path_failed_count",
+    )
+    rows: list[dict[str, Any]] = []
+    for after in after_candidates:
+        if not isinstance(after, dict):
+            continue
+        after_metrics = (
+            after.get("metrics", {})
+            if isinstance(after.get("metrics"), dict)
+            else {}
+        )
+        base_id = _candidate_lineage_id(after)
+        parent_plan_id = str(after_metrics.get("parent_plan_id") or "")
+        before = before_by_id.get(parent_plan_id) if parent_plan_id else None
+        match_basis = "parent_plan_id" if before is not None else None
+        if before is None:
+            before = before_by_id.get(base_id)
+            match_basis = "base_plan_id" if before is not None else None
+        if before is None:
+            lineage_matches = before_by_lineage.get(base_id, [])
+            strategy = str(after.get("strategy_name") or "")
+            strategy_matches = [
+                item
+                for item in lineage_matches
+                if str(item.get("strategy_name") or "") == strategy
+            ]
+            choices = strategy_matches or lineage_matches
+            if len(choices) == 1:
+                before = choices[0]
+                match_basis = "candidate_lineage_id"
+        before_metrics = (
+            before.get("metrics", {})
+            if isinstance(before, dict) and isinstance(before.get("metrics"), dict)
+            else {}
+        )
+        before_fingerprint = _candidate_assignment_fingerprint(before)
+        after_fingerprint = _candidate_assignment_fingerprint(after)
+        deltas: dict[str, float] = {}
+        for name in metric_names:
+            if name not in before_metrics or name not in after_metrics:
+                continue
+            try:
+                delta = float(after_metrics[name]) - float(before_metrics[name])
+            except (TypeError, ValueError):
+                continue
+            if abs(delta) > 1e-9:
+                deltas[name] = round(delta, 6)
+        before_score = _base_score(before) if isinstance(before, dict) else None
+        after_score = _base_score(after)
+        before_content_hash = (
+            _stable_digest(_semantic_plan_content(before))
+            if isinstance(before, dict)
+            else None
+        )
+        after_content_hash = _stable_digest(_semantic_plan_content(after))
+        rows.append(
+            {
+                "base_plan_id": base_id,
+                "candidate_lineage_id": after_metrics.get(
+                    "candidate_lineage_id", base_id
+                ),
+                "parent_plan_id": after_metrics.get("parent_plan_id"),
+                "optimization_phase": after_metrics.get("optimization_phase"),
+                "optimization_session_id": after_metrics.get(
+                    "optimization_session_id"
+                ),
+                "optimization_content_hash": after_metrics.get(
+                    "optimization_content_hash"
+                ),
+                "semantic_plan_hash": after_metrics.get("semantic_plan_hash"),
+                "plan_version_hash": after_metrics.get("plan_version_hash"),
+                "before_plan_id": (
+                    before.get("plan_id") if isinstance(before, dict) else None
+                ),
+                "regenerated_plan_id": after.get("plan_id"),
+                "strategy_name": after.get("strategy_name"),
+                "before_candidate_found": before is not None,
+                "before_match_basis": match_basis,
+                "before_assignment_fingerprint": before_fingerprint,
+                "after_assignment_fingerprint": after_fingerprint,
+                "assignment_changed": bool(
+                    before_fingerprint
+                    and after_fingerprint
+                    and before_fingerprint != after_fingerprint
+                ),
+                "before_semantic_plan_hash": before_content_hash,
+                "after_semantic_plan_hash": after_content_hash,
+                "plan_content_changed": bool(
+                    before_content_hash
+                    and before_content_hash != after_content_hash
+                ),
+                "before_score": (
+                    round(before_score, 4) if before_score is not None else None
+                ),
+                "after_score": round(after_score, 4),
+                "score_delta": (
+                    round(after_score - before_score, 4)
+                    if before_score is not None
+                    else None
+                ),
+                "before_hard_feasible": before_metrics.get(
+                    "hard_constraint_feasible"
+                ),
+                "after_hard_feasible": after_metrics.get(
+                    "hard_constraint_feasible"
+                ),
+                "before_hard_violation_count": before_metrics.get(
+                    "hard_violation_count"
+                ),
+                "after_hard_violation_count": after_metrics.get(
+                    "hard_violation_count"
+                ),
+                "metric_deltas": deltas,
+            }
+        )
+    return rows
+
+
+def _candidate_lineage_id(plan: dict[str, Any]) -> str:
+    metrics = plan.get("metrics") if isinstance(plan.get("metrics"), dict) else {}
+    recorded = (
+        metrics.get("candidate_lineage_id")
+        or metrics.get("base_plan_id")
+    )
+    if recorded:
+        return str(recorded)
+    plan_id = str(plan.get("plan_id") or "candidate")
+    return plan_id.split("__opt_r", 1)[0]
+
+
+def _match_lineage_candidate(
+    candidate: dict[str, Any],
+    previous_candidates: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    lineage_id = _candidate_lineage_id(candidate)
+    matches = [
+        item
+        for item in previous_candidates
+        if _candidate_lineage_id(item) == lineage_id
+    ]
+    if len(matches) <= 1:
+        return matches[0] if matches else None
+    strategy = str(candidate.get("strategy_name") or "")
+    strategy_matches = [
+        item
+        for item in matches
+        if str(item.get("strategy_name") or "") == strategy
+    ]
+    return strategy_matches[0] if len(strategy_matches) == 1 else None
+
+
+def _semantic_plan_content(plan: dict[str, Any]) -> dict[str, Any]:
+    """Return schedule semantics without volatile identity/artifact fields."""
+
+    fields = (
+        "plan_scope",
+        "strategy_name",
+        "assignments",
+        "task_records",
+        "robot_schedules",
+        "charging_actions",
+        "wave_ids",
+    )
+    content = {
+        key: deepcopy(plan.get(key))
+        for key in fields
+        if key in plan
+    }
+    return _drop_non_semantic_fields(content)
+
+
+def _stable_optimization_content(value: dict[str, Any]) -> Any:
+    """Remove audit-only values from the executable profile identity."""
+
+    ignored = {
+        "run_id",
+        "optimization_round",
+        "save_artifacts",
+        "reason",
+        "expected_effect",
+        "confidence",
+        "evidence",
+        "debate_provenance",
+        "source_opinion_id",
+        "opinion_id",
+        "message_id",
+        "created_at",
+        "updated_at",
+        "translated_parameters",
+        "accepted_parameter_directives",
+        "rejected_parameter_directives",
+        "rejected_structural_actions",
+    }
+
+    def clean(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {
+                str(key): clean(child)
+                for key, child in sorted(item.items(), key=lambda pair: str(pair[0]))
+                if str(key) not in ignored
+                and not str(key).endswith("_path")
+            }
+        if isinstance(item, list):
+            return [clean(child) for child in item]
+        if isinstance(item, tuple):
+            return [clean(child) for child in item]
+        return item
+
+    return clean(value)
+
+
+def _drop_non_semantic_fields(value: Any) -> Any:
+    ignored = {
+        "plan_id",
+        "reason",
+        "description",
+        "metadata",
+        "created_at",
+        "updated_at",
+    }
+    if isinstance(value, dict):
+        return {
+            key: _drop_non_semantic_fields(child)
+            for key, child in value.items()
+            if str(key) not in ignored
+        }
+    if isinstance(value, list):
+        return [_drop_non_semantic_fields(child) for child in value]
+    if isinstance(value, tuple):
+        return [_drop_non_semantic_fields(child) for child in value]
+    return value
+
+
+def _stable_digest(value: Any) -> str:
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _with_proposal_identity(row: dict[str, Any]) -> dict[str, Any]:
+    """Promote an evidence-carried proposal ID into the audit row."""
+
+    copied = deepcopy(row)
+    evidence = copied.get("evidence")
+    if not copied.get("proposal_id") and isinstance(evidence, dict):
+        copied["proposal_id"] = evidence.get("proposal_id")
+    return copied
+
+
+def _build_round_proposal_causality(
+    profile: dict[str, Any],
+    generated_result: dict[str, Any],
+    candidate_summary: list[dict[str, Any]],
+    *,
+    round_number: int,
+    regenerated: bool,
+    adopted: bool,
+    proposed_plan_id: Any,
+    adopted_plan_id: Any,
+) -> list[dict[str, Any]]:
+    """Resolve proposal lifecycle facts without claiming individual uplift.
+
+    Parameter proposals are executed together, so an observed candidate delta
+    is joint evidence unless a structural executor reports a direct mutation.
+    The trace intentionally separates validation, deterministic consumption,
+    observed change, and round adoption.
+    """
+
+    accepted_parameters = _proposal_rows(
+        profile.get("accepted_parameter_directives", [])
+    )
+    rejected_parameters = _proposal_rows(
+        profile.get("rejected_parameter_directives", [])
+    )
+    schema_structural = _proposal_rows(profile.get("structural_actions", []))
+    schema_rejected_structural = _proposal_rows(
+        profile.get("rejected_structural_actions", [])
+    )
+    report = (
+        generated_result.get("structural_action_report", {})
+        if isinstance(generated_result, dict)
+        else {}
+    )
+    report = report if isinstance(report, dict) else {}
+    accepted_structural = _proposal_rows(report.get("accepted", []))
+    rejected_structural = _proposal_rows(report.get("rejected", []))
+
+    ids = sorted(
+        {
+            *accepted_parameters,
+            *rejected_parameters,
+            *schema_structural,
+            *schema_rejected_structural,
+            *accepted_structural,
+            *rejected_structural,
+        }
+    )
+    if not ids:
+        return []
+    changed_rows = [
+        item
+        for item in candidate_summary
+        if isinstance(item, dict) and _candidate_summary_changed(item)
+    ]
+    round_change = bool(changed_rows)
+    changed_plan_ids = {
+        str(item)
+        for item in report.get("changed_plan_ids", [])
+        if item is not None
+    }
+    consumed_ids = {
+        proposal_id
+        for proposal_id in ids
+        if proposal_id in accepted_parameters
+        and _parameter_consumed_by_executed_stage(
+            accepted_parameters[proposal_id], generated_result
+        )
+    } | set(accepted_structural)
+    consumed_count = len(consumed_ids)
+    rows: list[dict[str, Any]] = []
+    for proposal_id in ids:
+        parameter_row = accepted_parameters.get(proposal_id)
+        rejected_parameter = rejected_parameters.get(proposal_id)
+        schema_action = schema_structural.get(proposal_id)
+        schema_rejected_action = schema_rejected_structural.get(proposal_id)
+        executed_action = accepted_structural.get(proposal_id)
+        rejected_action = rejected_structural.get(proposal_id)
+        kind = (
+            "parameter_directive"
+            if parameter_row is not None or rejected_parameter is not None
+            else "structural_action"
+        )
+        accepted = bool(
+            parameter_row is not None
+            or executed_action is not None
+        )
+        consumed = proposal_id in consumed_ids
+        direct_change = False
+        if executed_action is not None:
+            applied_plan_id = str(executed_action.get("applied_plan_id") or "")
+            direct_change = bool(
+                applied_plan_id and applied_plan_id in changed_plan_ids
+            )
+        change_observed = bool(consumed and (direct_change or round_change))
+        adopted_for_proposal = bool(consumed and adopted)
+        rejected_row = (
+            rejected_parameter
+            or rejected_action
+            or schema_rejected_action
+        )
+        if direct_change:
+            attribution = "direct_structural_change"
+        elif change_observed:
+            attribution = "joint_round_change"
+        else:
+            attribution = "no_observed_change"
+        rows.append(
+            {
+                "proposal_id": proposal_id,
+                "proposal_kind": kind,
+                "round": round_number,
+                "proposed": True,
+                "regeneration_completed": bool(regenerated),
+                "schema_accepted": bool(
+                    parameter_row is not None or schema_action is not None
+                ),
+                "accepted": accepted,
+                "consumed": consumed,
+                "changed": change_observed,
+                "change_observed": change_observed,
+                "change_attribution": attribution,
+                "individual_causal_effect_proven": bool(
+                    direct_change and consumed_count == 1
+                ),
+                "individual_plan_change_proven": bool(direct_change),
+                "individual_quality_gain_proven": False,
+                "causal_claim_scope": (
+                    "direct_plan_mutation_only"
+                    if direct_change and consumed_count == 1
+                    else "joint_round_association"
+                    if change_observed
+                    else "none"
+                ),
+                "adopted": adopted_for_proposal,
+                "round_adopted": bool(adopted),
+                "rejected_reason": (
+                    rejected_row.get("rejected_reason")
+                    if isinstance(rejected_row, dict)
+                    else None
+                ),
+                "consumed_by": (
+                    parameter_row.get("consumed_by", [])
+                    if isinstance(parameter_row, dict)
+                    else ["OptimizationActionExecutor"]
+                    if executed_action is not None
+                    else []
+                ),
+                "proposed_plan_id": proposed_plan_id,
+                "adopted_plan_id": adopted_plan_id,
+                "changed_candidate_ids": [
+                    item.get("regenerated_plan_id") for item in changed_rows
+                ] if consumed else [],
+                "causal_status": _round_proposal_status(
+                    accepted=accepted,
+                    consumed=consumed,
+                    changed=change_observed,
+                    adopted=adopted_for_proposal,
+                ),
+            }
+        )
+    return rows
+
+
+def _proposal_rows(values: Any) -> dict[str, dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
+    if not isinstance(values, list):
+        return rows
+    for raw in values:
+        if not isinstance(raw, dict):
+            continue
+        item = _with_proposal_identity(raw)
+        proposal_id = str(item.get("proposal_id") or "")
+        if proposal_id:
+            rows[proposal_id] = item
+    return rows
+
+
+def _parameter_consumed_by_executed_stage(
+    row: dict[str, Any], generated_result: dict[str, Any]
+) -> bool:
+    canonical = str(row.get("canonical_parameter") or "")
+    target = str(row.get("target") or canonical.split(".", 1)[0])
+    target_stage = {
+        "mrta": "MRTA",
+        "mapf": "MAPF",
+        "traffic": "TRAFFIC",
+        "charging": "CHARGING",
+        "game_scoring": "SCORING",
+    }.get(target)
+    summary = (
+        generated_result.get("summary", {})
+        if isinstance(generated_result, dict)
+        else {}
+    )
+    executed_stages = (
+        summary.get("executed_stages", [])
+        if isinstance(summary, dict)
+        else []
+    )
+    if target_stage and isinstance(executed_stages, list) and executed_stages:
+        return target_stage in {str(item) for item in executed_stages}
+    tool_name = {
+        "mrta": "task_allocator_tool",
+        "mapf": "path_planner_tool",
+        "traffic": "traffic_analysis_tool",
+        "charging": "charging_scheduler_tool",
+        "game_scoring": "game_scoring_tool",
+    }.get(target)
+    if tool_name:
+        steps = generated_result.get("steps", [])
+        if isinstance(steps, list) and any(
+            isinstance(item, dict)
+            and item.get("tool_name") == tool_name
+            and item.get("success") is True
+            for item in steps
+        ):
+            return True
+    # Some deterministic test doubles and legacy full-chain adapters expose
+    # only the final success flag.  A successful full result is still evidence
+    # that its accepted profile reached the scheduling chain.
+    return bool(generated_result.get("success") is True and not executed_stages)
+
+
+def _accepted_guidance_was_consumed(
+    profile: dict[str, Any], generated_result: dict[str, Any]
+) -> bool:
+    parameter_consumed = any(
+        isinstance(item, dict)
+        and _parameter_consumed_by_executed_stage(item, generated_result)
+        for item in profile.get("accepted_parameter_directives", [])
+    )
+    report = generated_result.get("structural_action_report", {})
+    structural_consumed = bool(
+        isinstance(report, dict)
+        and isinstance(report.get("accepted"), list)
+        and report.get("accepted")
+    )
+    return bool(parameter_consumed or structural_consumed)
+
+
+def _candidate_summary_changed(item: dict[str, Any]) -> bool:
+    return bool(
+        item.get("assignment_changed")
+        or item.get("plan_content_changed")
+        or item.get("metric_deltas")
+        or (
+            item.get("score_delta") is not None
+            and abs(_num(item.get("score_delta"))) > 1e-9
+        )
+        or item.get("before_hard_feasible") != item.get("after_hard_feasible")
+        or item.get("before_hard_violation_count")
+        != item.get("after_hard_violation_count")
+    )
+
+
+def _round_proposal_status(
+    *, accepted: bool, consumed: bool, changed: bool, adopted: bool
+) -> str:
+    if not accepted:
+        return "rejected_by_validator"
+    if not consumed:
+        return "accepted_not_consumed"
+    if changed and adopted:
+        return "adopted_with_observed_change"
+    if changed:
+        return "observed_change_not_adopted"
+    if adopted:
+        return "adopted_no_individual_change_attribution"
+    return "consumed_no_observed_change"
+
+
+def _candidate_assignment_fingerprint(plan: dict[str, Any] | None) -> str | None:
+    if not isinstance(plan, dict):
+        return None
+    metrics = plan.get("metrics") if isinstance(plan.get("metrics"), dict) else {}
+    recorded = metrics.get("assignment_fingerprint")
+    if recorded:
+        return str(recorded)
+    signature = sorted(
+        (
+            str(item.get("task_id") or ""),
+            str(item.get("robot_id") or ""),
+        )
+        for item in plan.get("assignments", [])
+        if isinstance(item, dict)
+    )
+    if not signature:
+        return None
+    return hashlib.sha256(
+        json.dumps(signature, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 def _agent_guidance_summary(opinions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -486,6 +1169,9 @@ def _optimization_profile(
     max_top_k: int,
     run_id: str,
     treatment: ExperimentTreatment | None = None,
+    *,
+    candidate_plans: list[dict[str, Any]] | None = None,
+    current_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     weights = asdict(GameScoringConfig())
     freeze_evaluation_weights = bool(
@@ -548,7 +1234,20 @@ def _optimization_profile(
         "charging.reserve_battery": 10.0,
         **{f"game_scoring.{key}": float(value) for key, value in weights.items() if not key.endswith("penalty_weight")},
     }
+    applicability_context = {
+        "candidate_plans": [
+            item for item in (candidate_plans or []) if isinstance(item, dict)
+        ],
+        "current_plan": current_plan if isinstance(current_plan, dict) else None,
+        "current_plan_id": (
+            current_plan.get("plan_id") if isinstance(current_plan, dict) else None
+        ),
+        "target_plan_id": advice.get("target_plan_id"),
+        "observed_metrics": observed,
+    }
+    contextual_validator = ContextualParameterValidator()
     typed_directives: list[OptimizationDirective] = []
+    schema_directive_rejections: list[dict[str, Any]] = []
     frozen_weight_rejections: list[dict[str, Any]] = []
     validator_disabled_rejections = (
         [
@@ -560,6 +1259,19 @@ def _optimization_profile(
             if isinstance(item, dict)
         ]
         if not parameter_validator_enabled
+        else []
+    )
+    execution_disabled_rejections = (
+        [
+            {
+                **item,
+                "rejected_reason": "directive_execution_disabled_by_treatment",
+                "applicability_reason": "experiment_treatment_isolation",
+            }
+            for item in advice.get("optimization_directives", [])
+            if isinstance(item, dict)
+        ]
+        if parameter_validator_enabled and not directive_execution_enabled
         else []
     )
     for item in (
@@ -576,8 +1288,13 @@ def _optimization_profile(
             continue
         try:
             typed_directives.append(OptimizationDirective(**item))
-        except (TypeError, ValueError):
-            continue
+        except (TypeError, ValueError) as exc:
+            schema_directive_rejections.append(
+                {
+                    **item,
+                    "rejected_reason": f"schema_invalid:{exc}",
+                }
+            )
     for adjustment in (
         []
         if freeze_evaluation_weights or not directive_execution_enabled
@@ -623,9 +1340,10 @@ def _optimization_profile(
     # as ``set 0.015`` masked a later ``increase 0.02`` and made the recorded
     # Agent/Judge guidance appear accepted without changing any algorithm
     # input.
-    typed_preview = ParameterValidator().apply(
-        typed_directives,
+    typed_preview = contextual_validator.apply(
+        ParameterValidator().apply(typed_directives, parameter_values),
         parameter_values,
+        applicability_context,
     )
     protected_parameters = {
         str(item.get("canonical_parameter"))
@@ -653,9 +1371,27 @@ def _optimization_profile(
                     expected_effect=str(legacy.get("expected_effect") or "Improve regenerated plan quality."),
                 )
             )
-    patch_result = ParameterValidator().apply(typed_directives, parameter_values)
-    patch_result["rejected"].extend(frozen_weight_rejections)
-    patch_result["rejected"].extend(validator_disabled_rejections)
+    patch_result = contextual_validator.apply(
+        ParameterValidator().apply(typed_directives, parameter_values),
+        parameter_values,
+        applicability_context,
+    )
+    patch_result["rejected"].extend(
+        contextual_validator.annotate_rejection(item, applicability_context)
+        for item in frozen_weight_rejections
+    )
+    patch_result["rejected"].extend(
+        contextual_validator.annotate_rejection(item, applicability_context)
+        for item in validator_disabled_rejections
+    )
+    patch_result["rejected"].extend(
+        contextual_validator.annotate_rejection(item, applicability_context)
+        for item in execution_disabled_rejections
+    )
+    patch_result["rejected"].extend(
+        contextual_validator.annotate_rejection(item, applicability_context)
+        for item in schema_directive_rejections
+    )
     patched = patch_result["parameters"]
     patched_weights = {
         key: float(patched.get(f"game_scoring.{key}", value))
@@ -703,6 +1439,7 @@ def _optimization_profile(
         "low_battery_threshold": float(patched["mrta.low_battery_threshold"]),
         "global_load_penalty": float(patched["mrta.global_load_penalty"]),
         "local_load_penalty": float(patched["mrta.local_load_penalty"]),
+        "enforce_global_task_capacity": False,
         "deep_evaluation_top_k": min(max_top_k, 5 + round_number * 5),
         "planner_name": "prioritized_mapf",
         "mapf_max_time": int(patched["mapf.max_time"]),
@@ -723,16 +1460,28 @@ def _optimization_profile(
         "strict_solver": bool(treatment is not None and treatment.strict_solver),
         "enable_ortools": bool(treatment is not None),
         "structural_actions": [
-            item.model_dump(mode="json")
+            _with_proposal_identity(item.model_dump(mode="json"))
             for item in parsed_actions
         ],
-        "rejected_structural_actions": rejected_actions,
+        "rejected_structural_actions": [
+            _with_proposal_identity(item)
+            for item in rejected_actions
+            if isinstance(item, dict)
+        ],
         "experiment_treatment": (
             treatment.model_dump(mode="json") if treatment is not None else None
         ),
         "translated_parameters": [*translated, *patch_result["accepted"]],
-        "accepted_parameter_directives": patch_result["accepted"],
-        "rejected_parameter_directives": patch_result["rejected"],
+        "accepted_parameter_directives": [
+            _with_proposal_identity(item)
+            for item in patch_result["accepted"]
+            if isinstance(item, dict)
+        ],
+        "rejected_parameter_directives": [
+            _with_proposal_identity(item)
+            for item in patch_result["rejected"]
+            if isinstance(item, dict)
+        ],
         "save_artifacts": True,
     }
 

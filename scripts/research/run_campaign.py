@@ -46,6 +46,11 @@ for _import_root in (_REPO_ROOT, _REPO_ROOT / "src"):
 from hmars.algorithms.game_scoring import GameScoringConfig
 from hmars.core.enums import AgentRole
 from hmars.core.models import SchedulePlan
+from hmars.core.plan_fingerprints import (
+    PLAN_FINGERPRINT_SCHEMA_VERSION,
+    build_execution_fingerprint,
+    plan_fingerprint_layers,
+)
 from hmars.data.loaders import load_warehouse_state
 from hmars.monitoring.research_campaign import (
     CampaignIntegrityError,
@@ -56,6 +61,11 @@ from hmars.monitoring.research_campaign import (
 )
 from hmars.monitoring.research_llm_evidence import (
     validate_research_llm_evidence,
+)
+from hmars.monitoring.research_runtime import (
+    ResearchRuntimeDependencyError,
+    project_venv_executable,
+    require_ortools_runtime,
 )
 from hmars.orchestration.experiment_treatment import ExperimentTreatment
 from hmars.rag.serialization import to_jsonable
@@ -77,7 +87,7 @@ from scripts.research.dataset_factory import (
 )
 
 
-CAMPAIGN_SCHEMA_VERSION = "2.1"
+CAMPAIGN_SCHEMA_VERSION = "2.2"
 REPLANNING_BASELINE_STORAGE_CONTRACT = "campaign_cas_v1"
 REPLANNING_BASELINE_PACKAGE_SCHEMA = "replanning_baseline_package_v1"
 REPLANNING_BASELINE_NAMESPACE = "replanning_baseline"
@@ -655,6 +665,11 @@ def create_campaign(
 ) -> ResearchCampaign:
     """Materialize the immutable dataset and treatment matrix, then register it."""
 
+    try:
+        runtime_evidence = require_ortools_runtime()
+    except ResearchRuntimeDependencyError as exc:
+        raise CampaignIntegrityError(str(exc)) from exc
+
     if phase not in SUPPORTED_PHASES:
         raise ValueError(f"Unknown phase {phase!r}; choose one of {SUPPORTED_PHASES}")
     _validate_members("topology", topologies, TOPOLOGY_IDS)
@@ -756,6 +771,10 @@ def create_campaign(
         "replanning_baseline_storage_contract": (
             REPLANNING_BASELINE_STORAGE_CONTRACT
         ),
+        "research_runtime_contract": runtime_evidence["runtime_contract"],
+        "research_runtime_fingerprint": runtime_evidence[
+            "runtime_contract_fingerprint"
+        ],
         "analysis_plan": _analysis_plan_payload(),
     }
     return ResearchCampaign.create(
@@ -779,6 +798,7 @@ def create_campaign(
                 "it is never executed as an independent replicate."
             ),
             "physical_measurement": False,
+            "research_runtime": runtime_evidence,
         },
     )
 
@@ -2103,6 +2123,37 @@ def execute_campaign(
             data_paths=data_paths,
             repo_root=repo_root,
         )
+    runtime_evidence: dict[str, Any] | None = None
+    runtime_contract_expected = config.get("research_runtime_fingerprint")
+    runtime_check_required = bool(
+        executor is None
+        or config.get("formal_phase") is True
+        or runtime_contract_expected
+    )
+    if runtime_check_required:
+        # Every production research treatment uses the strict CP-SAT candidate,
+        # directly or through the frozen M4 replanning baseline.  Check this
+        # before claim_case so a wrong interpreter cannot create a misleading
+        # failed attempt whose root dependency error is hidden downstream.
+        try:
+            runtime_evidence = require_ortools_runtime()
+        except ResearchRuntimeDependencyError as exc:
+            raise CampaignIntegrityError(str(exc)) from exc
+        if runtime_contract_expected:
+            observed_runtime_fingerprint = runtime_evidence.get(
+                "runtime_contract_fingerprint"
+            )
+            if observed_runtime_fingerprint != runtime_contract_expected:
+                raise CampaignIntegrityError(
+                    "Campaign research runtime mismatch before case claim: "
+                    f"expected={runtime_contract_expected}; "
+                    f"observed={observed_runtime_fingerprint}."
+                )
+        elif config.get("formal_phase") is True:
+            raise CampaignIntegrityError(
+                "Formal campaign manifest is missing its preregistered research "
+                "runtime fingerprint; create a new campaign in .venv-research."
+            )
     selected = set(case_ids or campaign.case_ids())
     unknown = sorted(selected - set(campaign.case_ids()))
     if unknown:
@@ -2172,7 +2223,10 @@ def execute_campaign(
                 raise UnsupportedTreatmentError(
                     capability.reason or f"{capability.treatment_id} is unsupported"
                 )
-            support_stage.complete(metadata=capability.to_dict())
+            support_metadata = capability.to_dict()
+            if runtime_evidence is not None:
+                support_metadata["research_runtime"] = runtime_evidence
+            support_stage.complete(metadata=support_metadata)
 
             schedule_stage = campaign.begin_stage(
                 case_id,
@@ -2216,13 +2270,25 @@ def execute_campaign(
             )
             produced_paths.append(schedule_path)
             if not scheduling.get("success"):
+                workflow = scheduling.get("workflow_state")
+                workflow = workflow if isinstance(workflow, Mapping) else {}
+                root_errors = workflow.get("errors", [])
+                root_errors = (
+                    [str(item) for item in root_errors if str(item).strip()]
+                    if isinstance(root_errors, list)
+                    else []
+                )
+                failure_message = "Production scheduling returned success=false"
+                if root_errors:
+                    failure_message = f"{failure_message}: {' | '.join(root_errors)}"
                 schedule_stage.fail(
-                    TreatmentIntegrityError("Production scheduling returned success=false"),
-                    metadata={"duration_seconds_measured": schedule_seconds},
+                    TreatmentIntegrityError(failure_message),
+                    metadata={
+                        "duration_seconds_measured": schedule_seconds,
+                        "root_errors": root_errors,
+                    },
                 )
-                raise TreatmentIntegrityError(
-                    "Production scheduling returned success=false"
-                )
+                raise TreatmentIntegrityError(failure_message)
             if (
                 _parameters(case).get("treatment_family") == "replanning"
                 and baseline_storage_mode
@@ -2526,6 +2592,10 @@ def build_result_summary(
         if isinstance(optimization_trace.get("rounds"), list)
         else []
     )
+    compromise_evidence = _compromise_proposal_evidence(
+        debate,
+        optimization_trace,
+    )
     accepted_parameter_directive_count = sum(
         len(item.get("accepted_parameter_directives", []))
         for item in optimization_rounds
@@ -2717,7 +2787,10 @@ def build_result_summary(
         "planning_plan_id",
         integrity_failures,
     )
-    planning_fingerprint = build_plan_fingerprint(plan)
+    planning_fingerprint_layers = plan_fingerprint_layers(plan)
+    planning_fingerprint = planning_fingerprint_layers[
+        "execution_fingerprint"
+    ]
     if not planning_fingerprint:
         integrity_failures.append("missing_planning_plan_fingerprint")
     canonical_score = _required_number(
@@ -3033,6 +3106,12 @@ def build_result_summary(
         simulation_payload,
         planning_plan_id=planning_plan_id,
         planning_plan_fingerprint=planning_fingerprint,
+        planning_schedule_fingerprint=planning_fingerprint_layers[
+            "schedule_fingerprint"
+        ],
+        planning_path_fingerprint=planning_fingerprint_layers[
+            "path_fingerprint"
+        ],
         integrity_failures=integrity_failures,
     )
     if dynamic_event_evidence:
@@ -3102,6 +3181,7 @@ def build_result_summary(
     expected_failed_replans = (
         replan_evidence["execution_replan_result_count"]
         - replan_evidence["execution_applied_replan_count"]
+        - replan_evidence["execution_benign_skipped_replan_count"]
     )
     if (
         required_replan_metrics["execution_failed_replan_count"] is not None
@@ -3109,10 +3189,14 @@ def build_result_summary(
         != expected_failed_replans
     ):
         integrity_failures.append("failed_replan_metric_mismatch")
+    evaluable_replan_count = (
+        replan_evidence["execution_replan_result_count"]
+        - replan_evidence["execution_benign_skipped_replan_count"]
+    )
     expected_replan_success = (
         replan_evidence["execution_applied_replan_count"]
-        / replan_evidence["execution_replan_result_count"]
-        if replan_evidence["execution_replan_result_count"]
+        / evaluable_replan_count
+        if evaluable_replan_count
         else 1.0
     )
     observed_replan_success = execution_quality_fields[
@@ -3194,6 +3278,36 @@ def build_result_summary(
             if isinstance(debate.get("compromise_actions"), list)
             else []
         ),
+        "debate_compromise_generation_status": debate.get(
+            "compromise_generation_status"
+        ),
+        "debate_compromise_execution_status": debate.get(
+            "compromise_status"
+        ),
+        "debate_compromise_proposed_count": compromise_evidence[
+            "proposed_count"
+        ],
+        "debate_compromise_accepted_count": compromise_evidence[
+            "accepted_count"
+        ],
+        "debate_compromise_consumed_count": compromise_evidence[
+            "consumed_count"
+        ],
+        "debate_compromise_changed_count": compromise_evidence[
+            "changed_count"
+        ],
+        "debate_compromise_adopted_count": compromise_evidence[
+            "adopted_count"
+        ],
+        "debate_compromise_direct_change_count": compromise_evidence[
+            "direct_change_count"
+        ],
+        "debate_compromise_registry_hash": compromise_evidence[
+            "registry_hash"
+        ],
+        "debate_compromise_causality_hash": compromise_evidence[
+            "causality_hash"
+        ],
         "ablated_agent_roles": parameters.get("ablated_agent_roles", []),
         "ablated_components": list(ablated_components),
         "configured_experiment_treatment": configured_treatment,
@@ -3305,7 +3419,17 @@ def build_result_summary(
             0,
         ),
         "planning_plan_id": planning_plan_id,
+        "plan_fingerprint_schema_version": (
+            PLAN_FINGERPRINT_SCHEMA_VERSION
+        ),
         "planning_plan_fingerprint": planning_fingerprint,
+        "planning_schedule_fingerprint": planning_fingerprint_layers[
+            "schedule_fingerprint"
+        ],
+        "planning_path_fingerprint": planning_fingerprint_layers[
+            "path_fingerprint"
+        ],
+        "planning_execution_fingerprint": planning_fingerprint,
         "plan_id": planning_plan_id,
         "plan_fingerprint": planning_fingerprint,
         "planning_hard_constraint_feasible": hard_feasible,
@@ -3480,6 +3604,16 @@ def _dynamic_event_evidence(
         replan_triggered = observed.get("replan_triggered") is True
         replan_attempted = observed.get("replan_attempted") is True
         replan_applied = observed.get("replan_applied") is True
+        replan_skipped_reason = str(
+            observed.get("replan_skipped_reason") or ""
+        )
+        benign_no_replan_required = bool(
+            observed.get("replan_benign_skip") is True
+            and replan_skipped_reason == "no_replan_required"
+            and replan_triggered
+            and replan_attempted
+            and not replan_applied
+        )
         if not injection_enabled:
             classification = "disabled_by_treatment"
         elif not injected:
@@ -3488,6 +3622,12 @@ def _dynamic_event_evidence(
             classification = "injected_not_applied"
         elif not effective:
             classification = "applied_not_effective"
+        elif benign_no_replan_required:
+            # A successfully evaluated event can legitimately require no plan
+            # mutation even when its final affected scope is empty.  Classify
+            # that terminal outcome before the generic scope diagnostics so
+            # the event count and classification use the same semantics.
+            classification = "replan_not_required"
         elif not affected:
             classification = "effective_without_affected_scope"
         elif not replan_triggered:
@@ -3518,6 +3658,8 @@ def _dynamic_event_evidence(
                 "replan_triggered": replan_triggered,
                 "replan_attempted": replan_attempted,
                 "replan_applied": replan_applied,
+                "replan_skipped_reason": replan_skipped_reason or None,
+                "benign_no_replan_required": benign_no_replan_required,
                 "classification": classification,
             }
         )
@@ -3563,6 +3705,9 @@ def _dynamic_event_evidence(
         "dynamic_event_replan_applied_count": sum(
             row["replan_applied"] for row in event_rows
         ),
+        "dynamic_event_replan_not_required_count": sum(
+            row["benign_no_replan_required"] for row in event_rows
+        ),
         "dynamic_event_classification_counts": classification_counts,
         "dynamic_event_evidence_class": (
             "all_registered_events_effective"
@@ -3579,6 +3724,8 @@ def _extract_replan_evidence(
     planning_plan_id: str | None,
     planning_plan_fingerprint: str | None,
     integrity_failures: list[str],
+    planning_schedule_fingerprint: str | None = None,
+    planning_path_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Validate and serialize the active-plan chain applied by simulation."""
 
@@ -3604,6 +3751,8 @@ def _extract_replan_evidence(
         raw_replans = []
     current_plan_id = simulation_initial_plan_id
     current_fingerprint = planning_plan_fingerprint
+    current_schedule_fingerprint = planning_schedule_fingerprint
+    current_path_fingerprint = planning_path_fingerprint
     chain: list[dict[str, Any]] = []
     local_applied = 0
     global_applied = 0
@@ -3611,6 +3760,8 @@ def _extract_replan_evidence(
     scope_counts: dict[str, int] = {}
     attempt_count = 0
     skipped_count = 0
+    benign_skipped_count = 0
+    noop_labeled_applied_count = 0
     for index, raw_item in enumerate(raw_replans):
         if not isinstance(raw_item, Mapping):
             integrity_failures.append(f"invalid_replan_result:{index}")
@@ -3623,7 +3774,14 @@ def _extract_replan_evidence(
         success = raw_item.get("success") is True
         applied_flag = metadata.get("execution_plan_applied") is True
         applied = success and applied_flag
-        if raw_item.get("skipped") is True:
+        skipped = raw_item.get("skipped") is True
+        skipped_reason = str(raw_item.get("skipped_reason") or "")
+        benign_claim = bool(
+            skipped
+            and skipped_reason == "no_replan_required"
+            and metadata.get("benign_skip") is True
+        )
+        if skipped:
             skipped_count += 1
         attempts = metadata.get("attempt_trace", [])
         if isinstance(attempts, list):
@@ -3632,10 +3790,29 @@ def _extract_replan_evidence(
             integrity_failures.append(
                 f"replan_applied_without_success:{index}"
             )
-        if success and not applied_flag:
+        if skipped and applied_flag:
+            integrity_failures.append(
+                f"skipped_replan_marked_applied:{index}"
+            )
+
+        benign_skip = False
+        if benign_claim:
+            benign_skip = _validate_benign_replan_evidence(
+                raw_item,
+                metadata,
+                index=index,
+                current_plan_id=current_plan_id,
+                current_fingerprint=current_fingerprint,
+                integrity_failures=integrity_failures,
+            )
+            if benign_skip:
+                benign_skipped_count += 1
+        if success and not applied_flag and not benign_skip:
             integrity_failures.append(
                 f"replan_success_without_execution_apply:{index}"
             )
+        if benign_skip:
+            continue
         if not applied:
             continue
         old_plan_id = _required_text(
@@ -3648,28 +3825,73 @@ def _extract_replan_evidence(
             f"execution.replan_results[{index}].new_plan_id",
             integrity_failures,
         )
+        applied_evidence_valid = True
         if old_plan_id != current_plan_id:
             integrity_failures.append(
                 f"replan_chain_discontinuity:{index}:{current_plan_id}->{old_plan_id}"
             )
+            applied_evidence_valid = False
         if new_plan_id and new_plan_id == old_plan_id:
             integrity_failures.append(f"applied_replan_same_plan_id:{index}")
+            applied_evidence_valid = False
+        if not new_plan_id:
+            applied_evidence_valid = False
         new_plan = raw_item.get("new_plan")
         new_plan_mapping = dict(new_plan) if isinstance(new_plan, Mapping) else {}
         if not new_plan_mapping:
             integrity_failures.append(f"missing_applied_replan_plan:{index}")
             new_fingerprint = None
+            applied_evidence_valid = False
         else:
             embedded_id = str(new_plan_mapping.get("plan_id") or "")
             if embedded_id != new_plan_id:
                 integrity_failures.append(
                     f"applied_replan_embedded_plan_id_mismatch:{index}"
                 )
-            new_fingerprint = build_plan_fingerprint(new_plan_mapping)
+                applied_evidence_valid = False
+            new_fingerprint_layers = plan_fingerprint_layers(
+                new_plan_mapping
+            )
+            new_fingerprint = new_fingerprint_layers[
+                "execution_fingerprint"
+            ]
+            new_schedule_fingerprint = new_fingerprint_layers[
+                "schedule_fingerprint"
+            ]
+            new_path_fingerprint = new_fingerprint_layers[
+                "path_fingerprint"
+            ]
             if not new_fingerprint:
                 integrity_failures.append(
                     f"missing_applied_replan_fingerprint:{index}"
                 )
+                applied_evidence_valid = False
+        if not new_plan_mapping:
+            new_schedule_fingerprint = None
+            new_path_fingerprint = None
+        if current_fingerprint is None:
+            integrity_failures.append(
+                f"missing_active_plan_fingerprint_before_replan:{index}"
+            )
+            applied_evidence_valid = False
+        if not applied_evidence_valid:
+            # Preserve every diagnostic above, but never let malformed
+            # evidence increase the applied-replan numerator or advance the
+            # authoritative active-plan chain.
+            continue
+        if (
+            current_fingerprint is not None
+            and new_fingerprint is not None
+            and current_fingerprint == new_fingerprint
+        ):
+            # A new UUID/plan_id is not an executable plan change. Preserve
+            # the malformed evidence as an integrity failure, but never count
+            # it as an applied replan.
+            noop_labeled_applied_count += 1
+            integrity_failures.append(
+                f"applied_replan_no_executable_change:{index}"
+            )
+            continue
         scope = str(metadata.get("scope_name") or "unknown")
         scope_counts[scope] = scope_counts.get(scope, 0) + 1
         is_local = metadata.get("local_replan") is True
@@ -3686,6 +3908,12 @@ def _extract_replan_evidence(
                 "new_plan_id": new_plan_id,
                 "old_plan_fingerprint": current_fingerprint,
                 "new_plan_fingerprint": new_fingerprint,
+                "old_schedule_fingerprint": current_schedule_fingerprint,
+                "new_schedule_fingerprint": new_schedule_fingerprint,
+                "old_path_fingerprint": current_path_fingerprint,
+                "new_path_fingerprint": new_path_fingerprint,
+                "old_execution_fingerprint": current_fingerprint,
+                "new_execution_fingerprint": new_fingerprint,
                 "scope": scope,
                 "local_replan": is_local,
                 "global_replan_used": is_global,
@@ -3697,6 +3925,8 @@ def _extract_replan_evidence(
         )
         current_plan_id = new_plan_id
         current_fingerprint = new_fingerprint
+        current_schedule_fingerprint = new_schedule_fingerprint
+        current_path_fingerprint = new_path_fingerprint
     if (
         simulation_final_plan_id
         and current_plan_id
@@ -3723,6 +3953,11 @@ def _extract_replan_evidence(
         "simulation_initial_plan_id": simulation_initial_plan_id,
         "simulation_final_plan_id": simulation_final_plan_id,
         "simulation_final_plan_fingerprint": current_fingerprint,
+        "simulation_final_schedule_fingerprint": (
+            current_schedule_fingerprint
+        ),
+        "simulation_final_path_fingerprint": current_path_fingerprint,
+        "simulation_final_execution_fingerprint": current_fingerprint,
         "applied_replan_chain": chain,
         "replan_chain_continuous": not any(
             item.startswith(
@@ -3731,6 +3966,7 @@ def _extract_replan_evidence(
                     "simulation_initial_plan_",
                     "simulation_final_plan_",
                     "applied_replan_",
+                    "invalid_benign_replan:",
                     "missing_applied_replan",
                     "last_frame_plan",
                 )
@@ -3740,6 +3976,10 @@ def _extract_replan_evidence(
         "execution_replan_result_count": len(raw_replans),
         "execution_applied_replan_count": len(chain),
         "execution_skipped_replan_count": skipped_count,
+        "execution_benign_skipped_replan_count": benign_skipped_count,
+        "execution_noop_labeled_applied_count": (
+            noop_labeled_applied_count
+        ),
         "execution_local_replan_applied_count": local_applied,
         "execution_global_replan_applied_count": global_applied,
         "execution_global_fallback_applied_count": fallback_applied,
@@ -3748,160 +3988,111 @@ def _extract_replan_evidence(
     }
 
 
+def _validate_benign_replan_evidence(
+    raw_item: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+    *,
+    index: int,
+    current_plan_id: str | None,
+    current_fingerprint: str | None,
+    integrity_failures: list[str],
+) -> bool:
+    """Validate a no-change replan result instead of trusting its label.
+
+    A benign result is still part of the active-plan chain.  It must bind to
+    the current plan, explicitly state that no plan was applied, and provide
+    either content-level equivalence evidence or an empty impact scope.  This
+    prevents a malformed or discontinuous proposal from disappearing from the
+    research ledger merely by setting ``benign_skip=true``.
+    """
+
+    valid = True
+
+    def reject(reason: str) -> None:
+        nonlocal valid
+        valid = False
+        integrity_failures.append(f"invalid_benign_replan:{index}:{reason}")
+
+    if raw_item.get("success") is not True:
+        reject("success_not_true")
+    if (
+        "execution_plan_applied" not in metadata
+        or metadata.get("execution_plan_applied") is not False
+    ):
+        reject("execution_apply_not_explicit_false")
+
+    old_plan_id = str(raw_item.get("old_plan_id") or "")
+    new_plan_id = str(raw_item.get("new_plan_id") or "")
+    if not old_plan_id or not new_plan_id:
+        reject("missing_plan_id")
+    elif not current_plan_id:
+        reject("current_plan_id_unavailable")
+    else:
+        if old_plan_id != current_plan_id:
+            reject(
+                f"old_plan_chain_discontinuity:{current_plan_id}->{old_plan_id}"
+            )
+        if new_plan_id != current_plan_id:
+            reject(
+                f"new_plan_chain_discontinuity:{current_plan_id}->{new_plan_id}"
+            )
+
+    proposed_plan = raw_item.get("new_plan")
+    if isinstance(proposed_plan, Mapping):
+        proposed = dict(proposed_plan)
+        embedded_id = str(proposed.get("plan_id") or "")
+        if embedded_id != new_plan_id:
+            reject("embedded_plan_id_mismatch")
+        proposed_fingerprint = plan_fingerprint_layers(proposed).get(
+            "execution_fingerprint"
+        )
+        if not current_fingerprint or not proposed_fingerprint:
+            reject("execution_fingerprint_unavailable")
+        elif proposed_fingerprint != current_fingerprint:
+            reject("proposal_changes_execution")
+    elif proposed_plan is not None:
+        reject("malformed_new_plan")
+    else:
+        old_fingerprint = metadata.get("old_execution_fingerprint")
+        new_fingerprint = metadata.get("new_execution_fingerprint")
+        fingerprint_claimed = bool(old_fingerprint or new_fingerprint)
+        if fingerprint_claimed:
+            if not (
+                isinstance(old_fingerprint, str)
+                and old_fingerprint
+                and isinstance(new_fingerprint, str)
+                and new_fingerprint
+                and current_fingerprint
+            ):
+                reject("incomplete_execution_fingerprint_evidence")
+            elif not (
+                old_fingerprint == current_fingerprint == new_fingerprint
+            ):
+                reject("execution_fingerprint_chain_mismatch")
+        else:
+            impact = metadata.get("impact")
+            affected_tasks = raw_item.get("affected_tasks")
+            impact_tasks = (
+                impact.get("affected_task_ids")
+                if isinstance(impact, Mapping)
+                else None
+            )
+            if not isinstance(impact, Mapping):
+                reject("missing_no_impact_evidence")
+            elif "affected_task_ids" not in impact:
+                reject("impact_task_scope_missing")
+            elif impact_tasks:
+                reject("impact_contains_unfinished_tasks")
+            if not isinstance(affected_tasks, list) or affected_tasks:
+                reject("result_contains_affected_tasks")
+
+    return valid
+
+
 def build_plan_fingerprint(plan: Mapping[str, Any]) -> str | None:
-    """Hash only the executable structure, never volatile plan identifiers."""
+    """Compatibility alias for the canonical execution fingerprint."""
 
-    assignments = []
-    for item in plan.get("assignments", []):
-        if not isinstance(item, Mapping):
-            continue
-        path = item.get("path")
-        assignments.append(
-            {
-                "task_id": item.get("task_id"),
-                "robot_id": item.get("robot_id"),
-                "planned_start_time": item.get("planned_start_time"),
-                "planned_end_time": item.get("planned_end_time"),
-                "path": _canonical_path(path),
-            }
-        )
-    task_records = []
-    for item in plan.get("task_records", []):
-        if not isinstance(item, Mapping):
-            continue
-        task_records.append(
-            {
-                "task_id": item.get("task_id"),
-                "wave_id": item.get("wave_id"),
-                "assigned_robot": item.get("assigned_robot"),
-                "status": item.get("status"),
-                "release_time": item.get("release_time"),
-                "deadline": item.get("deadline"),
-                "planned_start_time": item.get("planned_start_time"),
-                "planned_end_time": item.get("planned_end_time"),
-            }
-        )
-    robot_schedules = []
-    for item in plan.get("robot_schedules", []):
-        if not isinstance(item, Mapping):
-            continue
-        charging_actions = []
-        for action in item.get("charging_actions") or []:
-            if not isinstance(action, Mapping):
-                continue
-            charging_actions.append(
-                {
-                    "planned_start_time": action.get("planned_start_time"),
-                    "planned_end_time": action.get("planned_end_time"),
-                    "battery_before": action.get("battery_before"),
-                    "battery_after": action.get("battery_after"),
-                    "charging_position": _canonical_path(
-                        action.get("charging_position")
-                    ),
-                }
-            )
-        battery_curve = []
-        for point in item.get("battery_curve") or []:
-            if not isinstance(point, Mapping):
-                continue
-            battery_curve.append(
-                {
-                    "time_step": point.get("time_step"),
-                    "battery": point.get("battery"),
-                    "source": point.get("source"),
-                }
-            )
-        terminal_egress = item.get("terminal_egress")
-        canonical_terminal_egress = None
-        if isinstance(terminal_egress, Mapping):
-            destination = terminal_egress.get("destination_position")
-            canonical_terminal_egress = {
-                "egress_id": terminal_egress.get("egress_id"),
-                "robot_id": terminal_egress.get("robot_id"),
-                "after_task_id": terminal_egress.get("after_task_id"),
-                "planned_start_time": terminal_egress.get(
-                    "planned_start_time"
-                ),
-                "planned_end_time": terminal_egress.get("planned_end_time"),
-                "path": _canonical_path(terminal_egress.get("path")),
-                "destination_type": terminal_egress.get("destination_type"),
-                "destination_id": terminal_egress.get("destination_id"),
-                "destination_position": _canonical_path(destination),
-                "hold_until": terminal_egress.get("hold_until"),
-                "expected_movement_edges": terminal_egress.get(
-                    "expected_movement_edges"
-                ),
-                "expected_energy_consumption": terminal_egress.get(
-                    "expected_energy_consumption"
-                ),
-                "selection_source": terminal_egress.get("selection_source"),
-                "provenance": terminal_egress.get("provenance"),
-            }
-        robot_schedules.append(
-            {
-                "robot_id": item.get("robot_id"),
-                "task_sequence": list(item.get("task_sequence") or []),
-                "planned_start_time": item.get("planned_start_time"),
-                "planned_end_time": item.get("planned_end_time"),
-                "charging_actions": charging_actions,
-                "battery_curve": battery_curve,
-                "route": _canonical_path(item.get("route", [])),
-                "terminal_egress": canonical_terminal_egress,
-                "status": item.get("status"),
-            }
-        )
-    if not assignments and not task_records and not robot_schedules:
-        return None
-    return hash_json(
-        {
-            "assignments": sorted(
-                assignments,
-                key=lambda item: (
-                    str(item["task_id"]),
-                    str(item["robot_id"]),
-                ),
-            ),
-            "task_records": sorted(
-                task_records,
-                key=lambda item: str(item["task_id"]),
-            ),
-            "robot_schedules": sorted(
-                robot_schedules,
-                key=lambda item: str(item["robot_id"]),
-            ),
-        }
-    )
-
-
-def _canonical_path(path: Any) -> Any:
-    if isinstance(path, Mapping):
-        value = path.get("positions") or path.get("path") or path.get("nodes")
-        if value is not None:
-            return _canonical_path(value)
-        position = path.get("position")
-        if isinstance(position, Mapping):
-            return {
-                "x": position.get("x"),
-                "y": position.get("y"),
-                "time": path.get(
-                    "t",
-                    path.get("time", path.get("time_step")),
-                ),
-            }
-        return {
-            "x": path.get("x"),
-            "y": path.get("y"),
-            "time": path.get("t", path.get("time", path.get("time_step"))),
-        }
-    if isinstance(path, Sequence) and not isinstance(path, (str, bytes)):
-        result = []
-        for item in path:
-            if isinstance(item, Mapping):
-                result.append(_canonical_path(item))
-            else:
-                result.append(item)
-        return result
-    return path
+    return build_execution_fingerprint(plan)
 
 
 def _llm_evidence(
@@ -4139,6 +4330,167 @@ def _required_text(
     return str(value)
 
 
+def _compromise_proposal_evidence(
+    debate: Mapping[str, Any],
+    trace: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return causal evidence restricted to registered A2A compromise proposals."""
+
+    registry = [
+        dict(item)
+        for item in debate.get("compromise_proposal_registry", [])
+        if isinstance(item, Mapping)
+    ] if isinstance(debate.get("compromise_proposal_registry"), list) else []
+    registry_ids = [
+        str(item.get("proposal_id") or "") for item in registry
+    ]
+    valid_ids = {item for item in registry_ids if item}
+    raw_rounds = trace.get("rounds", [])
+    rounds = raw_rounds if isinstance(raw_rounds, list) else []
+    matched_rows = [
+        dict(row)
+        for round_item in rounds
+        if isinstance(round_item, Mapping)
+        for row in round_item.get("proposal_causality", [])
+        if isinstance(round_item.get("proposal_causality"), list)
+        and isinstance(row, Mapping)
+        and str(row.get("proposal_id") or "") in valid_ids
+    ]
+
+    def proposal_count(field: str) -> int:
+        return len(
+            {
+                str(item.get("proposal_id"))
+                for item in matched_rows
+                if item.get(field) is True and item.get("proposal_id")
+            }
+        )
+
+    adopted_count = proposal_count("adopted")
+    consumed_count = proposal_count("consumed")
+    accepted_count = proposal_count("accepted")
+    if adopted_count:
+        expected_status = "executed_adopted"
+    elif consumed_count:
+        expected_status = "executed_not_adopted"
+    elif accepted_count:
+        expected_status = "accepted_not_consumed"
+    elif matched_rows:
+        expected_status = "rejected_before_execution"
+    else:
+        expected_status = "not_consumed"
+    return {
+        "registry": registry,
+        "registry_ids": registry_ids,
+        "registry_ids_unique": bool(registry_ids)
+        and len(registry_ids) == len(set(registry_ids))
+        and all(registry_ids),
+        "matched_rows": matched_rows,
+        "matched_proposal_ids": sorted(
+            {
+                str(item.get("proposal_id"))
+                for item in matched_rows
+                if item.get("proposal_id")
+            }
+        ),
+        "proposed_count": len(registry),
+        "accepted_count": accepted_count,
+        "consumed_count": consumed_count,
+        "changed_count": proposal_count("change_observed"),
+        "adopted_count": adopted_count,
+        "direct_change_count": len(
+            {
+                str(item.get("proposal_id"))
+                for item in matched_rows
+                if item.get("change_attribution") == "direct_structural_change"
+                and item.get("proposal_id")
+            }
+        ),
+        "expected_status": expected_status,
+        "registry_hash": hash_json(registry) if registry else None,
+        "causality_hash": hash_json(matched_rows) if matched_rows else None,
+    }
+
+
+def _validate_compromise_proposal_contract(
+    treatment_id: str,
+    debate: Mapping[str, Any],
+    evidence: Mapping[str, Any],
+    failures: list[str],
+    *,
+    proposals_required: bool,
+) -> int:
+    """Validate compromise identity and lifecycle without selecting outcomes.
+
+    A proposal rejected by the validator or accepted but not consumed is a
+    legitimate treatment result, not an integrity failure.  The contract only
+    requires that every proposal has a unique identity and a complete causal
+    row, and that the aggregate debate status agrees with those rows.
+    """
+
+    proposal_count = sum(
+        len(debate.get(key, []))
+        for key in ("compromise_directives", "compromise_actions")
+        if isinstance(debate.get(key), list)
+    )
+    if proposal_count <= 0:
+        if proposals_required:
+            failures.append(f"{treatment_id}_missing_compromise_proposals")
+        if evidence.get("proposed_count"):
+            failures.append(
+                f"{treatment_id}_orphaned_compromise_registry"
+            )
+        return proposal_count
+    if evidence.get("proposed_count") != proposal_count:
+        failures.append(
+            f"{treatment_id}_compromise_registry_count_mismatch:"
+            f"{evidence.get('proposed_count')}:{proposal_count}"
+        )
+    if evidence.get("registry_ids_unique") is not True:
+        failures.append(
+            f"{treatment_id}_compromise_registry_ids_missing_or_duplicate"
+        )
+    registry_ids = {
+        item for item in evidence.get("registry_ids", []) if item
+    }
+    matched_ids = set(evidence.get("matched_proposal_ids", []))
+    if registry_ids != matched_ids:
+        failures.append(
+            f"{treatment_id}_compromise_causality_incomplete:"
+            + ",".join(sorted(registry_ids - matched_ids))
+        )
+    for row in evidence.get("matched_rows", []):
+        if not isinstance(row, Mapping):
+            failures.append(
+                f"{treatment_id}_compromise_causal_row_malformed"
+            )
+            continue
+        missing_fields = [
+            field
+            for field in (
+                "accepted",
+                "consumed",
+                "change_observed",
+                "adopted",
+                "causal_status",
+            )
+            if field not in row
+        ]
+        if missing_fields:
+            failures.append(
+                f"{treatment_id}_compromise_causal_row_incomplete:"
+                f"{row.get('proposal_id')}:"
+                + ",".join(missing_fields)
+            )
+    if debate.get("compromise_status") != evidence.get("expected_status"):
+        failures.append(
+            f"{treatment_id}_compromise_trace_status_mismatch:"
+            f"{debate.get('compromise_status') or 'missing'}:"
+            f"expected_{evidence.get('expected_status')}"
+        )
+    return proposal_count
+
+
 def _validate_debate_treatment_contract(
     treatment_id: str,
     debate: Mapping[str, Any],
@@ -4185,8 +4537,19 @@ def _validate_debate_treatment_contract(
                 f"{conflicts}->{responses}"
             )
     if treatment_id == "G4":
-        if debate.get("compromise_status") != "proposed_not_executed":
-            failures.append("G4_compromise_status_mismatch")
+        if (
+            debate.get("compromise_generation_status")
+            != "proposed_not_executed"
+        ):
+            failures.append("G4_compromise_generation_status_mismatch")
+        if debate.get("compromise_status") not in {
+            "executed_adopted",
+            "executed_not_adopted",
+            "accepted_not_consumed",
+            "rejected_before_execution",
+            "not_consumed",
+        }:
+            failures.append("G4_compromise_execution_status_mismatch")
         if debate.get("judge_consumed_debate") is not False:
             failures.append("G4_unexpected_judge_debate_consumption")
 
@@ -4211,10 +4574,13 @@ def _validate_optimization_treatment_contract(
 
     if treatment_id not in {"M4", "G4"}:
         return
-    proposal_count = sum(
-        len(debate.get(key, []))
-        for key in ("compromise_directives", "compromise_actions")
-        if isinstance(debate.get(key), list)
+    evidence = _compromise_proposal_evidence(debate, trace)
+    proposal_count = _validate_compromise_proposal_contract(
+        treatment_id,
+        debate,
+        evidence,
+        failures,
+        proposals_required=treatment_id == "G4",
     )
     if proposal_count <= 0:
         return
@@ -4227,6 +4593,61 @@ def _validate_optimization_treatment_contract(
         failures.append(
             f"{treatment_id}_compromise_optimization_not_executed"
         )
+    rounds = trace.get("rounds", [])
+    if isinstance(rounds, list):
+        for round_item in rounds:
+            if not isinstance(round_item, Mapping):
+                continue
+            round_number = int(
+                _integer_or_none(
+                    round_item.get("round", round_item.get("optimization_round", 0))
+                )
+                or 0
+            )
+            if round_number <= 0 or int(
+                _integer_or_none(round_item.get("regenerated_candidate_count")) or 0
+            ) <= 0:
+                continue
+            summaries = round_item.get("regenerated_candidate_summary", [])
+            if not isinstance(summaries, list) or not summaries:
+                failures.append(
+                    f"{treatment_id}_missing_regenerated_candidate_summary:r{round_number}"
+                )
+                continue
+            for row in summaries:
+                if not isinstance(row, Mapping):
+                    failures.append(
+                        f"{treatment_id}_malformed_regenerated_candidate_summary:r{round_number}"
+                    )
+                    continue
+                required = (
+                    "candidate_lineage_id",
+                    "parent_plan_id",
+                    "optimization_phase",
+                    "optimization_session_id",
+                    "optimization_content_hash",
+                    "semantic_plan_hash",
+                    "plan_version_hash",
+                    "before_candidate_found",
+                )
+                missing = [
+                    field
+                    for field in required
+                    if row.get(field) in {None, ""}
+                ]
+                if missing:
+                    failures.append(
+                        f"{treatment_id}_regenerated_lineage_incomplete:r{round_number}:"
+                        + ",".join(missing)
+                    )
+                if row.get("before_candidate_found") is not True:
+                    failures.append(
+                        f"{treatment_id}_regenerated_parent_not_found:r{round_number}"
+                    )
+                if round_number > 1 and row.get("before_match_basis") != "parent_plan_id":
+                    failures.append(
+                        f"{treatment_id}_round_parent_not_immediate:r{round_number}"
+                    )
 
 
 def _planning_minimum_battery(plan: Mapping[str, Any]) -> float | None:
@@ -4471,8 +4892,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "case_count": len(campaign.case_ids()),
                     "phase": args.phase,
                     "next_command": (
-                        f"{Path(sys.executable).name} scripts/research/run_campaign.py "
-                        f"resume --campaign-root {campaign.root}"
+                        f'"{project_venv_executable()}" '
+                        "scripts/research/run_campaign.py resume "
+                        f'--campaign-root "{campaign.root}"'
                     ),
                 },
                 ensure_ascii=False,

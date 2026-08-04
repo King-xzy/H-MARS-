@@ -37,3 +37,27 @@ def test_score_robot_task_assignment_feasibility_components() -> None:
     assert "distance_score" in result.components
     assert "battery_score" in result.components
     assert result.components["estimated_distance"] > 0
+
+
+def test_required_robot_id_is_a_hard_pair_feasibility_constraint() -> None:
+    state = WarehouseRepository("data/sample").load_state()
+    task = WESService(current_time=0).run(state)["tasks"][0]
+    eligible = [
+        robot
+        for robot in state.robots
+        if robot.status == RobotStatus.IDLE
+        and robot.max_payload >= task.required_payload
+        and robot.battery > 15
+    ][:2]
+    constrained_task = task.model_copy(
+        update={"metadata": {**task.metadata, "required_robot_id": eligible[1].robot_id}}
+    )
+
+    wrong_owner = score_robot_task_assignment(eligible[0], constrained_task)
+    physical_owner = score_robot_task_assignment(eligible[1], constrained_task)
+
+    assert wrong_owner.feasible is False
+    assert "required_robot_id hard constraint" in wrong_owner.reason
+    assert wrong_owner.components["required_robot_constraint_satisfied"] is False
+    assert physical_owner.feasible is True
+    assert physical_owner.components["required_robot_constraint_satisfied"] is True

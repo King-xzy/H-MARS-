@@ -14,6 +14,8 @@ from typing import Any, Mapping
 
 import pytest
 
+import scripts.research.run_campaign as campaign_runner
+
 from scripts.research.run_campaign import (
     DEBATE_EXECUTION_TREATMENTS,
     PHASE_PRESETS,
@@ -39,12 +41,14 @@ from scripts.research.run_campaign import (
     _tracked_worktree_dirty,
 )
 from hmars.algorithms.game_scoring import GameScoringConfig
+from hmars.core.plan_fingerprints import build_execution_fingerprint
 from hmars.monitoring.research_campaign import (
     CampaignIntegrityError,
     ResearchCampaign,
     hash_file,
     hash_json,
 )
+from hmars.monitoring.research_runtime import ResearchRuntimeDependencyError
 
 
 class FakeExecutor:
@@ -284,6 +288,28 @@ class LargeDuplicateRuntimeExecutor(FakeExecutor):
         return result
 
 
+class FailedSchedulingResultExecutor(FakeExecutor):
+    """Return the same fail-closed state produced by a failed Dispatcher."""
+
+    def run_scheduling(
+        self,
+        case: Mapping[str, Any],
+        output_root: Path,
+        run_id: str,
+    ) -> dict[str, Any]:
+        self.schedule_calls += 1
+        return {
+            "success": False,
+            "best_plan": None,
+            "workflow_state": {
+                "errors": [
+                    "Dispatcher tool chain failed: task_allocator_tool: "
+                    "CP-SAT strict mode requires an available OR-Tools solver"
+                ]
+            },
+        }
+
+
 def _campaign(tmp_path: Path):
     return create_campaign(
         campaign_root=tmp_path / "campaign",
@@ -316,6 +342,57 @@ def _replanning_campaign(tmp_path: Path) -> ResearchCampaign:
         repeats=1,
         git_commit="a" * 40,
     )
+
+
+def test_campaign_preregisters_isolated_runtime_contract(tmp_path: Path) -> None:
+    campaign = _campaign(tmp_path)
+    config = campaign.manifest["config"]
+
+    assert config["research_runtime_fingerprint"]
+    assert config["research_runtime_contract"]["environment_name"] == (
+        ".venv-research"
+    )
+    assert (
+        config["research_runtime_contract"]["include_system_site_packages"]
+        is False
+    )
+
+
+def test_campaign_resume_rejects_runtime_drift_before_case_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    campaign = create_campaign(
+        campaign_root=tmp_path / "campaign",
+        dataset_root=tmp_path / "datasets",
+        campaign_id="runtime-drift",
+        phase="development",
+        topologies=("parallel_standard",),
+        profiles=("balanced",),
+        scales=("small",),
+        seeds=(1,),
+        treatments=("A0",),
+        run_modes=("mock",),
+        repeats=1,
+    )
+    observed = campaign_runner.require_ortools_runtime()
+    drifted = {**observed, "runtime_contract_fingerprint": "f" * 64}
+    monkeypatch.setattr(
+        campaign_runner,
+        "require_ortools_runtime",
+        lambda: drifted,
+    )
+
+    with pytest.raises(CampaignIntegrityError, match="runtime mismatch"):
+        execute_campaign(campaign.root, executor=FakeExecutor())
+
+    case_state = json.loads(
+        next((campaign.root / "cases").glob("*.json")).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert case_state["attempt_count"] == 0
+    assert case_state["status"] == "pending"
 
 
 def test_phase_presets_match_frozen_protocol() -> None:
@@ -455,8 +532,11 @@ def test_debate_treatment_contract_accepts_only_declared_mechanism(
         },
         "conflict_count": 2 if treatment_id in {"G3", "G4"} else 0,
         "response_count": 2 if treatment_id in {"G3", "G4"} else 0,
-        "compromise_status": (
+        "compromise_generation_status": (
             "proposed_not_executed" if treatment_id == "G4" else None
+        ),
+        "compromise_status": (
+            "executed_not_adopted" if treatment_id == "G4" else None
         ),
         "judge_consumed_debate": False,
     }
@@ -491,9 +571,16 @@ def test_debate_treatment_contract_rejects_label_only_rounds() -> None:
 
 
 def test_executable_compromise_must_enter_an_optimization_round() -> None:
+    proposal_id = "cmp-traffic"
     debate = {
-        "compromise_directives": [{"agent": "TrafficSafetyAgent"}],
+        "compromise_directives": [
+            {"agent": "TrafficSafetyAgent", "proposal_id": proposal_id}
+        ],
         "compromise_actions": [],
+        "compromise_proposal_registry": [
+            {"proposal_id": proposal_id, "proposal_kind": "parameter_directive"}
+        ],
+        "compromise_status": "not_consumed",
     }
     failures: list[str] = []
 
@@ -504,14 +591,196 @@ def test_executable_compromise_must_enter_an_optimization_round() -> None:
             "executable_agent_guidance_present": False,
             "completed_optimization_rounds": 0,
             "regeneration_integrity_failures": [],
+            "rounds": [{"round": 0, "adopted": False}],
         },
         failures,
     )
 
-    assert failures == [
-        "G4_compromise_not_executable",
-        "G4_compromise_optimization_not_executed",
-    ]
+    assert "G4_compromise_not_executable" in failures
+    assert "G4_compromise_optimization_not_executed" in failures
+    assert any(
+        item.startswith("G4_compromise_causality_incomplete")
+        for item in failures
+    )
+
+
+def test_g4_unrelated_adoption_cannot_claim_compromise_success() -> None:
+    failures: list[str] = []
+    proposal_id = "cmp-traffic"
+
+    _validate_optimization_treatment_contract(
+        "G4",
+        {
+            "compromise_directives": [
+                {"agent": "TrafficSafetyAgent", "proposal_id": proposal_id}
+            ],
+            "compromise_actions": [],
+            "compromise_status": "executed_not_adopted",
+            "compromise_proposal_registry": [
+                {"proposal_id": proposal_id, "proposal_kind": "parameter_directive"}
+            ],
+        },
+        {
+            "executable_agent_guidance_present": True,
+            "completed_optimization_rounds": 1,
+            "regeneration_integrity_failures": [],
+            "rounds": [
+                {"round": 0, "adopted": False},
+                {
+                    "round": 1,
+                    "adopted": True,
+                    "proposal_causality": [
+                        {
+                            "proposal_id": proposal_id,
+                            "accepted": False,
+                            "consumed": False,
+                            "change_observed": False,
+                            "adopted": False,
+                            "causal_status": "rejected_by_validator",
+                        },
+                        {
+                            "proposal_id": "advisor-only",
+                            "accepted": True,
+                            "consumed": True,
+                            "change_observed": True,
+                            "adopted": True,
+                            "causal_status": "adopted_with_observed_joint_change",
+                        },
+                    ],
+                },
+            ],
+        },
+        failures,
+    )
+
+    assert (
+        "G4_compromise_trace_status_mismatch:"
+        "executed_not_adopted:expected_rejected_before_execution"
+    ) in failures
+
+
+def test_g4_validator_rejection_is_a_valid_observed_outcome() -> None:
+    failures: list[str] = []
+    proposal_id = "cmp-rejected"
+
+    _validate_optimization_treatment_contract(
+        "G4",
+        {
+            "compromise_directives": [
+                {"agent": "TrafficSafetyAgent", "proposal_id": proposal_id}
+            ],
+            "compromise_actions": [],
+            "compromise_status": "rejected_before_execution",
+            "compromise_proposal_registry": [
+                {"proposal_id": proposal_id, "proposal_kind": "parameter_directive"}
+            ],
+        },
+        {
+            "executable_agent_guidance_present": True,
+            "completed_optimization_rounds": 1,
+            "regeneration_integrity_failures": [],
+            "rounds": [
+                {"round": 0, "adopted": False},
+                {
+                    "round": 1,
+                    "adopted": False,
+                    "regenerated_candidate_count": 0,
+                    "proposal_causality": [
+                        {
+                            "proposal_id": proposal_id,
+                            "accepted": False,
+                            "consumed": False,
+                            "change_observed": False,
+                            "adopted": False,
+                            "causal_status": "rejected_by_validator",
+                        }
+                    ],
+                },
+            ],
+        },
+        failures,
+    )
+
+    assert failures == []
+
+
+def test_m4_compromise_registry_requires_complete_causal_evidence() -> None:
+    proposal_id = "cmp-m4"
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "M4",
+        {
+            "compromise_directives": [
+                {"agent": "TrafficSafetyAgent", "proposal_id": proposal_id}
+            ],
+            "compromise_actions": [],
+            "compromise_status": "not_consumed",
+            "compromise_proposal_registry": [
+                {"proposal_id": proposal_id, "proposal_kind": "parameter_directive"}
+            ],
+        },
+        {
+            "executable_agent_guidance_present": True,
+            "completed_optimization_rounds": 1,
+            "regeneration_integrity_failures": [],
+            "rounds": [
+                {"round": 0, "adopted": False},
+                {"round": 1, "adopted": False, "proposal_causality": []},
+            ],
+        },
+        failures,
+    )
+
+    assert any(
+        item.startswith("M4_compromise_causality_incomplete")
+        for item in failures
+    )
+
+
+def test_g4_consumed_compromise_contract_is_causally_complete() -> None:
+    proposal_id = "cmp-traffic"
+    failures: list[str] = []
+
+    _validate_optimization_treatment_contract(
+        "G4",
+        {
+            "compromise_directives": [
+                {"agent": "TrafficSafetyAgent", "proposal_id": proposal_id}
+            ],
+            "compromise_actions": [],
+            "compromise_status": "executed_not_adopted",
+            "compromise_proposal_registry": [
+                {"proposal_id": proposal_id, "proposal_kind": "parameter_directive"}
+            ],
+        },
+        {
+            "executable_agent_guidance_present": True,
+            "completed_optimization_rounds": 1,
+            "regeneration_integrity_failures": [],
+            "rounds": [
+                {"round": 0, "adopted": False},
+                {
+                    "round": 1,
+                    "adopted": False,
+                    "regenerated_candidate_count": 0,
+                    "proposal_causality": [
+                        {
+                            "proposal_id": proposal_id,
+                            "accepted": True,
+                            "consumed": True,
+                            "change_observed": False,
+                            "adopted": False,
+                            "causal_status": "executed_no_observed_change",
+                        }
+                    ],
+                },
+            ],
+        },
+        failures,
+    )
+
+    assert failures == []
 
 
 def test_regeneration_context_failure_invalidates_any_treatment() -> None:
@@ -654,6 +923,36 @@ def test_fake_smoke_run_is_isolated_completed_and_resumable(tmp_path: Path) -> N
     ).is_file()
 
 
+def test_production_runtime_dependency_failure_happens_before_attempt_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wrong interpreter must not consume an immutable experiment attempt."""
+
+    campaign = _campaign(tmp_path)
+
+    def missing_solver() -> dict[str, Any]:
+        raise ResearchRuntimeDependencyError(
+            "Strict research scheduling requires OR-Tools; use project venv"
+        )
+
+    monkeypatch.setattr(campaign_runner, "require_ortools_runtime", missing_solver)
+
+    with pytest.raises(CampaignIntegrityError, match="OR-Tools"):
+        execute_campaign(
+            campaign.root,
+            verify_environment=False,
+        )
+
+    case_id = campaign.case_ids()[0]
+    case_state = json.loads(
+        (campaign.cases_dir / f"{case_id}.json").read_text(encoding="utf-8")
+    )
+    assert case_state["status"] == "pending"
+    assert case_state["attempt_count"] == 0
+    assert not (campaign.attempts_dir / case_id).exists()
+
+
 def test_runner_compacts_runtime_after_simulation_and_deduplicates(
     tmp_path: Path,
 ) -> None:
@@ -719,6 +1018,32 @@ def test_failed_attempt_is_preserved_then_resume_completes(tmp_path: Path) -> No
     assert (
         campaign.attempts_dir / case_id / "attempt_0002" / "result.json"
     ).is_file()
+
+
+def test_failed_scheduling_preserves_dispatcher_root_error(tmp_path: Path) -> None:
+    """Failure evidence must not replace the first tool error with an empty plan."""
+
+    campaign = _campaign(tmp_path)
+    result = execute_campaign(
+        campaign.root,
+        executor=FailedSchedulingResultExecutor(),
+        verify_environment=False,
+    )
+
+    assert result["execution_counts"]["failed"] == 1
+    case_id = campaign.case_ids()[0]
+    terminal = json.loads(
+        (
+            campaign.attempts_dir
+            / case_id
+            / "attempt_0001"
+            / "result.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert terminal["error"]["type"] == "TreatmentIntegrityError"
+    assert "task_allocator_tool" in terminal["error"]["message"]
+    assert "OR-Tools solver" in terminal["error"]["message"]
+    assert "SchedulePlan" not in terminal["error"]["message"]
 
 
 def test_strategy_fallback_and_mock_as_real_are_invalid() -> None:
@@ -995,6 +1320,225 @@ def test_applied_replan_chain_binds_initial_final_ids_and_fingerprints(
     assert summary["execution_local_replan_applied_count"] == 1
     assert summary["replan_success_count"] == 1
     assert summary["applied_replan_chain"][0]["execution_plan_applied"] is True
+    assert summary["planning_plan_fingerprint"] == summary[
+        "planning_execution_fingerprint"
+    ]
+    assert summary["applied_replan_chain"][0][
+        "new_execution_fingerprint"
+    ] == summary["simulation_final_execution_fingerprint"]
+
+
+def test_no_replan_required_is_benign_skipped_research_evidence(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    initial = scheduling["best_plan"]
+    simulation["result"]["replan_results"] = [
+        {
+            "replan_id": "benign-noop",
+            "affected_tasks": [],
+            "old_plan_id": initial["plan_id"],
+            "new_plan_id": initial["plan_id"],
+            "success": True,
+            "skipped": True,
+            "skipped_reason": "no_replan_required",
+            "metadata": {
+                "execution_plan_applied": False,
+                "benign_skip": True,
+                "scope_name": "local",
+                "impact": {"affected_task_ids": []},
+            },
+            "new_plan": None,
+        }
+    ]
+    simulation["result"]["metrics"].update(
+        {
+            "total_replan_count": 1,
+            "successful_replan_count": 0,
+            "failed_replan_count": 0,
+            "benign_skipped_replan_count": 1,
+        }
+    )
+    simulation["result"]["quality_report"]["replan_success"] = 1.0
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["treatment_integrity_valid"] is True
+    assert summary["execution_applied_replan_count"] == 0
+    assert summary["execution_benign_skipped_replan_count"] == 1
+    assert summary["execution_skipped_replan_count"] == 1
+    assert not any(
+        item.startswith("replan_success_without_execution_apply")
+        for item in summary["integrity_failures"]
+    )
+
+
+def test_benign_replan_cannot_bypass_active_plan_chain_validation(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    initial = scheduling["best_plan"]
+    simulation["result"]["replan_results"] = [
+        {
+            "replan_id": "forged-benign",
+            "affected_tasks": [],
+            "old_plan_id": "unrelated-old-plan",
+            "new_plan_id": "unrelated-new-plan",
+            "success": True,
+            "skipped": True,
+            "skipped_reason": "no_replan_required",
+            "metadata": {
+                "execution_plan_applied": False,
+                "benign_skip": True,
+                "impact": {"affected_task_ids": []},
+            },
+            "new_plan": None,
+        }
+    ]
+    simulation["result"]["metrics"].update(
+        {
+            "total_replan_count": 1,
+            "successful_replan_count": 0,
+            "failed_replan_count": 1,
+            "benign_skipped_replan_count": 0,
+        }
+    )
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["treatment_integrity_valid"] is False
+    assert summary["execution_benign_skipped_replan_count"] == 0
+    assert summary["replan_chain_continuous"] is False
+    assert any(
+        item.startswith(
+            "invalid_benign_replan:0:old_plan_chain_discontinuity:"
+        )
+        for item in summary["integrity_failures"]
+    )
+    assert any(
+        item.startswith(
+            "invalid_benign_replan:0:new_plan_chain_discontinuity:"
+        )
+        for item in summary["integrity_failures"]
+    )
+    assert "replan_success_without_execution_apply:0" in summary[
+        "integrity_failures"
+    ]
+
+
+def test_benign_replan_requires_explicit_false_apply_evidence(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    initial = scheduling["best_plan"]
+    simulation["result"]["replan_results"] = [
+        {
+            "replan_id": "ambiguous-benign",
+            "affected_tasks": [],
+            "old_plan_id": initial["plan_id"],
+            "new_plan_id": initial["plan_id"],
+            "success": True,
+            "skipped": True,
+            "skipped_reason": "no_replan_required",
+            "metadata": {
+                "benign_skip": True,
+                "impact": {"affected_task_ids": []},
+            },
+            "new_plan": None,
+        }
+    ]
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["treatment_integrity_valid"] is False
+    assert summary["execution_benign_skipped_replan_count"] == 0
+    assert (
+        "invalid_benign_replan:0:execution_apply_not_explicit_false"
+        in summary["integrity_failures"]
+    )
+
+
+def test_research_campaign_rejects_id_only_replan_as_applied(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    initial = scheduling["best_plan"]
+    renamed = deepcopy(initial)
+    renamed["plan_id"] = "renamed-only"
+    simulation["result"]["final_plan_id"] = renamed["plan_id"]
+    simulation["result"]["frames"][-1]["plan_id"] = renamed["plan_id"]
+    simulation["result"]["replan_results"] = [
+        {
+            "replan_id": "id-only",
+            "old_plan_id": initial["plan_id"],
+            "new_plan_id": renamed["plan_id"],
+            "success": True,
+            "skipped": False,
+            "metadata": {"execution_plan_applied": True},
+            "new_plan": renamed,
+        }
+    ]
+    simulation["result"]["metrics"].update(
+        {
+            "total_replan_count": 1,
+            "successful_replan_count": 1,
+            "failed_replan_count": 0,
+        }
+    )
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert build_plan_fingerprint(renamed) == build_execution_fingerprint(
+        renamed
+    )
+    assert summary["treatment_integrity_valid"] is False
+    assert summary["execution_applied_replan_count"] == 0
+    assert summary["execution_noop_labeled_applied_count"] == 1
+    assert "applied_replan_no_executable_change:0" in summary[
+        "integrity_failures"
+    ]
+
+
+def test_malformed_applied_plan_never_advances_research_plan_chain(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    initial = scheduling["best_plan"]
+    malformed = deepcopy(initial)
+    malformed["plan_id"] = "malformed-replan"
+    malformed["assignments"] = "not-a-plan-container"
+    simulation["result"]["final_plan_id"] = malformed["plan_id"]
+    simulation["result"]["frames"][-1]["plan_id"] = malformed["plan_id"]
+    simulation["result"]["replan_results"] = [
+        {
+            "replan_id": "malformed-applied",
+            "affected_tasks": ["t1"],
+            "old_plan_id": initial["plan_id"],
+            "new_plan_id": malformed["plan_id"],
+            "success": True,
+            "skipped": False,
+            "metadata": {"execution_plan_applied": True},
+            "new_plan": malformed,
+        }
+    ]
+    simulation["result"]["metrics"].update(
+        {
+            "total_replan_count": 1,
+            "successful_replan_count": 1,
+            "failed_replan_count": 0,
+        }
+    )
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["treatment_integrity_valid"] is False
+    assert summary["execution_applied_replan_count"] == 0
+    assert summary["simulation_final_execution_fingerprint"] == summary[
+        "planning_execution_fingerprint"
+    ]
+    assert "missing_applied_replan_fingerprint:0" in summary[
+        "integrity_failures"
+    ]
 
 
 def test_formal_clean_tree_check_includes_untracked_files(
@@ -1031,7 +1575,7 @@ def test_plan_fingerprint_ignores_plan_id_but_detects_assignment_change() -> Non
     assert build_plan_fingerprint(base) != build_plan_fingerprint(changed)
 
 
-def test_plan_fingerprint_detects_task_sequence_charging_and_route_changes() -> None:
+def test_plan_fingerprint_distinguishes_executable_from_derived_changes() -> None:
     base = {
         "plan_id": "p1",
         "assignments": [{"task_id": "t1", "robot_id": "r1"}],
@@ -1064,11 +1608,22 @@ def test_plan_fingerprint_detects_task_sequence_charging_and_route_changes() -> 
     ]
     rerouted = deepcopy(base)
     rerouted["robot_schedules"][0]["route"][1]["position"]["y"] = 1
+    battery_prediction_changed = deepcopy(base)
+    battery_prediction_changed["robot_schedules"][0]["battery_curve"][0][
+        "battery"
+    ] = 50
+    assignment_path_changed = deepcopy(base)
+    assignment_path_changed["assignments"][0]["path"] = [
+        {"t": 0, "position": {"x": 0, "y": 0}},
+        {"t": 1, "position": {"x": 1, "y": 1}},
+    ]
 
     original = build_plan_fingerprint(base)
     assert original != build_plan_fingerprint(reordered)
     assert original != build_plan_fingerprint(charged)
-    assert original != build_plan_fingerprint(rerouted)
+    assert original == build_plan_fingerprint(rerouted)
+    assert original == build_plan_fingerprint(battery_prediction_changed)
+    assert original != build_plan_fingerprint(assignment_path_changed)
 
 
 def test_plan_fingerprint_detects_terminal_egress_changes() -> None:
@@ -1612,3 +2167,122 @@ def test_ineffective_dynamic_event_is_classified_not_fabricated_as_failure(
     assert evidence["dynamic_event_evidence_class"] == (
         "contains_ineffective_or_unexposed_events"
     )
+
+
+def test_dynamic_event_classifies_benign_no_replan_required(
+    tmp_path: Path,
+) -> None:
+    events_path = tmp_path / "events.json"
+    events_path.write_text('{"events":[]}', encoding="utf-8")
+    scheduled = [
+        {
+            "event_id": "already-resolved",
+            "event_type": "battery_drop",
+            "trigger_time": 10,
+            "target_id": "r1",
+        }
+    ]
+    parameters = {
+        "dataset_path": str(tmp_path),
+        "scheduled_events": scheduled,
+        "scheduled_event_count": 1,
+        "standard_event_schedule_hash": hash_json(scheduled),
+        "event_input_hash": hash_file(events_path),
+    }
+    payload = {
+        "event_exposures": [
+            {
+                "event_id": "already-resolved",
+                "scheduled_time": 10,
+                "injected": True,
+                "applied": True,
+                "effective": True,
+                "affected_robot_ids": ["r1"],
+                "affected_task_ids": ["t1"],
+                "replan_triggered": True,
+                "replan_attempted": True,
+                "replan_applied": False,
+                "replan_skipped_reason": "no_replan_required",
+                "replan_benign_skip": True,
+            }
+        ],
+        "metrics": {
+            "scheduled_event_count": 1,
+            "injected_event_count": 1,
+            "effective_event_count": 1,
+        },
+    }
+    failures: list[str] = []
+
+    evidence = _dynamic_event_evidence(
+        parameters,
+        payload,
+        {"enable_event_injection": True, "enable_replanning": True},
+        failures,
+    )
+
+    assert failures == []
+    assert evidence["dynamic_event_replan_not_required_count"] == 1
+    assert evidence["dynamic_event_replan_applied_count"] == 0
+    assert evidence["dynamic_event_classification_counts"] == {
+        "replan_not_required": 1
+    }
+
+
+def test_dynamic_benign_no_replan_uses_one_consistent_empty_scope_class(
+    tmp_path: Path,
+) -> None:
+    events_path = tmp_path / "events.json"
+    events_path.write_text('{"events":[]}', encoding="utf-8")
+    scheduled = [
+        {
+            "event_id": "resolved-before-scope",
+            "event_type": "blocked_aisle",
+            "trigger_time": 12,
+            "target_id": "aisle-1",
+        }
+    ]
+    parameters = {
+        "scheduled_events": scheduled,
+        "scheduled_event_count": 1,
+        "standard_event_schedule_hash": hash_json(scheduled),
+        "event_input_hash": hash_file(events_path),
+        "dataset_path": str(tmp_path),
+    }
+    payload = {
+        "event_exposures": [
+            {
+                "event_id": "resolved-before-scope",
+                "scheduled_time": 12,
+                "injected": True,
+                "applied": True,
+                "effective": True,
+                "affected_robot_ids": [],
+                "affected_task_ids": [],
+                "replan_triggered": True,
+                "replan_attempted": True,
+                "replan_applied": False,
+                "replan_skipped_reason": "no_replan_required",
+                "replan_benign_skip": True,
+            }
+        ],
+        "metrics": {
+            "scheduled_event_count": 1,
+            "injected_event_count": 1,
+            "effective_event_count": 1,
+        },
+    }
+    failures: list[str] = []
+
+    evidence = _dynamic_event_evidence(
+        parameters,
+        payload,
+        {"enable_event_injection": True, "enable_replanning": True},
+        failures,
+    )
+
+    assert failures == []
+    assert evidence["dynamic_event_replan_not_required_count"] == 1
+    assert evidence["dynamic_event_classification_counts"] == {
+        "replan_not_required": 1
+    }

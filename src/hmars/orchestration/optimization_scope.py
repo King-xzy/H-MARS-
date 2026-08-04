@@ -64,6 +64,8 @@ class OptimizationScope(str, Enum):
             scopes.append(cls.MRTA)
         if float(profile.get("local_load_penalty", 0.01) or 0.01) != 0.01:
             scopes.append(cls.MRTA)
+        if bool(profile.get("enforce_global_task_capacity", False)):
+            scopes.append(cls.MRTA)
         if int(profile.get("mapf_max_time", 200) or 200) != 200:
             scopes.append(cls.MAPF)
         traffic = profile.get("traffic_parameters", {})

@@ -108,6 +108,9 @@ class ToolChainRunner:
                 "low_battery_threshold": profile.get("low_battery_threshold"),
                 "global_load_penalty": profile.get("global_load_penalty", _sample_mrta_default(state, "global_load_penalty")),
                 "local_load_penalty": profile.get("local_load_penalty"),
+                "enforce_global_task_capacity": profile.get(
+                    "enforce_global_task_capacity", False
+                ),
                 "enable_ortools": profile.get("enable_ortools"),
                 "strict_solver": profile.get("strict_solver", False),
                 "ortools_max_solve_seconds": profile.get("ortools_max_solve_seconds"),
@@ -321,6 +324,9 @@ class ToolChainRunner:
                     "low_battery_threshold": profile.get("low_battery_threshold"),
                     "global_load_penalty": profile.get("global_load_penalty", _sample_mrta_default(state, "global_load_penalty")),
                     "local_load_penalty": profile.get("local_load_penalty"),
+                    "enforce_global_task_capacity": profile.get(
+                        "enforce_global_task_capacity", False
+                    ),
                     "enable_ortools": profile.get("enable_ortools"),
                     "strict_solver": profile.get("strict_solver", False),
                     "ortools_max_solve_seconds": profile.get("ortools_max_solve_seconds"),

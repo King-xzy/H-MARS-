@@ -21,6 +21,29 @@ from hmars.orchestration.graph_nodes import (
 )
 
 
+def route_after_dispatcher(state: dict[str, Any]) -> str:
+    """Fail closed when the deterministic scheduling chain did not produce a plan.
+
+    Agent nodes after Dispatcher all require a real candidate plan.  Routing a
+    failed tool chain into those nodes replaces the original tool error with a
+    secondary model-validation error, which makes both runtime recovery and
+    research provenance misleading.
+    """
+
+    tool_outputs = state.get("tool_outputs", {})
+    tool_chain = (
+        tool_outputs.get("tool_chain", {})
+        if isinstance(tool_outputs, dict)
+        else {}
+    )
+    chain_failed = (
+        isinstance(tool_chain, dict) and tool_chain.get("success") is False
+    )
+    if chain_failed or state.get("errors") or not state.get("best_plan"):
+        return "error"
+    return "continue"
+
+
 def build_hmars_graph(agents: dict[str, Any] | None = None) -> StateGraph:
     """Build the H-MARS multi-agent StateGraph."""
 
@@ -49,7 +72,11 @@ def build_hmars_graph(agents: dict[str, Any] | None = None) -> StateGraph:
         graph.add_node("report", lambda state: report_node(state))
     graph.add_node("error_handler", lambda state: error_handler_node(state))
     graph.add_edge(START, "dispatcher")
-    graph.add_edge("dispatcher", "order_priority")
+    graph.add_conditional_edges(
+        "dispatcher",
+        route_after_dispatcher,
+        {"continue": "order_priority", "error": "error_handler"},
+    )
     graph.add_edge("order_priority", "robot_resource")
     graph.add_edge("robot_resource", "traffic_safety")
     graph.add_edge("traffic_safety", "charging_resource")

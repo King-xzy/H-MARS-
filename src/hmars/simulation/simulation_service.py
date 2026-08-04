@@ -15,6 +15,10 @@ from hmars.core.models import (
     SchedulePlan,
     WarehouseState,
 )
+from hmars.core.plan_fingerprints import (
+    compare_execution_fingerprints,
+    plan_fingerprint_layers,
+)
 from hmars.simulation.event_handlers import EventHandler
 from hmars.simulation.event_injector import EventInjector
 from hmars.simulation.execution_engine import ExecutionEngine
@@ -204,7 +208,148 @@ class SimulationService:
                         duration = time.perf_counter() - replan_started
                         replan_time_seconds += duration
                         replan_result.metadata["duration_seconds"] = round(duration, 4)
-                        applied = bool(replan_result.success and replan_result.new_plan is not None)
+                        active_fingerprints = plan_fingerprint_layers(
+                            current_plan
+                        )
+                        proposed_fingerprints = (
+                            plan_fingerprint_layers(replan_result.new_plan)
+                            if replan_result.new_plan is not None
+                            else {
+                                "schedule_fingerprint": None,
+                                "path_fingerprint": None,
+                                "execution_fingerprint": None,
+                            }
+                        )
+                        prior_metadata = dict(replan_result.metadata)
+                        replan_result.metadata.update(
+                            {
+                                "old_schedule_fingerprint": active_fingerprints[
+                                    "schedule_fingerprint"
+                                ],
+                                "new_schedule_fingerprint": (
+                                    proposed_fingerprints[
+                                        "schedule_fingerprint"
+                                    ]
+                                    or prior_metadata.get(
+                                        "new_schedule_fingerprint"
+                                    )
+                                ),
+                                "old_path_fingerprint": active_fingerprints[
+                                    "path_fingerprint"
+                                ],
+                                "new_path_fingerprint": (
+                                    proposed_fingerprints["path_fingerprint"]
+                                    or prior_metadata.get(
+                                        "new_path_fingerprint"
+                                    )
+                                ),
+                                "old_execution_fingerprint": active_fingerprints[
+                                    "execution_fingerprint"
+                                ],
+                                "new_execution_fingerprint": (
+                                    proposed_fingerprints[
+                                        "execution_fingerprint"
+                                    ]
+                                    or prior_metadata.get(
+                                        "new_execution_fingerprint"
+                                    )
+                                ),
+                            }
+                        )
+                        fingerprint_comparison = (
+                            compare_execution_fingerprints(
+                                current_plan,
+                                replan_result.new_plan,
+                            )
+                            if replan_result.new_plan is not None
+                            else str(
+                                prior_metadata.get(
+                                    "fingerprint_comparison",
+                                    "unverifiable",
+                                )
+                            )
+                        )
+                        if fingerprint_comparison not in {
+                            "equal",
+                            "changed",
+                            "unverifiable",
+                        }:
+                            fingerprint_comparison = "unverifiable"
+                        replan_result.metadata["fingerprint_comparison"] = (
+                            fingerprint_comparison
+                        )
+                        replan_result.metadata["fingerprint_verifiable"] = (
+                            fingerprint_comparison != "unverifiable"
+                        )
+                        replan_result.metadata["execution_changed"] = (
+                            fingerprint_comparison == "changed"
+                        )
+                        if (
+                            replan_result.success
+                            and fingerprint_comparison == "equal"
+                        ):
+                            proposed_plan_id = (
+                                replan_result.metadata.get("proposed_plan_id")
+                                or (
+                                    replan_result.new_plan_id
+                                    if replan_result.new_plan_id
+                                    != current_plan.plan_id
+                                    else None
+                                )
+                            )
+                            replan_result.skipped = True
+                            replan_result.skipped_reason = "no_replan_required"
+                            replan_result.new_plan_id = current_plan.plan_id
+                            replan_result.explanation = (
+                                "The proposed plan was execution-equivalent to "
+                                "the active plan; runtime application was skipped."
+                            )
+                            replan_result.metadata.update(
+                                {
+                                    "benign_skip": True,
+                                    "same_plan_id": True,
+                                    "replan_outcome": "no_replan_required",
+                                }
+                            )
+                            if proposed_plan_id is not None:
+                                replan_result.metadata["proposed_plan_id"] = (
+                                    proposed_plan_id
+                                )
+                            replan_result.new_plan = None
+                        elif (
+                            replan_result.success
+                            and fingerprint_comparison == "unverifiable"
+                        ):
+                            proposed_plan_id = (
+                                replan_result.metadata.get("proposed_plan_id")
+                                or replan_result.new_plan_id
+                            )
+                            replan_result.success = False
+                            replan_result.new_plan_id = None
+                            replan_result.explanation = (
+                                "The proposed plan lacked a verifiable "
+                                "execution fingerprint; runtime application "
+                                "was rejected (fail-closed)."
+                            )
+                            replan_result.metadata.update(
+                                {
+                                    "same_plan_id": True,
+                                    "replan_outcome": (
+                                        "fingerprint_unverifiable"
+                                    ),
+                                }
+                            )
+                            if proposed_plan_id is not None:
+                                replan_result.metadata["proposed_plan_id"] = (
+                                    proposed_plan_id
+                                )
+                            replan_result.new_plan = None
+                        applied = bool(
+                            replan_result.success
+                            and replan_result.new_plan is not None
+                            and not replan_result.skipped
+                            and fingerprint_comparison == "changed"
+                        )
                         if applied:
                             current_plan = replan_result.new_plan
                             effective_end_time = max(
@@ -232,6 +377,15 @@ class SimulationService:
                         exposure["replan_result_id"] = replan_result.replan_id
                         exposure["replan_success"] = bool(replan_result.success)
                         exposure["replan_applied"] = applied
+                        exposure["replan_skipped"] = bool(
+                            replan_result.skipped
+                        )
+                        exposure["replan_skipped_reason"] = (
+                            replan_result.skipped_reason
+                        )
+                        exposure["replan_benign_skip"] = bool(
+                            replan_result.metadata.get("benign_skip")
+                        )
                         if applied:
                             for task_id in replan_result.affected_tasks:
                                 task = runtime_store.get_task(task_id)
@@ -366,7 +520,15 @@ class SimulationService:
                 )
                 for item in replans
             ),
-            len(replans),
+            sum(
+                not (
+                    item.skipped
+                    and item.skipped_reason == "no_replan_required"
+                    and isinstance(item.metadata, dict)
+                    and item.metadata.get("benign_skip") is True
+                )
+                for item in replans
+            ),
             runtime_conflict_report,
             metrics,
         )

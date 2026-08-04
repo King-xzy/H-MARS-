@@ -14,5 +14,5 @@ uvicorn
 httpx
 streamlit
 plotly
-ortools>=9.15,<9.16
+ortools==9.15.6755
 numexpr>=2.14,<3

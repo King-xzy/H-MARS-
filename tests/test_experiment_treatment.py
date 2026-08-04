@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
+import pytest
+
 from hmars.a2a import A2AMessageBus
 from hmars.agents.dispatcher_agent import DispatcherAgent
 from hmars.algorithms.game_scoring import GameScoringConfig
@@ -14,6 +16,9 @@ from hmars.orchestration.graph_state import create_initial_state
 from hmars.orchestration.optimization_loop import (
     _filter_opinions_for_treatment,
     _optimization_profile,
+)
+from hmars.orchestration.optimization_coordinator import (
+    _finalize_compromise_execution,
 )
 
 
@@ -153,6 +158,56 @@ def test_compromise_does_not_execute_when_directive_execution_is_disabled() -> N
     assert _filter_opinions_for_treatment([compromise], treatment) == []
 
 
+@pytest.mark.parametrize(
+    "treatment",
+    [
+        ExperimentTreatment.preset("M0"),
+        ExperimentTreatment.preset("M2"),
+        ExperimentTreatment.preset("M4", debate_treatment_id="G0"),
+        ExperimentTreatment.preset("M4", debate_treatment_id="G2"),
+    ],
+    ids=("M0", "M2", "G0", "G2"),
+)
+def test_non_executable_treatments_reject_contextual_directives_fail_closed(
+    treatment: ExperimentTreatment,
+) -> None:
+    candidate = {
+        "plan_id": "traffic-risk",
+        "strategy_name": "game_balanced",
+        "metrics": {"traffic_conflict_count": 3},
+    }
+    profile = _optimization_profile(
+        {
+            "optimization_directives": [
+                {
+                    "agent": "TrafficSafetyAgent",
+                    "target": "traffic",
+                    "parameter": "critical_conflict_threshold",
+                    "operation": "decrease",
+                    "value": 1,
+                    "reason": "Observed conflicts require escalation.",
+                    "evidence": {"selected_plan_id": "traffic-risk"},
+                }
+            ]
+        },
+        {"observed_metrics": {"traffic_conflict_count": 3}},
+        1,
+        20,
+        f"run-{treatment.treatment_id}-{treatment.debate_treatment_id}",
+        treatment,
+        candidate_plans=[candidate],
+        current_plan=candidate,
+    )
+
+    assert profile["accepted_parameter_directives"] == []
+    assert profile["traffic_parameters"]["critical_conflict_threshold"] == 3
+    row = profile["rejected_parameter_directives"][0]
+    assert row["rejected_reason"] == "directive_execution_disabled_by_treatment"
+    assert row["applicability"] == "rejected"
+    assert row["applicability_reason"] == "experiment_treatment_isolation"
+    assert row["consumed_by"] == ["TrafficService"]
+
+
 def test_frozen_experiment_evaluator_rejects_score_weight_changes() -> None:
     treatment = ExperimentTreatment.preset("M4")
     advice = {
@@ -258,6 +313,21 @@ class _CapturingChain:
         }
 
 
+class _FailingCapturingChain:
+    def run_full_scheduling_chain(self, **kwargs):
+        return {
+            "success": False,
+            "failed_tool_name": "task_allocator_tool",
+            "steps": [
+                {
+                    "tool_name": "task_allocator_tool",
+                    "success": False,
+                    "error": "strict solver unavailable",
+                }
+            ],
+        }
+
+
 def test_dispatcher_executes_algorithm_but_skips_agent_llm_in_m0() -> None:
     chain = _CapturingChain()
     agent = DispatcherAgent(
@@ -288,6 +358,33 @@ def test_dispatcher_executes_algorithm_but_skips_agent_llm_in_m0() -> None:
     )
 
 
+def test_dispatcher_failure_does_not_leak_llm_call_into_m0() -> None:
+    service = AgentLLMService()
+    agent = DispatcherAgent(
+        service,
+        ToolRegistry(),
+        _FailingCapturingChain(),
+        A2AMessageBus(),
+    )
+    state = create_initial_state("data/sample", "test")
+    state["metadata"]["experiment_treatment"] = (
+        ExperimentTreatment.preset("M0").model_dump(mode="json")
+    )
+
+    updated = agent.run(state)
+
+    assert service.trace_logger.get_records() == []
+    assert "strict solver unavailable" in updated["errors"][0]
+    assert (
+        updated["metadata"]["observed_role_ablation"]["dispatcher"]
+        == "algorithm_stage_failed_agent_llm_skipped"
+    )
+    assert (
+        updated["agent_llm_sources"]["DispatcherAgent"]
+        == "disabled_by_experiment_treatment"
+    )
+
+
 def test_debate_treatment_defaults_to_production_g5_and_can_be_overridden() -> None:
     assert ExperimentTreatment.preset("M4").debate_treatment_id == "G5"
     assert (
@@ -313,6 +410,57 @@ def test_g0_g4_are_real_cumulative_execution_ablations() -> None:
     assert g4.optimization_advisor_enabled is False
     assert g5.optimization_advisor_enabled is True
     assert g5.structural_actions_enabled is True
+
+
+def test_g4_compromise_generation_and_final_execution_states_are_distinct() -> None:
+    debate = {
+        "treatment_id": "G4",
+        "compromise_status": "proposed_not_executed",
+    }
+
+    _finalize_compromise_execution(
+        debate,
+        {
+            "best_plan": {"plan_id": "regenerated-plan"},
+            "optimization_trace": {
+                "rounds": [
+                    {"round": 0, "adopted": False},
+                    {"round": 1, "adopted": True},
+                ]
+            },
+        },
+    )
+
+    assert debate["compromise_generation_status"] == "proposed_not_executed"
+    assert debate["compromise_status"] == "executed_adopted"
+    assert debate["compromise_execution_status"] == "executed_adopted"
+    assert debate["compromise_adopted_rounds"] == [1]
+    assert debate["compromise_result_plan_id"] == "regenerated-plan"
+
+
+def test_g4_compromise_records_executed_not_adopted() -> None:
+    debate = {
+        "treatment_id": "G4",
+        "compromise_status": "proposed_not_executed",
+    }
+
+    _finalize_compromise_execution(
+        debate,
+        {
+            "best_plan": {"plan_id": "baseline-plan"},
+            "optimization_trace": {
+                "rounds": [
+                    {"round": 0, "adopted": False},
+                    {"round": 1, "adopted": False},
+                ]
+            },
+        },
+    )
+
+    assert debate["compromise_generation_status"] == "proposed_not_executed"
+    assert debate["compromise_status"] == "executed_not_adopted"
+    assert debate["compromise_execution_round_count"] == 1
+    assert debate["compromise_result_plan_id"] is None
 
 
 def test_component_ablation_disables_advisor_and_validator_fail_closed() -> None:

@@ -12,7 +12,17 @@ class FailingChain:
     """Failing chain double."""
 
     def run_full_scheduling_chain(self, data_dir="data/sample", deep_evaluation_top_k=5):
-        return {"success": False, "failed_tool_name": "wes_tool", "steps": []}
+        return {
+            "success": False,
+            "failed_tool_name": "task_allocator_tool",
+            "steps": [
+                {
+                    "tool_name": "task_allocator_tool",
+                    "success": False,
+                    "error": "CP-SAT strict mode requires an available OR-Tools solver",
+                }
+            ],
+        }
 
 
 def test_dispatcher_agent_runs_tool_chain() -> None:
@@ -36,3 +46,14 @@ def test_dispatcher_agent_records_chain_failure() -> None:
     updated = agent.run(state)
 
     assert updated["errors"]
+    assert "task_allocator_tool" in updated["errors"][0]
+    assert "OR-Tools solver" in updated["errors"][0]
+    assert updated["metadata"]["dispatcher_failure"] == {
+        "failed_tool_name": "task_allocator_tool",
+        "root_error": "CP-SAT strict mode requires an available OR-Tools solver",
+        "failed_step": {
+            "tool_name": "task_allocator_tool",
+            "success": False,
+            "error": "CP-SAT strict mode requires an available OR-Tools solver",
+        },
+    }

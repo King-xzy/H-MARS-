@@ -68,6 +68,15 @@ def check_robot_task_feasibility(
     """Check hard feasibility and soft warnings for a robot-task pair."""
 
     reasons: list[str] = []
+    required_robot_id = required_robot_id_for_task(task)
+    required_robot_mismatch = bool(
+        required_robot_id and robot.robot_id != required_robot_id
+    )
+    if required_robot_mismatch:
+        reasons.append(
+            "required_robot_id hard constraint: "
+            f"task requires {required_robot_id}, not {robot.robot_id}"
+        )
     status = RobotStatus(robot.status)
     if status == RobotStatus.FAULT:
         reasons.append("robot is FAULT and cannot be assigned")
@@ -84,7 +93,7 @@ def check_robot_task_feasibility(
     if robot.battery <= 5:
         reasons.append(f"battery critically low: {robot.battery}%")
 
-    hard_infeasible = any(
+    hard_infeasible = required_robot_mismatch or any(
         marker in reason
         for reason in reasons
         for marker in ["FAULT", "OFFLINE", "BUSY", "CHARGING", "payload insufficient", "critically low"]
@@ -106,6 +115,10 @@ def score_robot_task_assignment(
     low_battery_threshold = float(context.get("low_battery_threshold", 30.0))
     feasible, feasibility_reasons = check_robot_task_feasibility(robot, task, low_battery_threshold)
     estimated_distance = estimate_task_distance(robot, task)
+    required_robot_id = required_robot_id_for_task(task)
+    required_robot_constraint_satisfied = (
+        not required_robot_id or robot.robot_id == required_robot_id
+    )
     if robot.battery <= 15 and estimated_distance > 20:
         components = {
             "priority_score": round(normalize_priority(task.priority), 4),
@@ -116,6 +129,8 @@ def score_robot_task_assignment(
             "order_type_score": round(_order_type_score(str(task.metadata.get("order_type", OrderType.NORMAL.value))), 4),
             "penalty": 1.0,
             "estimated_distance": round(estimated_distance, 4),
+            "required_robot_id": required_robot_id,
+            "required_robot_constraint_satisfied": required_robot_constraint_satisfied,
         }
         return AllocationScoreResult(
             feasible=False,
@@ -143,6 +158,8 @@ def score_robot_task_assignment(
         "order_type_score": round(order_type_score, 4),
         "penalty": round(penalty, 4),
         "estimated_distance": round(estimated_distance, 4),
+        "required_robot_id": required_robot_id,
+        "required_robot_constraint_satisfied": required_robot_constraint_satisfied,
     }
 
     if not feasible:
@@ -203,6 +220,18 @@ def _calculate_penalty(robot: Robot, estimated_distance: float, low_battery_thre
     elif estimated_distance > 35:
         penalty += 0.04
     return penalty
+
+
+def required_robot_id_for_task(task: Task) -> str | None:
+    """Return the physical-ownership constraint carried by a runtime task."""
+
+    if not isinstance(task.metadata, dict):
+        return None
+    value = task.metadata.get("required_robot_id")
+    if value is None:
+        return None
+    normalized = str(value).strip()
+    return normalized or None
 
 
 def _clamp(value: float, lower: float = 0.0, upper: float = 1.0) -> float:

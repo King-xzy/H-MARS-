@@ -20,6 +20,7 @@ from hmars.core.models import (
     TerminalEgressPlan,
     WarehouseMap,
 )
+from hmars.core.plan_fingerprints import stamp_plan_fingerprints
 from hmars.core.resource_capacity import resource_capacity_map
 
 
@@ -514,7 +515,7 @@ class PrioritizedMAPFPlanner:
             f"{planned_plan.explanation} Prioritized MAPF planned {planned_count} paths "
             f"and failed {failed_count} assignments using sequential reservations."
         ).strip()
-        return planned_plan
+        return stamp_plan_fingerprints(planned_plan)
 
     @staticmethod
     def _bind_charging_actions(

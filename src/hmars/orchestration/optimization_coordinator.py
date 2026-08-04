@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from copy import deepcopy
 from typing import Any, Callable
@@ -57,6 +59,7 @@ class OptimizationCoordinator:
         if not state.get("a2a_debate"):
             self.run_debate(state)
         debate = state.get("a2a_debate", {})
+        _bind_compromise_proposals(debate)
         optimization_opinions = [
             _without_executable_guidance(item)
             for item in state.get("a2a_opinions", [])
@@ -104,6 +107,9 @@ class OptimizationCoordinator:
                     "optimization_actions": structural_actions,
                 },
             })
+        workflow_phase, optimization_session_id = _optimization_session_context(
+            state
+        )
         result = self.loop.run(
             run_id=str(state.get("run_id", "")),
             user_goal=(
@@ -121,29 +127,11 @@ class OptimizationCoordinator:
                 if isinstance(state.get("metadata"), dict)
                 else None
             ),
+            workflow_phase=workflow_phase,
+            optimization_session_id=optimization_session_id,
         )
-        if compromise_directives or compromise_actions:
-            trace_rounds = (
-                result.get("optimization_trace", {}).get("rounds", [])
-                if isinstance(result.get("optimization_trace"), dict)
-                else []
-            )
-            adopted = any(
-                isinstance(item, dict)
-                and item.get("round", item.get("optimization_round", 0)) != 0
-                and bool(item.get("adopted"))
-                for item in trace_rounds
-            )
-            debate["compromise_execution_status"] = (
-                "adopted_after_algorithm_regeneration"
-                if adopted
-                else "reviewed_not_adopted"
-            )
-            debate["compromise_result_plan_id"] = (
-                (result.get("best_plan") or {}).get("plan_id")
-                if adopted and isinstance(result.get("best_plan"), dict)
-                else None
-            )
+        if debate.get("compromise_status") == "proposed_not_executed":
+            _finalize_compromise_execution(debate, result)
         best_plan = result.get("best_plan") or state.get("best_plan")
         state["initial_best_plan"] = state.get("algorithmic_best_plan") or state.get("best_plan")
         state["best_plan"] = best_plan
@@ -291,6 +279,276 @@ def _adopted_optimized_plan_id(
         for item in rounds
     )
     return str(best_plan.get("plan_id")) if adopted and best_plan.get("plan_id") else None
+
+
+def _optimization_session_context(
+    state: dict[str, Any],
+) -> tuple[str, str]:
+    """Return an idempotent primary/feedback optimization session identity."""
+
+    feedback = state.get("simulation_feedback")
+    workflow_phase = "simulation_feedback" if feedback else "primary"
+    best_plan = state.get("best_plan")
+    source_plan_id = (
+        best_plan.get("plan_id") if isinstance(best_plan, dict) else None
+    )
+    metadata = state.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    payload = {
+        "run_id": str(state.get("run_id") or ""),
+        "workflow_phase": workflow_phase,
+        "source_plan_id": source_plan_id,
+        "feedback_ordinal": metadata.get("simulation_feedback_round")
+        or metadata.get("feedback_iteration")
+        or (
+            feedback.get("feedback_round")
+            if isinstance(feedback, dict)
+            else None
+        ),
+        "simulation_feedback": feedback if feedback else None,
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return workflow_phase, f"opt_session_{hashlib.sha256(encoded).hexdigest()[:16]}"
+
+
+def _finalize_compromise_execution(
+    debate: dict[str, Any],
+    optimization_result: dict[str, Any],
+) -> None:
+    """Resolve a Round-2 proposal against the actual optimization trace.
+
+    Debate generation must remain honest: at that point the proposal has not
+    executed.  Once ``OptimizationLoop`` returns, the canonical status is
+    replaced with its observed outcome while the generation status is kept as
+    separate provenance.
+    """
+
+    debate.setdefault(
+        "compromise_generation_status",
+        str(debate.get("compromise_status") or "proposed_not_executed"),
+    )
+    trace = optimization_result.get("optimization_trace", {})
+    rounds = trace.get("rounds", []) if isinstance(trace, dict) else []
+    proposal_registry = debate.get("compromise_proposal_registry", [])
+    proposal_ids = {
+        str(item.get("proposal_id"))
+        for item in proposal_registry
+        if isinstance(item, dict) and item.get("proposal_id")
+    }
+    causal_rows = [
+        item
+        for round_item in rounds
+        if isinstance(round_item, dict)
+        for item in round_item.get("proposal_causality", [])
+        if isinstance(item, dict)
+        and str(item.get("proposal_id") or "") in proposal_ids
+    ]
+    causal_by_id: dict[str, list[dict[str, Any]]] = {}
+    for item in causal_rows:
+        causal_by_id.setdefault(str(item["proposal_id"]), []).append(item)
+    if proposal_ids:
+        resolved_registry: list[dict[str, Any]] = []
+        for proposed in proposal_registry:
+            if not isinstance(proposed, dict):
+                continue
+            proposal_id = str(proposed.get("proposal_id") or "")
+            outcomes = causal_by_id.get(proposal_id, [])
+            accepted = any(item.get("accepted") is True for item in outcomes)
+            consumed = any(item.get("consumed") is True for item in outcomes)
+            changed = any(item.get("change_observed") is True for item in outcomes)
+            adopted = any(item.get("adopted") is True for item in outcomes)
+            resolved_registry.append(
+                {
+                    **proposed,
+                    "accepted": accepted,
+                    "consumed": consumed,
+                    "changed": changed,
+                    "change_observed": changed,
+                    "adopted": adopted,
+                    "round_outcomes": outcomes,
+                    "final_causal_status": _proposal_final_status(
+                        outcomes,
+                        accepted=accepted,
+                        consumed=consumed,
+                        changed=changed,
+                        adopted=adopted,
+                    ),
+                }
+            )
+        debate["compromise_proposal_registry"] = resolved_registry
+        debate["compromise_proposal_causality"] = causal_rows
+    execution_rounds = [
+        item
+        for item in rounds
+        if isinstance(item, dict)
+        and int(item.get("round", item.get("optimization_round", 0)) or 0) > 0
+    ]
+    adopted_rounds = [
+        int(item.get("round", item.get("optimization_round", 0)) or 0)
+        for item in causal_rows
+        if item.get("adopted") is True
+    ]
+    adopted_rounds = sorted(set(adopted_rounds))
+    consumed_rounds = sorted(
+        {
+            int(item.get("round", 0) or 0)
+            for item in causal_rows
+            if item.get("consumed") is True
+        }
+    )
+    # Legacy callers without a proposal registry predate per-proposal causal
+    # evidence.  Keep their aggregate status readable while production G4/G5
+    # runs use the fail-closed proposal path above.
+    if not proposal_ids:
+        adopted_rounds = [
+            int(item.get("round", item.get("optimization_round", 0)) or 0)
+            for item in execution_rounds
+            if item.get("adopted") is True
+        ]
+        consumed_rounds = [
+            int(item.get("round", item.get("optimization_round", 0)) or 0)
+            for item in execution_rounds
+        ]
+    if adopted_rounds:
+        final_status = "executed_adopted"
+    elif consumed_rounds:
+        final_status = "executed_not_adopted"
+    elif any(item.get("accepted") is True for item in causal_rows):
+        final_status = "accepted_not_consumed"
+    elif causal_rows:
+        final_status = "rejected_before_execution"
+    else:
+        final_status = "not_consumed"
+    debate["compromise_status"] = final_status
+    debate["compromise_execution_status"] = final_status
+    debate["compromise_execution_round_count"] = len(consumed_rounds)
+    debate["compromise_evaluation_round_count"] = len(
+        {
+            int(item.get("round", 0) or 0) for item in causal_rows
+        }
+    )
+    debate["compromise_consumed_rounds"] = consumed_rounds
+    debate["compromise_adopted_rounds"] = adopted_rounds
+    best_plan = optimization_result.get("best_plan")
+    debate["compromise_result_plan_id"] = (
+        best_plan.get("plan_id")
+        if adopted_rounds and isinstance(best_plan, dict)
+        else None
+    )
+
+
+def _bind_compromise_proposals(debate: dict[str, Any]) -> None:
+    """Attach stable identities before Round-2 proposals enter execution.
+
+    The identifier excludes volatile opinion UUIDs but includes the debate
+    treatment, candidate, proposal kind, stable content, and occurrence index.
+    This keeps retries deterministic while preserving distinct duplicate
+    proposals should an upstream coordinator ever emit them.
+    """
+
+    if not isinstance(debate, dict):
+        return
+    registry: list[dict[str, Any]] = []
+    context = {
+        "treatment_id": debate.get("treatment_id"),
+        "plan_version": debate.get("plan_version"),
+        "recommended_candidate_id": debate.get("recommended_candidate_id"),
+    }
+    for collection, kind in (
+        ("compromise_directives", "parameter_directive"),
+        ("compromise_actions", "structural_action"),
+    ):
+        values = debate.get(collection, [])
+        if not isinstance(values, list):
+            continue
+        for index, raw in enumerate(values):
+            if not isinstance(raw, dict):
+                continue
+            stable_content = _stable_proposal_content(raw)
+            token_payload = {
+                **context,
+                "proposal_kind": kind,
+                "proposal_index": index,
+                "proposal": stable_content,
+            }
+            proposal_id = str(raw.get("proposal_id") or "")
+            if not proposal_id:
+                encoded = json.dumps(
+                    token_payload,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=str,
+                ).encode("utf-8")
+                proposal_id = f"cmp_{hashlib.sha256(encoded).hexdigest()[:16]}"
+            raw["proposal_id"] = proposal_id
+            evidence = raw.get("evidence")
+            if not isinstance(evidence, dict):
+                evidence = {"source_proposal_evidence": evidence}
+                raw["evidence"] = evidence
+            evidence["proposal_id"] = proposal_id
+            registry.append(
+                {
+                    "proposal_id": proposal_id,
+                    "proposal_kind": kind,
+                    "source_agent": raw.get("agent"),
+                    "target_plan_id": raw.get("target_plan_id")
+                    or evidence.get("selected_plan_id")
+                    or debate.get("recommended_candidate_id"),
+                    "proposed": True,
+                    "accepted": False,
+                    "consumed": False,
+                    "changed": False,
+                    "change_observed": False,
+                    "adopted": False,
+                    "final_causal_status": "proposed_not_evaluated",
+                }
+            )
+    debate["compromise_proposal_registry"] = registry
+
+
+def _stable_proposal_content(value: dict[str, Any]) -> dict[str, Any]:
+    copied = deepcopy(value)
+    copied.pop("proposal_id", None)
+    for location in (copied, copied.get("evidence")):
+        if not isinstance(location, dict):
+            continue
+        location.pop("proposal_id", None)
+        provenance = location.get("debate_provenance")
+        if isinstance(provenance, dict):
+            provenance = dict(provenance)
+            provenance.pop("source_opinion_id", None)
+            location["debate_provenance"] = provenance
+    return copied
+
+
+def _proposal_final_status(
+    outcomes: list[dict[str, Any]],
+    *,
+    accepted: bool,
+    consumed: bool,
+    changed: bool,
+    adopted: bool,
+) -> str:
+    if not outcomes:
+        return "not_received_by_optimization_loop"
+    if not accepted:
+        return "rejected_by_validator"
+    if not consumed:
+        return "accepted_not_consumed"
+    if changed and adopted:
+        return "adopted_with_observed_joint_change"
+    if changed:
+        return "observed_joint_change_not_adopted"
+    if adopted:
+        return "adopted_no_individual_change_attribution"
+    return "consumed_no_observed_change"
 
 
 def _judge_guidance(

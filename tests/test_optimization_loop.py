@@ -166,10 +166,14 @@ def test_g4_debate_compromise_triggers_one_algorithm_round(tmp_path: Path) -> No
         scored_plans=[baseline],
         agent_opinions=[compromise_opinion],
         experiment_treatment=treatment,
+        workflow_phase="simulation_feedback",
+        optimization_session_id="opt_session_test_feedback_1",
     )
 
     trace = result["optimization_trace"]
     assert trace["executable_agent_guidance_present"] is True
+    assert trace["workflow_phase"] == "simulation_feedback"
+    assert trace["optimization_session_id"] == "opt_session_test_feedback_1"
     assert trace["completed_optimization_rounds"] == 1
     assert len(chain.calls) == 1
     profile = chain.calls[0]["optimization_profile"]
@@ -179,7 +183,26 @@ def test_g4_debate_compromise_triggers_one_algorithm_round(tmp_path: Path) -> No
         == "traffic.critical_conflict_threshold"
     )
     assert trace["changed_by_agent_guidance"] is True
-    assert result["best_plan"]["metrics"]["base_plan_id"] == "improved"
+    round_one = trace["rounds"][1]
+    assert round_one["workflow_phase"] == "simulation_feedback"
+    assert round_one["optimization_session_id"] == "opt_session_test_feedback_1"
+    assert round_one["optimization_scope"] in {
+        "MRTA", "MAPF", "TRAFFIC", "CHARGING", "RULE_RAG", "SCORING"
+    }
+    assert round_one["source_plan_id"] == "baseline"
+    metrics = result["best_plan"]["metrics"]
+    assert metrics["base_plan_id"] == "improved"
+    assert metrics["candidate_lineage_id"] == "improved"
+    assert metrics["parent_plan_id"] is None
+    assert metrics["optimization_phase"] == (
+        f"simulation_feedback:{round_one['optimization_scope']}"
+    )
+    assert len(metrics["optimization_content_hash"]) == 64
+    assert len(metrics["semantic_plan_hash"]) == 64
+    assert len(metrics["plan_version_hash"]) == 64
+    assert result["best_plan"]["plan_id"].endswith(
+        metrics["plan_version_hash"][:12]
+    )
 
 
 def test_optimization_selector_never_prefers_infeasible_candidate() -> None:

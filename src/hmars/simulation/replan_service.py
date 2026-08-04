@@ -12,6 +12,11 @@ from hmars.algorithms.mapf_prioritized import PrioritizedMAPFPlanner
 from hmars.algorithms.time_expanded_astar import TimeExpandedAStarPlanner
 from hmars.core.enums import ChargerStatus, RobotStatus, TaskStatus
 from hmars.core.models import Position, ReplanResult, RobotPath, RobotTaskSequence, SchedulePlan, Task, TaskWave, WarehouseState
+from hmars.core.plan_fingerprints import (
+    compare_execution_fingerprints,
+    plan_fingerprint_layers,
+    stamp_plan_fingerprints,
+)
 from hmars.mcp_tools.tool_chain import ToolChainRunner
 from hmars.mcp_tools.tool_registry import create_default_registry
 from hmars.simulation.impact_analyzer import ImpactAnalyzer
@@ -72,7 +77,16 @@ class ReplanService:
                 for task in remaining_tasks
                 if task.status != TaskStatus.COMPLETED
             }
-            initial_task_ids = {task_id for task_id in impact.affected_task_ids if task_id in remaining}
+            impact_task_ids = {
+                task_id
+                for task_id in impact.affected_task_ids
+                if task_id in remaining
+            }
+            initial_task_ids = _expand_path_dependent_suffix(
+                current_plan,
+                impact_task_ids,
+                set(remaining),
+            )
             if not initial_task_ids:
                 affected_egress_robot_ids = _active_terminal_egress_robot_ids(
                     current_plan,
@@ -97,9 +111,13 @@ class ReplanService:
                     new_plan_id=current_plan.plan_id,
                     success=True,
                     explanation="Impact analysis found no unfinished task requiring a plan change.",
+                    skipped=True,
+                    skipped_reason="no_replan_required",
                     metadata={
                         "same_plan_id": True,
                         "local_replan": True,
+                        "benign_skip": True,
+                        "replan_outcome": "no_replan_required",
                         "impact": impact.__dict__,
                         "event_time_step": int(trigger.time_step),
                         "execution_start_time": execution_start_time,
@@ -116,6 +134,12 @@ class ReplanService:
                 if robot_id not in faulted and robot.status != RobotStatus.FAULT
             }
             initial_robot_ids = set(impact.candidate_robot_ids) & healthy_robot_ids
+            initial_robot_ids.update(
+                str(remaining[task_id].assigned_robot_id)
+                for task_id in initial_task_ids
+                if remaining[task_id].pickup_done
+                and remaining[task_id].assigned_robot_id in healthy_robot_ids
+            )
             scopes = self._build_attempt_scopes(
                 initial_task_ids,
                 initial_robot_ids,
@@ -124,7 +148,7 @@ class ReplanService:
                 healthy_robot_ids,
             )
             attempt_trace: list[dict[str, object]] = []
-            blocked_cells = _blocked_cell_tuples(trigger)
+            blocked_cells = _persistent_blocked_cells(trigger, runtime_store)
             for attempt_index, (scope_name, task_ids, robot_ids) in enumerate(scopes, start=1):
                 attempt = self._attempt_replan(
                     trigger=trigger,
@@ -145,6 +169,73 @@ class ReplanService:
                 new_plan = attempt["new_plan"]
                 local_plan = attempt["local_plan"]
                 validation = attempt["validation"]
+                affected_egress_robot_ids = sorted(
+                    str(robot_id)
+                    for robot_id in attempt.get(
+                        "affected_egress_robot_ids",
+                        [],
+                    )
+                    if str(robot_id).strip()
+                )
+                fingerprint_evidence = _fingerprint_comparison(
+                    current_plan,
+                    new_plan,
+                )
+                if fingerprint_evidence["fingerprint_comparison"] == "equal":
+                    return ReplanResult(
+                        replan_id=str(uuid.uuid4()),
+                        reason=trigger.reason,
+                        affected_tasks=sorted(task_ids),
+                        old_plan_id=current_plan.plan_id,
+                        new_plan_id=current_plan.plan_id,
+                        success=True,
+                        explanation=(
+                            "The validated proposal was execution-equivalent "
+                            "to the active plan; no runtime plan change was required."
+                        ),
+                        skipped=True,
+                        skipped_reason="no_replan_required",
+                        metadata={
+                            "same_plan_id": True,
+                            "benign_skip": True,
+                            "replan_outcome": "no_replan_required",
+                            "proposed_plan_id": new_plan.plan_id,
+                            "scope_name": scope_name,
+                            "affected_egress_robot_ids": (
+                                affected_egress_robot_ids
+                            ),
+                            "attempt_trace": attempt_trace,
+                            **fingerprint_evidence,
+                        },
+                    )
+                if (
+                    fingerprint_evidence["fingerprint_comparison"]
+                    == "unverifiable"
+                ):
+                    return ReplanResult(
+                        replan_id=str(uuid.uuid4()),
+                        reason=trigger.reason,
+                        affected_tasks=sorted(task_ids),
+                        old_plan_id=current_plan.plan_id,
+                        new_plan_id=None,
+                        success=False,
+                        explanation=(
+                            "The proposal lacked a verifiable execution "
+                            "fingerprint; the active plan was left unchanged "
+                            "(fail-closed)."
+                        ),
+                        metadata={
+                            "same_plan_id": True,
+                            "replan_outcome": "fingerprint_unverifiable",
+                            "proposed_plan_id": new_plan.plan_id,
+                            "scope_name": scope_name,
+                            "affected_egress_robot_ids": (
+                                affected_egress_robot_ids
+                            ),
+                            "attempt_trace": attempt_trace,
+                            **fingerprint_evidence,
+                        },
+                    )
                 return ReplanResult(
                     replan_id=str(uuid.uuid4()),
                     reason=trigger.reason,
@@ -168,6 +259,10 @@ class ReplanService:
                         "global_fallback_used": scope_name == "global_fallback",
                         "global_replan_used": scope_name in {"global", "global_fallback"},
                         "impact": impact.__dict__,
+                        "initial_impact_task_ids": sorted(impact_task_ids),
+                        "path_dependency_task_ids": sorted(
+                            initial_task_ids - impact_task_ids
+                        ),
                         "local_plan_id": local_plan.plan_id,
                         "preserved_assignment_count": len(current_plan.assignments)
                         - len([item for item in current_plan.assignments if item.task_id in task_ids]),
@@ -175,6 +270,10 @@ class ReplanService:
                         "attempt_trace": attempt_trace,
                         "event_time_step": int(trigger.time_step),
                         "execution_start_time": execution_start_time,
+                        "affected_egress_robot_ids": (
+                            affected_egress_robot_ids
+                        ),
+                        **fingerprint_evidence,
                     },
                     new_plan=new_plan,
                 )
@@ -191,6 +290,10 @@ class ReplanService:
                 ),
                 metadata={
                     "impact": impact.__dict__,
+                    "initial_impact_task_ids": sorted(impact_task_ids),
+                    "path_dependency_task_ids": sorted(
+                        initial_task_ids - impact_task_ids
+                    ),
                     "excluded_faulted_robots": sorted(faulted),
                     "validation_feasible": False,
                     "global_fallback_enabled": self.config.enable_global_fallback,
@@ -221,7 +324,7 @@ class ReplanService:
     ) -> ReplanResult:
         """Replace only future egress motion while preserving completed tasks."""
 
-        blocked_cells = _blocked_cell_tuples(trigger)
+        blocked_cells = _persistent_blocked_cells(trigger, runtime_store)
         updated_map = deepcopy(current_state.warehouse_map)
         known_obstacles = {
             (int(position.x), int(position.y))
@@ -351,6 +454,7 @@ class ReplanService:
             ) + 1,
             "runtime_replanned_terminal_egress_ids": changed_ids,
         }
+        stamp_plan_fingerprints(replacement)
         validation = self.safety_validator.validate(
             replacement,
             runtime_store,
@@ -361,6 +465,8 @@ class ReplanService:
             terminal_dwell_steps=self.config.terminal_dwell_steps,
             movement_energy_rate_per_edge=self.config.movement_energy_rate_per_edge,
             idle_energy_rate_per_step=self.config.idle_energy_rate_per_step,
+            execution_affected_task_ids=set(),
+            execution_affected_robot_ids=set(robot_ids),
         )
         if not validation.feasible:
             return ReplanResult(
@@ -376,6 +482,54 @@ class ReplanService:
                     "affected_egress_robot_ids": sorted(robot_ids),
                     "merged_plan_validation": validation.to_dict(),
                     "execution_start_time": execution_start_time,
+                },
+            )
+        fingerprint_evidence = _fingerprint_comparison(
+            current_plan,
+            replacement,
+        )
+        if fingerprint_evidence["fingerprint_comparison"] == "equal":
+            return ReplanResult(
+                replan_id=str(uuid.uuid4()),
+                reason=trigger.reason,
+                affected_tasks=[],
+                old_plan_id=current_plan.plan_id,
+                new_plan_id=current_plan.plan_id,
+                success=True,
+                explanation=(
+                    "The terminal-egress proposal was execution-equivalent "
+                    "to the active plan; no runtime plan change was required."
+                ),
+                skipped=True,
+                skipped_reason="no_replan_required",
+                metadata={
+                    "terminal_egress_replan": True,
+                    "benign_skip": True,
+                    "replan_outcome": "no_replan_required",
+                    "proposed_plan_id": replacement.plan_id,
+                    "affected_egress_robot_ids": sorted(robot_ids),
+                    **fingerprint_evidence,
+                },
+            )
+        if fingerprint_evidence["fingerprint_comparison"] == "unverifiable":
+            return ReplanResult(
+                replan_id=str(uuid.uuid4()),
+                reason=trigger.reason,
+                affected_tasks=[],
+                old_plan_id=current_plan.plan_id,
+                new_plan_id=None,
+                success=False,
+                explanation=(
+                    "The terminal-egress proposal lacked a verifiable "
+                    "execution fingerprint; the active plan was left "
+                    "unchanged (fail-closed)."
+                ),
+                metadata={
+                    "terminal_egress_replan": True,
+                    "replan_outcome": "fingerprint_unverifiable",
+                    "proposed_plan_id": replacement.plan_id,
+                    "affected_egress_robot_ids": sorted(robot_ids),
+                    **fingerprint_evidence,
                 },
             )
         return ReplanResult(
@@ -397,6 +551,7 @@ class ReplanService:
                 "event_time_step": int(trigger.time_step),
                 "execution_start_time": execution_start_time,
                 "reservation_context": context.to_metadata(),
+                **fingerprint_evidence,
             },
             new_plan=replacement,
         )
@@ -492,6 +647,19 @@ class ReplanService:
             trace["rejected_reason"] = "runtime_task_reconstruction_incomplete"
             trace["reconstructed_task_count"] = len(runtime_tasks)
             return {"trace": trace}
+        required_robot_ids = {
+            str(task.metadata["required_robot_id"])
+            for task in runtime_tasks
+            if isinstance(task.metadata, dict)
+            and task.metadata.get("required_robot_id")
+        }
+        available_robot_ids = {robot.robot_id for robot in updated_state.robots}
+        if not required_robot_ids.issubset(available_robot_ids):
+            trace["rejected_reason"] = "carrying_robot_unavailable"
+            trace["missing_required_robot_ids"] = sorted(
+                required_robot_ids - available_robot_ids
+            )
+            return {"trace": trace}
 
         context = RuntimeReservationContext.build(
             current_plan,
@@ -553,16 +721,22 @@ class ReplanService:
         # egress.  Rebuild the retained calendar now that allocation is known,
         # so unused helpers keep both their egress and parked occupancy as
         # physical reservations during the authoritative MAPF pass.
-        locally_replanned_robot_ids = {
-            assignment.robot_id for assignment in local_plan.assignments
-        }
+        terminal_egress_replacement_robot_ids = (
+            _terminal_egress_replacement_robot_ids(
+                current_plan,
+                local_plan,
+                task_ids,
+            )
+        )
         context = RuntimeReservationContext.build(
             current_plan,
             runtime_store,
             updated_state.warehouse_map,
             updated_state.chargers,
             affected_task_ids=task_ids,
-            affected_egress_robot_ids=locally_replanned_robot_ids,
+            affected_egress_robot_ids=(
+                terminal_egress_replacement_robot_ids
+            ),
             current_time=execution_start_time,
             blocked_cells=blocked_cells,
             terminal_dwell_steps=self.config.terminal_dwell_steps,
@@ -595,6 +769,10 @@ class ReplanService:
             task_ids,
             execution_start_time,
             paths_are_absolute=True,
+            scope_name=scope_name,
+            terminal_egress_replacement_robot_ids=(
+                terminal_egress_replacement_robot_ids
+            ),
         )
         merged.metrics["runtime_replan_trigger_id"] = trigger.trigger_id
         merged.metrics["runtime_replan_event_time"] = int(trigger.time_step)
@@ -603,6 +781,11 @@ class ReplanService:
             execution_start_time
         )
         merged.metrics["runtime_replan_scope"] = scope_name
+        merged.metrics["runtime_affected_task_ids"] = sorted(task_ids)
+        merged.metrics["runtime_terminal_egress_replacement_robot_ids"] = (
+            sorted(terminal_egress_replacement_robot_ids)
+        )
+        stamp_plan_fingerprints(merged)
         validation = self.safety_validator.validate(
             merged,
             runtime_store,
@@ -616,6 +799,10 @@ class ReplanService:
             ),
             idle_energy_rate_per_step=(
                 self.config.idle_energy_rate_per_step
+            ),
+            execution_affected_task_ids=set(task_ids),
+            execution_affected_robot_ids=set(
+                terminal_egress_replacement_robot_ids
             ),
         )
         trace["merged_plan_validation"] = validation.to_dict()
@@ -634,6 +821,9 @@ class ReplanService:
             "new_plan": merged,
             "reservation_context": context,
             "validation": validation,
+            "affected_egress_robot_ids": sorted(
+                terminal_egress_replacement_robot_ids
+            ),
         }
 
     @staticmethod
@@ -704,6 +894,11 @@ class ReplanService:
                         "order_type": order.order_type,
                         "runtime_replan": True,
                         "pickup_already_completed": runtime_task.pickup_done,
+                        "required_robot_id": (
+                            runtime_task.assigned_robot_id
+                            if runtime_task.pickup_done
+                            else None
+                        ),
                     },
                 )
             )
@@ -730,6 +925,8 @@ def _merge_local_plan(
     current_time: int,
     *,
     paths_are_absolute: bool = False,
+    scope_name: str = "local",
+    terminal_egress_replacement_robot_ids: set[str] | None = None,
 ) -> SchedulePlan:
     """Merge validated local assignments while preserving unaffected global work."""
 
@@ -760,6 +957,9 @@ def _merge_local_plan(
         local_plan=local,
         affected_task_ids=affected_task_ids,
         current_time=current_time,
+        terminal_egress_replacement_robot_ids=(
+            terminal_egress_replacement_robot_ids
+        ),
     )
     current_service_times = _task_service_times(current_plan)
     local_service_times = _task_service_times(local)
@@ -777,11 +977,18 @@ def _merge_local_plan(
         if task_id not in affected_task_ids
     }
     merged_service_end_times.update(local_service_end_times)
-    merged.plan_id = f"{current_plan.plan_id}_local_replan_t{current_time}_{str(uuid.uuid4())[:8]}"
+    scope_token = _replan_scope_token(scope_name)
+    merged.plan_id = (
+        f"{current_plan.plan_id}_{scope_token}_t{current_time}_"
+        f"{str(uuid.uuid4())[:8]}"
+    )
     merged.metrics = {
         **current_plan.metrics,
-        "runtime_local_replan": True,
+        "runtime_local_replan": scope_name in {"local", "expanded_local"},
+        "runtime_global_replan": scope_name in {"global", "global_fallback"},
+        "runtime_replan_scope": scope_name,
         "runtime_local_plan_id": local_plan.plan_id,
+        "runtime_candidate_plan_id": local_plan.plan_id,
         "runtime_affected_task_count": len(affected_task_ids),
         "runtime_local_score": local_plan.metrics.get("game_total_score", local_plan.total_score),
         "runtime_local_planned_charging_action_count": sum(
@@ -802,7 +1009,7 @@ def _merge_local_plan(
             current_time,
         ),
     }
-    return merged
+    return stamp_plan_fingerprints(merged)
 
 
 def _task_service_times(plan: SchedulePlan) -> dict[str, int]:
@@ -900,6 +1107,123 @@ def _execution_start_time(trigger: ReplanTrigger) -> int:
     return max(int(trigger.time_step), value)
 
 
+def _persistent_blocked_cells(
+    trigger: ReplanTrigger,
+    runtime_store: RuntimeStateStore,
+) -> set[tuple[int, int]]:
+    """Combine the current event with every earlier un-cleared aisle closure."""
+
+    return set(runtime_store.blocked_cells) | _blocked_cell_tuples(trigger)
+
+
+def _expand_path_dependent_suffix(
+    plan: SchedulePlan,
+    affected_task_ids: set[str],
+    remaining_task_ids: set[str],
+) -> set[str]:
+    """Include every downstream path that depends on a removed hand-off.
+
+    A MAPF assignment path begins at the preceding assignment's terminal
+    position.  Replanning only an intermediate task while retaining later
+    paths therefore creates a physical teleport even when the later task's
+    robot identity is unchanged.  The smallest safe closure is the remaining
+    suffix on each robot from its earliest affected assignment.
+    """
+
+    expanded = set(affected_task_ids) & set(remaining_task_ids)
+    grouped: dict[str, list] = defaultdict(list)
+    for assignment in plan.assignments:
+        if assignment.task_id in remaining_task_ids:
+            grouped[assignment.robot_id].append(assignment)
+    for assignments in grouped.values():
+        ordered = sorted(
+            assignments,
+            key=lambda item: (
+                int(item.planned_start_time or 0),
+                int(item.planned_end_time or item.planned_start_time or 0),
+                item.task_id,
+            ),
+        )
+        affected_indices = [
+            index
+            for index, assignment in enumerate(ordered)
+            if assignment.task_id in expanded
+        ]
+        if affected_indices:
+            expanded.update(
+                assignment.task_id
+                for assignment in ordered[min(affected_indices) :]
+            )
+    return expanded
+
+
+def _replan_scope_token(scope_name: str) -> str:
+    """Return an auditable plan-id token without mislabelling global work."""
+
+    return {
+        "local": "local_replan",
+        "expanded_local": "expanded_local_replan",
+        "global": "global_replan",
+        "global_fallback": "global_fallback_replan",
+    }.get(scope_name, "runtime_replan")
+
+
+def _terminal_egress_replacement_robot_ids(
+    current_plan: SchedulePlan,
+    local_plan: SchedulePlan,
+    affected_task_ids: set[str],
+) -> set[str]:
+    """Return both sides of any task transfer for egress replacement.
+
+    Looking only at robots in the new local plan misses a source robot when
+    its terminal task is transferred to a helper. Its old terminal egress is
+    then retained even though ``after_task_id`` no longer belongs to it. The
+    authoritative replacement set therefore contains the original owner when
+    its terminal task moved, plus every new owner of affected work. An old
+    owner whose egress follows an unaffected task remains reserved.
+    """
+
+    original_owners = {
+        schedule.robot_id
+        for schedule in current_plan.robot_schedules
+        if schedule.terminal_egress is not None
+        and schedule.terminal_egress.after_task_id in affected_task_ids
+    }
+    proposed_owners = {
+        assignment.robot_id
+        for assignment in local_plan.assignments
+        if assignment.task_id in affected_task_ids
+    }
+    return original_owners | proposed_owners
+
+
+def _fingerprint_comparison(
+    current_plan: SchedulePlan,
+    proposed_plan: SchedulePlan,
+) -> dict[str, object]:
+    """Return auditable evidence for an executable-change decision."""
+
+    before = plan_fingerprint_layers(current_plan)
+    after = plan_fingerprint_layers(proposed_plan)
+    old_execution = before["execution_fingerprint"]
+    new_execution = after["execution_fingerprint"]
+    comparison = compare_execution_fingerprints(
+        current_plan,
+        proposed_plan,
+    )
+    return {
+        "old_schedule_fingerprint": before["schedule_fingerprint"],
+        "new_schedule_fingerprint": after["schedule_fingerprint"],
+        "old_path_fingerprint": before["path_fingerprint"],
+        "new_path_fingerprint": after["path_fingerprint"],
+        "old_execution_fingerprint": old_execution,
+        "new_execution_fingerprint": new_execution,
+        "fingerprint_comparison": comparison,
+        "fingerprint_verifiable": comparison != "unverifiable",
+        "execution_changed": comparison == "changed",
+    }
+
+
 def _rebuild_robot_schedules(
     plan: SchedulePlan,
     *,
@@ -907,6 +1231,7 @@ def _rebuild_robot_schedules(
     local_plan: SchedulePlan | None = None,
     affected_task_ids: set[str] | None = None,
     current_time: int = 0,
+    terminal_egress_replacement_robot_ids: set[str] | None = None,
 ) -> list[RobotTaskSequence]:
     """Rebuild routes without silently dropping planned energy actions."""
 
@@ -926,6 +1251,11 @@ def _rebuild_robot_schedules(
         assignment.robot_id
         for assignment in (local_plan.assignments if local_plan else [])
     }
+    egress_replacement_robot_ids = set(
+        local_robot_ids
+        if terminal_egress_replacement_robot_ids is None
+        else terminal_egress_replacement_robot_ids
+    )
     ongoing_charge_robot_ids = {
         robot_id
         for robot_id, schedule in current_schedules.items()
@@ -971,7 +1301,7 @@ def _rebuild_robot_schedules(
             local_schedule,
             affected,
             current_time,
-            robot_id in local_robot_ids,
+            robot_id in egress_replacement_robot_ids,
         )
         if terminal_egress is not None:
             route.extend(deepcopy(terminal_egress.path.path))
@@ -1025,7 +1355,7 @@ def _merge_terminal_egress(
     local_schedule: RobotTaskSequence | None,
     affected_task_ids: set[str],
     current_time: int,
-    locally_replanned: bool,
+    replacement_required: bool,
 ):
     """Select one authoritative future terminal lifecycle segment."""
 
@@ -1039,12 +1369,12 @@ def _merge_terminal_egress(
         if local_schedule is not None
         else None
     )
-    if locally_replanned and local is not None:
+    if replacement_required and local is not None:
         return local
     if current is None:
         return local
     if (
-        locally_replanned
+        replacement_required
         and current.after_task_id in affected_task_ids
         and int(current.planned_end_time) > int(current_time)
     ):

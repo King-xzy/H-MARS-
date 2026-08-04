@@ -10,6 +10,7 @@ simulation is allowed to adopt it.
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from itertools import combinations
 from typing import Any, Iterable
@@ -25,6 +26,7 @@ from hmars.core.models import (
     WarehouseMap,
 )
 from hmars.core.resource_capacity import resource_capacity_map
+from hmars.simulation.execution_engine import ExecutionEngine
 from hmars.simulation.runtime_state import RuntimeStateStore
 
 
@@ -281,6 +283,8 @@ class MergedPlanSafetyValidator:
         terminal_dwell_steps: int = 2,
         movement_energy_rate_per_edge: float = 0.2,
         idle_energy_rate_per_step: float = 0.0,
+        execution_affected_task_ids: set[str] | None = None,
+        execution_affected_robot_ids: set[str] | None = None,
     ) -> MergedPlanSafetyResult:
         violations: list[dict[str, Any]] = []
         blocked = {(item.x, item.y) for item in warehouse_map.obstacles} | {
@@ -305,6 +309,27 @@ class MergedPlanSafetyValidator:
                 )
             else:
                 seen_tasks[assignment.task_id] = assignment.robot_id
+            runtime_task = runtime_store.get_task(assignment.task_id)
+            if (
+                runtime_task is not None
+                and runtime_task.pickup_done
+                and runtime_task.assigned_robot_id
+                and runtime_task.assigned_robot_id != assignment.robot_id
+            ):
+                violations.append(
+                    _violation(
+                        "carried_task_robot_mismatch",
+                        task_id=assignment.task_id,
+                        robot_ids=sorted(
+                            {
+                                str(runtime_task.assigned_robot_id),
+                                assignment.robot_id,
+                            }
+                        ),
+                        carrying_robot_id=str(runtime_task.assigned_robot_id),
+                        proposed_robot_id=assignment.robot_id,
+                    )
+                )
             if assignment.path is None or not assignment.path.path:
                 violations.append(
                     _violation(
@@ -331,6 +356,18 @@ class MergedPlanSafetyValidator:
                 violations,
             )
             future_assignments.append(assignment)
+
+        if execution_affected_task_ids is not None:
+            missing_required = sorted(
+                task_id
+                for task_id in execution_affected_task_ids
+                if not _runtime_task_completed(runtime_store, task_id)
+                and task_id not in seen_tasks
+            )
+            for task_id in missing_required:
+                violations.append(
+                    _violation("missing_required_assignment", task_id=task_id)
+                )
 
         future_egresses: dict[str, Any] = {}
         for schedule in plan.robot_schedules:
@@ -438,6 +475,29 @@ class MergedPlanSafetyValidator:
                         )
                     )
 
+        if execution_affected_task_ids is not None:
+            violations.extend(
+                self._validate_execution_preview(
+                    plan,
+                    runtime_store,
+                    capacities,
+                    current_time=current_time,
+                    horizon=horizon,
+                    blocked_cells=blocked,
+                    affected_task_ids=set(execution_affected_task_ids),
+                    affected_robot_ids=set(execution_affected_robot_ids or ()),
+                    movement_energy_rate_per_edge=max(
+                        0.0,
+                        float(movement_energy_rate_per_edge),
+                    ),
+                    idle_energy_rate_per_step=max(
+                        0.0,
+                        float(idle_energy_rate_per_step),
+                    ),
+                    maximum_violation_samples=100,
+                )
+            )
+
         # Stable de-duplication keeps attempt traces readable without hiding
         # distinct times or robot pairs.
         unique: list[dict[str, Any]] = []
@@ -453,6 +513,158 @@ class MergedPlanSafetyValidator:
             checked_assignment_count=len(future_assignments),
             checked_horizon=horizon,
         )
+
+    @staticmethod
+    def _validate_execution_preview(
+        plan: SchedulePlan,
+        runtime_store: RuntimeStateStore,
+        capacities: dict[tuple[int, int], int],
+        *,
+        current_time: int,
+        horizon: int,
+        blocked_cells: set[tuple[int, int]],
+        affected_task_ids: set[str],
+        affected_robot_ids: set[str],
+        movement_energy_rate_per_edge: float,
+        idle_energy_rate_per_step: float,
+        maximum_violation_samples: int,
+    ) -> list[dict[str, Any]]:
+        """Replay the candidate with the same engine used by simulation.
+
+        Static occupancy assumes every time-expanded sample is followed.  The
+        runtime engine can instead hold a robot at a newly blocked cell or
+        reject a discontinuous step.  Replaying on a deep copy closes that
+        semantic gap before a plan is adopted, while leaving the live store
+        untouched.
+        """
+
+        preview = deepcopy(runtime_store)
+        preview.blocked_cells.update(blocked_cells)
+        preview.apply_plan(
+            plan,
+            current_time,
+            affected_task_ids=set(affected_task_ids),
+            affected_robot_ids=set(affected_robot_ids),
+        )
+        engine = ExecutionEngine(
+            battery_consumption_per_step=movement_energy_rate_per_edge,
+            idle_battery_consumption_per_step=idle_energy_rate_per_step,
+        )
+        violations: list[dict[str, Any]] = []
+        sample_limit = max(1, int(maximum_violation_samples))
+
+        for time_step in range(int(current_time) + 1, int(horizon) + 1):
+            before = {
+                robot_id: (int(robot.position.x), int(robot.position.y))
+                for robot_id, robot in preview.robots.items()
+            }
+            notes = engine.step(time_step, plan, preview)
+            for note in notes:
+                if (
+                    "Rejected discontinuous" not in note
+                    and "path was discontinuous" not in note
+                ):
+                    continue
+                violations.append(
+                    _violation(
+                        "execution_preview_path_discontinuity",
+                        time_step=time_step,
+                        message=note,
+                    )
+                )
+                if len(violations) >= sample_limit:
+                    break
+
+            occupancy: dict[tuple[int, int], list[Any]] = defaultdict(list)
+            for robot in preview.robots.values():
+                metadata = robot.metadata if isinstance(robot.metadata, dict) else {}
+                if (
+                    metadata.get("occupancy_released") is True
+                    and metadata.get("lifecycle_state")
+                    in {"off_map", "parked_outside_shared_space"}
+                ):
+                    continue
+                occupancy[(int(robot.position.x), int(robot.position.y))].append(
+                    robot
+                )
+            for position, robots in sorted(occupancy.items()):
+                capacity = int(capacities.get(position, 1))
+                if position in capacities:
+                    if len(robots) > capacity:
+                        violations.append(
+                            _violation(
+                                "execution_preview_shared_resource_capacity",
+                                time_step=time_step,
+                                location={"x": position[0], "y": position[1]},
+                                robot_ids=sorted(robot.robot_id for robot in robots),
+                                capacity=capacity,
+                                observed_occupancy=len(robots),
+                            )
+                        )
+                    continue
+                active = [
+                    robot
+                    for robot in robots
+                    if str(robot.status).lower().endswith("busy")
+                    or bool(robot.current_task_id)
+                ]
+                if len(robots) > 1 and active:
+                    violations.append(
+                        _violation(
+                            "execution_preview_vertex_conflict",
+                            time_step=time_step,
+                            location={"x": position[0], "y": position[1]},
+                            robot_ids=sorted(robot.robot_id for robot in robots),
+                            capacity=1,
+                        )
+                    )
+
+            after = {
+                robot_id: (int(robot.position.x), int(robot.position.y))
+                for robot_id, robot in preview.robots.items()
+            }
+            moved = [
+                robot_id
+                for robot_id in sorted(after)
+                if before.get(robot_id) is not None
+                and before[robot_id] != after[robot_id]
+            ]
+            for left, right in combinations(moved, 2):
+                if before[left] == after[right] and before[right] == after[left]:
+                    violations.append(
+                        _violation(
+                            "execution_preview_edge_swap_conflict",
+                            time_step=time_step,
+                            robot_ids=[left, right],
+                            edge=[
+                                {"x": before[left][0], "y": before[left][1]},
+                                {"x": after[left][0], "y": after[left][1]},
+                            ],
+                        )
+                    )
+            if len(violations) >= sample_limit:
+                break
+
+        for task_id in sorted(affected_task_ids):
+            task = preview.get_task(task_id)
+            if task is None:
+                violations.append(
+                    _violation("execution_preview_missing_task", task_id=task_id)
+                )
+            elif task.status == TaskStatus.FAILED:
+                violations.append(
+                    _violation("execution_preview_task_failed", task_id=task_id)
+                )
+            elif task.status != TaskStatus.COMPLETED:
+                violations.append(
+                    _violation(
+                        "execution_preview_unfinished_task",
+                        task_id=task_id,
+                        checked_horizon=int(horizon),
+                        runtime_status=str(task.status),
+                    )
+                )
+        return violations[:sample_limit]
 
     @staticmethod
     def _validate_terminal_egress(
