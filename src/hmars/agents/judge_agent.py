@@ -106,6 +106,11 @@ class JudgeAgent(BaseAgent):
         decision["selected_plan_id"] = best_plan.plan_id
         decision["plan_replaced"] = best_plan.plan_id != str((state.get("algorithmic_best_plan") or {}).get("plan_id"))
         decision["selection_reason"] = selection_reason
+        # ``reason`` is the immutable model-authored rationale for the model's
+        # requested candidate.  The feasibility guard may select a different
+        # authoritative candidate, so downstream evidence must use this
+        # separate effective reason instead of silently rebinding the raw text.
+        decision["effective_selection_reason"] = selection_reason
         decision["decision_source"] = analysis.get("llm_source")
         decision["llm_metadata"] = self.llm_metadata(analysis)
         if best_plan.metrics.get("rule_critical_violation_count", 0) or best_plan.metrics.get("traffic_severity_score", 0) >= 5:
@@ -135,11 +140,17 @@ class JudgeAgent(BaseAgent):
             )
             state["metadata"]["a2a_debate"] = debate
         self.record_llm_analysis(state, "judge_llm_analysis", {**analysis, "decision": decision})
+        effective_reason = str(
+            decision.get("effective_selection_reason")
+            or decision.get("selection_reason")
+            or decision.get("reason")
+            or "JudgeAgent decision generated."
+        )
         payload = A2AMessagePayload(
             objective="global_game_balance",
             plan_id=best_plan.plan_id,
             position="decide",
-            reason=decision.get("reason", "JudgeAgent decision generated."),
+            reason=effective_reason,
             recommendation=decision.get("decision"),
             risks=decision.get("key_risks", []),
             strengths=decision.get("key_strengths", []),
@@ -154,16 +165,19 @@ class JudgeAgent(BaseAgent):
             round_id=3,
             plan_version=f"{best_plan.plan_id}:judge-final",
             candidate_id=best_plan.plan_id,
-            argument=decision.get("reason", "JudgeAgent decision generated."),
+            argument=effective_reason,
             utility_change=float(
                 state.get("a2a_debate", {}).get("utility_change_by_candidate", {}).get(best_plan.plan_id, 0.0)
             ),
         )
         opinion = self.opinion_builder.build_judge_decision_opinion(
             best_plan,
-            {**state.get("game_summary", {}), "decision_reason": decision.get("reason")},
+            {**state.get("game_summary", {}), "decision_reason": effective_reason},
         )
-        opinion = self.apply_llm_to_opinion(opinion, {**analysis, "reason": decision.get("reason"), "position": "decide"})
+        opinion = self.apply_llm_to_opinion(
+            opinion,
+            {**analysis, "reason": effective_reason, "position": "decide"},
+        )
         opinion = apply_candidate_metadata(opinion, analysis)
         message = self.opinion_builder.opinions_to_messages([opinion], to_agent="ReportAgent")[0]
         message.payload = payload

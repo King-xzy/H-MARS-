@@ -50,6 +50,41 @@ def build_final_plan_explanation(state: dict[str, Any]) -> dict[str, Any]:
     ]
     strategy = str(plan.get("strategy_name") or "unknown")
     plan_id = plan.get("plan_id")
+    judge_requested_plan_id = judge.get("llm_selected_plan_id")
+    judge_selected_plan_id = judge.get("selected_plan_id")
+    judge_selection_reason = (
+        judge.get("effective_selection_reason")
+        or judge.get("selection_reason")
+    )
+    judge_llm_reason = judge.get("reason")
+    final_plan_is_judge_candidate = bool(
+        plan_id
+        and judge_selected_plan_id
+        and str(plan_id) == str(judge_selected_plan_id)
+    )
+    feasibility_guard_applied = bool(
+        judge_requested_plan_id
+        and judge_selected_plan_id
+        and str(judge_requested_plan_id) != str(judge_selected_plan_id)
+    )
+    if judge_selection_reason:
+        why_selected = str(judge_selection_reason)
+        if not final_plan_is_judge_candidate and judge_selected_plan_id and plan_id:
+            why_selected = (
+                f"{why_selected} OptimizationLoop subsequently adopted {plan_id} "
+                f"as a validated descendant of {judge_selected_plan_id}."
+            )
+    elif final_plan_is_judge_candidate or not judge_selected_plan_id:
+        why_selected = str(
+            judge_llm_reason
+            or trace.get("stopped_reason")
+            or "该方案在当前候选中具有更优的综合质量与风险表现。"
+        )
+    else:
+        why_selected = str(
+            trace.get("stopped_reason")
+            or "最终方案由闭环优化与验证从 Judge 候选派生。"
+        )
     wave_type = metrics.get("wave_type")
     constraints = []
     if metrics.get("rule_violation_count"):
@@ -70,9 +105,16 @@ def build_final_plan_explanation(state: dict[str, Any]) -> dict[str, Any]:
         "artifact_type": "final_plan_explanation",
         "artifact_role": "final_plan_explanation",
         "plan_id": plan_id,
+        "judge_requested_plan_id": judge_requested_plan_id,
+        "judge_selected_plan_id": judge_selected_plan_id,
+        "final_optimized_plan_id": plan_id,
+        "judge_llm_reason": judge_llm_reason,
+        "judge_selection_reason": judge_selection_reason,
+        "feasibility_guard_applied": feasibility_guard_applied,
+        "final_plan_is_judge_candidate": final_plan_is_judge_candidate,
         "plan_name_cn": plan_name_cn(plan_id, strategy),
         "strategy": strategy,
-        "why_selected": judge.get("reason") or trace.get("stopped_reason") or "该方案在当前候选中具有更优的综合质量与风险表现。",
+        "why_selected": why_selected,
         "how_generated": (
             "系统先通过 WES 形成任务波次，再由 MRTA 生成候选分配，依次经过 MAPF、Traffic、Charging、"
             "RuleRAG 和 GameScoring 校验；质量不足时，多智能体与 LLMOptimizationAdvisor 的受限指令会"

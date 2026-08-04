@@ -60,6 +60,7 @@ def test_final_report_lists_only_directives_from_adopted_rounds(
         "primary_judge_decision": {
             "decision": "approve",
             "reason": "primary_judge_reason",
+            "selection_reason": "primary_effective_selection_reason",
         },
         "judge_decision": {
             "decision": "manual_review",
@@ -108,6 +109,7 @@ def test_final_report_lists_only_directives_from_adopted_rounds(
 
     assert "accepted_in_adopted_round" in report
     assert "primary_judge_reason" in report
+    assert "primary_effective_selection_reason" in report
     assert "feedback_judge_reason" not in report
     assert "rejected_by_validator" not in report
     assert "accepted_but_round_not_adopted" not in report

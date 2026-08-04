@@ -137,6 +137,68 @@ class _CapturingIncrementalChain:
         }
 
 
+def _zero_round_baseline() -> dict:
+    return {
+        "plan_id": "zero-round-baseline",
+        "strategy_name": "test",
+        "assignments": [],
+        "total_score": 0.5,
+        "metrics": {
+            "canonical_score": 0.5,
+            "game_total_score": 0.5,
+            "hard_constraint_feasible": True,
+            "hard_violation_count": 0,
+        },
+    }
+
+
+def test_treatment_zero_rounds_records_disabled_without_running_chain(
+    tmp_path: Path,
+) -> None:
+    baseline = _zero_round_baseline()
+    chain = _CapturingIncrementalChain(baseline)
+
+    result = OptimizationLoop(
+        quality_gate=_AlwaysOptimizeGate(),
+        tool_chain_runner=chain,
+        output_dir=str(tmp_path),
+    ).run(
+        run_id="zero-round-treatment",
+        user_goal="record truthful stop reason",
+        best_plan=baseline,
+        scored_plans=[baseline],
+        experiment_treatment=ExperimentTreatment.preset("M2"),
+    )
+
+    trace = result["optimization_trace"]
+    assert chain.calls == []
+    assert trace["stopped_reason"] == "optimization_disabled_by_treatment"
+    assert trace["completed_optimization_rounds"] == 0
+    assert result["best_plan"] == baseline
+
+
+def test_untriggered_gate_keeps_quality_gate_not_triggered_reason(
+    tmp_path: Path,
+) -> None:
+    baseline = _zero_round_baseline()
+
+    result = OptimizationLoop(
+        quality_gate=_StableQualityGate(),
+        output_dir=str(tmp_path),
+    ).run(
+        run_id="zero-round-stable",
+        user_goal="retain untriggered semantics",
+        best_plan=baseline,
+        scored_plans=[baseline],
+        experiment_treatment=ExperimentTreatment.preset("M2"),
+    )
+
+    assert result["optimization_trace"]["stopped_reason"] == (
+        "quality_gate_not_triggered"
+    )
+    assert result["best_plan"] == baseline
+
+
 def test_formal_no_proposal_round_cannot_execute_hidden_quality_gate_patch(
     tmp_path: Path,
 ) -> None:

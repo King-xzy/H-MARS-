@@ -140,8 +140,20 @@ class OptimizationLoop:
             )
             for opinion in effective_opinions
         )
+        optimization_requested = bool(
+            initial_gate.get("should_optimize")
+            or has_executable_agent_guidance
+        )
+        if optimization_requested and not candidates:
+            stopped_reason = "optimization_skipped_no_candidates"
+        elif optimization_requested and max_rounds <= 0:
+            stopped_reason = (
+                "optimization_disabled_by_treatment"
+                if treatment is not None
+                else "max_optimization_rounds_zero"
+            )
         if (
-            (initial_gate.get("should_optimize") or has_executable_agent_guidance)
+            optimization_requested
             and candidates
             and max_rounds > 0
         ):

@@ -253,6 +253,12 @@ def test_g0_independent_round0_opinions_flow_to_one_central_judge() -> None:
         "g0-infeasible"
     )
     assert updated["judge_decision"]["selected_plan_id"] == "g0-feasible"
+    assert updated["judge_decision"]["effective_selection_reason"] == (
+        updated["judge_decision"]["selection_reason"]
+    )
+    assert updated["judge_decision"]["reason"] == (
+        "Central Judge reviewed independent opinions."
+    )
     assert updated["judge_decision"]["optimization_directives"] == []
     assert updated["judge_decision"]["optimization_actions"] == []
     # Judge emits one central decision message; there are no specialist
@@ -262,4 +268,9 @@ def test_g0_independent_round0_opinions_flow_to_one_central_judge() -> None:
         for message in updated["a2a_messages"]
         if isinstance(message, dict)
         and int(message.get("payload", {}).get("round_id", 0) or 0) > 0
+    )
+    decision_message = updated["a2a_messages"][-1]
+    assert decision_message["payload"]["candidate_id"] == "g0-feasible"
+    assert decision_message["payload"]["reason"] == (
+        updated["judge_decision"]["selection_reason"]
     )

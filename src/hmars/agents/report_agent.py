@@ -132,6 +132,12 @@ class ReportAgent(BaseAgent):
         violation_lines = "\n".join(f"- {item}" for item in violations[:20]) or "- 未记录规则违规明细"
         risk_lines = "\n".join(f"- {item}" for item in risks) or "- 暂无关键风险"
         action_lines = "\n".join(f"- {item}" for item in recommended) if isinstance(recommended, list) else f"- {recommended}"
+        effective_judge_reason = (
+            judge.get("effective_selection_reason")
+            or judge.get("selection_reason")
+            or judge.get("reason")
+            or "暂无裁决原因"
+        )
         return (
             "# H-MARS 调度报告\n\n"
             "## 运行目标\n\n"
@@ -146,7 +152,8 @@ class ReportAgent(BaseAgent):
             f"- 策略: {best_plan.get('strategy_name')}\n"
             f"- 综合得分: {metrics.get('game_total_score', best_plan.get('total_score'))}\n"
             f"- 裁决结果: {judge.get('decision', 'unknown')}\n"
-            f"- 裁决原因: {judge.get('reason', '暂无裁决原因')}\n\n"
+            f"- 有效裁决依据: {effective_judge_reason}\n"
+            f"- 模型原始理由: {judge.get('reason', '暂无裁决原因')}\n\n"
             "## 任务完成与分配情况\n\n"
             f"- 已分配任务数: {metrics.get('assigned_task_count', len(best_plan.get('assignments', [])))}\n"
             f"- 未分配任务数: {metrics.get('unassigned_task_count', 0)}\n"

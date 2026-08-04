@@ -879,8 +879,13 @@ def _build_judge_explanation(
         "decision_source": judge.get("decision_source")
         or llm_metadata.get("llm_source")
         or "-",
-        "selection_reason": judge.get("reason") or judge.get("selection_reason") or "-",
-        "selection_mechanism": judge.get("selection_reason") or "-",
+        "selection_reason": judge.get("effective_selection_reason")
+        or judge.get("selection_reason")
+        or judge.get("reason")
+        or "-",
+        "selection_mechanism": judge.get("effective_selection_reason")
+        or judge.get("selection_reason")
+        or "-",
         "not_directly_executed_reason": execution_explanation,
         "status_explanation": DECISION_EXPLANATIONS.get(
             decision,

@@ -217,7 +217,7 @@ def test_judge_explanation_distinguishes_selection_optimization_and_guard():
         scheduling["judge_decision"],
     )
 
-    assert explanation["selection_reason"] == "recorded selection reason"
+    assert explanation["selection_reason"] == "recorded selection mechanism"
     assert "闭环优化器" in explanation["not_directly_executed_reason"]
     assert "人工复核" in explanation["status_explanation"]
     assert "硬约束不可行" in explanation["feasibility_guard"]
