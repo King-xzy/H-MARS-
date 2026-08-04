@@ -77,22 +77,57 @@ class EnergyRiskAnalyzer:
                 continue
             robot = deepcopy(source_robot)
             schedule = schedules.get(robot_id)
-            charging_actions = sorted(
+            pending_charging_actions = sorted(
                 schedule.charging_actions if schedule is not None else [],
                 key=lambda action: action.planned_end_time,
             )
-            action_index = 0
             for assignment in sorted(
                 robot_assignments,
                 key=lambda item: (item.planned_start_time or 0, item.task_id),
             ):
+                task = tasks_by_id.get(assignment.task_id)
+                if task is None:
+                    warnings.append(f"missing_task:{assignment.task_id}")
+                    continue
+                (
+                    task_service_start,
+                    task_service_start_source,
+                    boundary_error,
+                ) = _resolve_task_service_start(plan, assignment)
+                if boundary_error is not None:
+                    warnings.append(
+                        "energy_service_start_unresolved:"
+                        f"{assignment.task_id}:{boundary_error}"
+                    )
                 applied_actions = []
-                while (
-                    action_index < len(charging_actions)
-                    and charging_actions[action_index].planned_end_time
-                    <= (assignment.planned_end_time or assignment.planned_start_time or 0)
-                ):
-                    action = charging_actions[action_index]
+                blocked_anchored_actions = []
+                remaining_actions = []
+                for action in pending_charging_actions:
+                    anchor_task_id = action.anchor_task_id
+                    if (
+                        anchor_task_id is not None
+                        and anchor_task_id != assignment.task_id
+                    ):
+                        remaining_actions.append(action)
+                        continue
+                    if task_service_start is None:
+                        if anchor_task_id is None:
+                            remaining_actions.append(action)
+                        else:
+                            blocked_anchored_actions.append(action)
+                        continue
+                    if action.planned_end_time > task_service_start:
+                        if anchor_task_id is None:
+                            remaining_actions.append(action)
+                        else:
+                            blocked_anchored_actions.append(action)
+                            warnings.append(
+                                "energy_anchored_charge_after_service_start:"
+                                f"{assignment.task_id}:"
+                                f"{action.planned_end_time}>"
+                                f"{task_service_start}"
+                            )
+                        continue
                     # A robot that depletes before reaching the charger cannot
                     # receive the paper charge.  Keep the invalid action in
                     # evidence and continue from the physical pre-charge state.
@@ -101,11 +136,7 @@ class EnergyRiskAnalyzer:
                         if action.charging_position is not None:
                             robot.position = deepcopy(action.charging_position)
                         applied_actions.append(action)
-                    action_index += 1
-                task = tasks_by_id.get(assignment.task_id)
-                if task is None:
-                    warnings.append(f"missing_task:{assignment.task_id}")
-                    continue
+                pending_charging_actions = remaining_actions
                 analysis_assignment = assignment
                 if applied_actions:
                     analysis_assignment = _assignment_after_charge(
@@ -120,11 +151,29 @@ class EnergyRiskAnalyzer:
                 detail = asdict(result)
                 detail["battery_before"] = round(robot.battery, 4)
                 detail["applied_planned_charging_actions"] = len(applied_actions)
+                detail["task_service_start_time"] = task_service_start
+                detail["task_service_start_time_source"] = (
+                    task_service_start_source
+                )
+                detail["charging_credit_blocked"] = (
+                    task_service_start is None
+                    or bool(blocked_anchored_actions)
+                )
+                detail["blocked_anchored_charging_actions"] = len(
+                    blocked_anchored_actions
+                )
                 detail["sequence_index"] = len(details)
                 detail["segment_type"] = "task_assignment"
                 details.append(detail)
                 robot.battery = result.remaining_battery
                 robot.position = deepcopy(task.delivery_location)
+
+            for action in pending_charging_actions:
+                if action.anchor_task_id is not None:
+                    warnings.append(
+                        "energy_charging_anchor_unresolved:"
+                        f"{robot_id}:{action.anchor_task_id}"
+                    )
 
             terminal_egress = (
                 schedule.terminal_egress
@@ -201,6 +250,73 @@ class EnergyRiskAnalyzer:
             charging_approach_infeasible_actions
         )
         return data
+
+
+def _resolve_task_service_start(
+    plan: SchedulePlan,
+    assignment: ScheduleAssignment,
+) -> tuple[int | None, str, str | None]:
+    """Resolve the pre-service boundary that makes a charge usable.
+
+    MAPF's task-service mapping is authoritative whenever its key exists.  A
+    damaged or incomplete modern mapping fails closed instead of borrowing a
+    legacy time.  Only plans that entirely predate that mapping may fall back
+    to assignment start, then to the earliest path sample.  Assignment end is
+    intentionally never a source because a charge completed during service
+    cannot retroactively power that task.
+    """
+
+    metrics = plan.metrics if isinstance(plan.metrics, dict) else {}
+    if "task_service_start_times" in metrics:
+        payload = metrics.get("task_service_start_times")
+        if not isinstance(payload, dict):
+            return None, "modern_metric_invalid", "mapping_not_dict"
+        if assignment.task_id not in payload:
+            return None, "modern_metric_missing_task", "task_missing"
+        value = payload.get(assignment.task_id)
+        if not _valid_nonnegative_int(value):
+            return None, "modern_metric_invalid", "task_value_invalid"
+        boundary = int(value)
+        if (
+            assignment.planned_start_time is not None
+            and boundary < int(assignment.planned_start_time)
+        ):
+            return None, "modern_metric_invalid", "before_assignment_start"
+        if (
+            assignment.planned_end_time is not None
+            and boundary > int(assignment.planned_end_time)
+        ):
+            return None, "modern_metric_invalid", "after_assignment_end"
+        return boundary, "authoritative_mapf_metric", None
+
+    if _valid_nonnegative_int(assignment.planned_start_time):
+        return (
+            int(assignment.planned_start_time),
+            "legacy_assignment_start",
+            None,
+        )
+    if assignment.planned_start_time is not None:
+        return None, "legacy_boundary_unavailable", "assignment_start_invalid"
+
+    path_steps = (
+        list(assignment.path.path)
+        if assignment.path is not None
+        else []
+    )
+    path_times = [
+        int(step.t)
+        for step in path_steps
+        if _valid_nonnegative_int(step.t)
+    ]
+    if path_times:
+        return min(path_times), "legacy_path_earliest", None
+    return None, "legacy_boundary_unavailable", "no_start_or_path"
+
+
+def _valid_nonnegative_int(value: Any) -> bool:
+    """Reject booleans, coercible strings, and non-integral timing values."""
+
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def _terminal_egress_energy_detail(
