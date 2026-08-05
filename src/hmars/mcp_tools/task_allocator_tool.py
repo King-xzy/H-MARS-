@@ -6,7 +6,7 @@ from typing import Any
 
 from hmars.algorithms.task_allocator import TaskAllocationConfig, TaskAllocator, save_allocation_result
 from hmars.core.config import load_yaml_file
-from hmars.core.models import Robot, TaskWave, WarehouseMap
+from hmars.core.models import Charger, Robot, TaskWave, WarehouseMap
 from hmars.mcp_tools.base_tool import BaseTool
 
 
@@ -16,12 +16,25 @@ class TaskAllocatorTool(BaseTool):
     name = "task_allocator_tool"
     description = "Run MRTA candidate plan generation."
     tags = ["mrta", "allocation"]
-    input_schema = {"type": "object", "properties": {"waves": {"type": "array"}, "robots": {"type": "array"}}}
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "waves": {"type": "array"},
+            "robots": {"type": "array"},
+            "chargers": {"type": "array"},
+        },
+    }
     output_schema = {"type": "object", "properties": {"plans": {"type": "array"}, "summary": {"type": "object"}}}
 
     def _run(self, payload: dict[str, Any], context: dict[str, Any] | None = None) -> dict[str, Any]:
         waves = [TaskWave(**item) for item in payload.get("waves", [])]
         robots = [Robot(**item) for item in payload.get("robots", [])]
+        raw_chargers = payload.get("chargers") if "chargers" in payload else None
+        chargers = (
+            None
+            if raw_chargers is None
+            else [Charger(**item) for item in raw_chargers]
+        )
         warehouse_map = WarehouseMap(**payload["warehouse_map"])
         strategies = payload.get("strategies")
         algorithm_config = load_yaml_file("configs/algorithm_config.yaml")
@@ -53,7 +66,12 @@ class TaskAllocatorTool(BaseTool):
             )
         config = TaskAllocationConfig(**config_values)
         allocator = TaskAllocator(config)
-        plans = allocator.allocate_waves(waves, robots, warehouse_map)
+        plans = allocator.allocate_waves(
+            waves,
+            robots,
+            warehouse_map,
+            chargers,
+        )
         summary = allocator.summarize_plans(plans)
         result = {"wave_count": len(waves), "plan_count": len(plans), "plans": plans, "summary": summary}
         saved_path = save_allocation_result(result) if payload.get("save_result", False) else None

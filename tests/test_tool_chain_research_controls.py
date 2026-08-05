@@ -316,6 +316,66 @@ def test_incremental_scoring_uses_same_authoritative_context_as_full_chain() -> 
         assert violation_codes.isdisjoint(forbidden_context_failures)
 
 
+def test_full_and_incremental_mrta_mapf_pass_physical_chargers() -> None:
+    """Both recomputation paths must preserve the same physical registry."""
+
+    state, waves, _ = _scoring_context_fixture()
+    registry = _RecordingRegistry()
+    runner = ToolChainRunner(registry)
+    profile = {"save_artifacts": False}
+
+    full_result = runner.run_full_scheduling_chain(
+        warehouse_state=state,
+        task_waves=waves,
+        optimization_profile=profile,
+    )
+    full_mrta = deepcopy(registry.payloads["task_allocator_tool"])
+    full_mapf = deepcopy(registry.payloads["path_planner_tool"])
+    incremental_result = runner.run_incremental_scheduling_chain(
+        optimization_profile=profile,
+        scope=OptimizationScope.MRTA,
+    )
+    incremental_mrta = registry.payloads["task_allocator_tool"]
+    incremental_mapf = registry.payloads["path_planner_tool"]
+
+    assert full_result["success"] is True
+    assert incremental_result["success"] is True
+    assert full_mrta["chargers"] == state["chargers"]
+    assert full_mapf["chargers"] == state["chargers"]
+    assert incremental_mrta["chargers"] == state["chargers"]
+    assert incremental_mapf["chargers"] == state["chargers"]
+
+
+def test_tool_chain_preserves_absent_versus_empty_charger_registry() -> None:
+    """Legacy absence and authoritative emptiness remain distinguishable."""
+
+    state, waves, _ = _scoring_context_fixture()
+    legacy_state = deepcopy(state)
+    legacy_state.pop("chargers")
+    legacy_registry = _RecordingRegistry()
+    legacy_result = ToolChainRunner(legacy_registry).run_full_scheduling_chain(
+        warehouse_state=legacy_state,
+        task_waves=waves,
+        optimization_profile={"save_artifacts": False},
+    )
+
+    empty_state = deepcopy(state)
+    empty_state["chargers"] = []
+    empty_registry = _RecordingRegistry()
+    empty_result = ToolChainRunner(empty_registry).run_full_scheduling_chain(
+        warehouse_state=empty_state,
+        task_waves=waves,
+        optimization_profile={"save_artifacts": False},
+    )
+
+    assert legacy_result["success"] is True
+    assert empty_result["success"] is True
+    assert legacy_registry.payloads["task_allocator_tool"]["chargers"] is None
+    assert legacy_registry.payloads["path_planner_tool"]["chargers"] is None
+    assert empty_registry.payloads["task_allocator_tool"]["chargers"] == []
+    assert empty_registry.payloads["path_planner_tool"]["chargers"] == []
+
+
 def test_rules_path_is_bound_to_current_dataset_and_can_be_overridden() -> None:
     registry = _RecordingRegistry()
     runner = ToolChainRunner(registry)

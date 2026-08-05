@@ -18,10 +18,19 @@ from hmars.algorithms.allocation_scoring import (
 )
 from hmars.algorithms.auction_allocator import AuctionAllocator
 from hmars.algorithms.battery_model import BatteryModel
+from hmars.algorithms.charger_selection import (
+    ReachableCharger,
+    rank_reachable_chargers,
+)
+from hmars.algorithms.charging_physics import (
+    PHYSICAL_CHARGING_POLICY,
+    required_charging_steps,
+)
 from hmars.algorithms.ortools_allocator import ORToolsAllocator
 from hmars.core.enums import RobotStatus, TaskStatus
 from hmars.core.models import (
     BatteryPoint,
+    Charger,
     ChargingAction,
     GlobalSchedulePlan,
     GlobalTaskRecord,
@@ -84,11 +93,13 @@ class _ChargingResourceCalendar:
     def from_warehouse_map(
         cls,
         warehouse_map: WarehouseMap | None,
+        chargers: list[Charger] | None = None,
     ) -> "_ChargingResourceCalendar":
         if warehouse_map is None:
             return cls()
         capacities, _ = resource_capacity_map(
             warehouse_map,
+            chargers or (),
             defaults={"charging_zone": 1},
         )
         charging_locations = {
@@ -161,6 +172,95 @@ class _ChargingResourceCalendar:
             self.occupancy[key] = self.occupancy.get(key, 0) + 1
         return deepcopy(zone), start_time, end_time
 
+    def reserve_physical_earliest(
+        self,
+        *,
+        origin: Position,
+        candidates: tuple[ReachableCharger, ...],
+        earliest_departure: int,
+        battery_before: float,
+        target_battery: float,
+    ) -> tuple[ReachableCharger, int, int, int] | None:
+        """Reserve an eligible physical charger using its registered rate.
+
+        Static A* has already removed unavailable, unregistered, and
+        unreachable resources.  The calendar then chooses the earliest finish
+        across those eligible chargers, with distance and charger identity as
+        deterministic tie breakers.  This is an MRTA-stage estimate; MAPF
+        recomputes the interval from the post-approach battery before it makes
+        the path schedule authoritative.
+        """
+
+        options: list[
+            tuple[
+                int,
+                int,
+                int,
+                str,
+                int,
+                int,
+                ReachableCharger,
+                int,
+                int,
+            ]
+        ] = []
+        for candidate in candidates:
+            duration = required_charging_steps(
+                battery_before,
+                target_battery,
+                candidate.charger.charging_rate,
+            )
+            if duration <= 0:
+                continue
+            travel_time = int(candidate.path_distance)
+            approach_buffer = 1 if travel_time > 0 else 0
+            earliest_start = (
+                max(0, int(earliest_departure))
+                + travel_time
+                + approach_buffer
+            )
+            start_time = self._first_available_start(
+                candidate.charger.position,
+                earliest_start,
+                duration,
+                approach_buffer,
+            )
+            end_time = start_time + duration
+            options.append(
+                (
+                    end_time,
+                    start_time,
+                    travel_time,
+                    candidate.charger.charger_id,
+                    int(candidate.charger.position.x),
+                    int(candidate.charger.position.y),
+                    candidate,
+                    approach_buffer,
+                    duration,
+                )
+            )
+        if not options:
+            return None
+        (
+            end_time,
+            start_time,
+            _,
+            _,
+            _,
+            _,
+            selected,
+            approach_buffer,
+            duration,
+        ) = min(options, key=lambda item: item[:6])
+        location = (
+            int(selected.charger.position.x),
+            int(selected.charger.position.y),
+        )
+        for time_step in range(start_time - approach_buffer, end_time):
+            key = (location[0], location[1], time_step)
+            self.occupancy[key] = self.occupancy.get(key, 0) + 1
+        return selected, start_time, end_time, duration
+
     def _first_available_start(
         self,
         zone: Position,
@@ -229,6 +329,7 @@ class TaskAllocator:
         waves: list[TaskWave],
         robots: list[Robot],
         warehouse_map: WarehouseMap | None = None,
+        chargers: list[Charger] | None = None,
     ) -> list[SchedulePlan]:
         """Generate one repository-wide candidate per MRTA strategy.
 
@@ -240,7 +341,13 @@ class TaskAllocator:
         if not waves:
             return []
         return [
-            self._allocate_global_strategy(strategy, waves, robots, warehouse_map)
+            self._allocate_global_strategy(
+                strategy,
+                waves,
+                robots,
+                warehouse_map,
+                chargers,
+            )
             for strategy in self.config.strategies
             if strategy in _SUPPORTED_STRATEGIES
         ]
@@ -251,6 +358,7 @@ class TaskAllocator:
         waves: list[TaskWave],
         robots: list[Robot],
         warehouse_map: WarehouseMap | None,
+        chargers: list[Charger] | None,
     ) -> GlobalSchedulePlan:
         """Compose sequential wave allocations into one executable global plan."""
 
@@ -264,8 +372,10 @@ class TaskAllocator:
             for robot in robots
         }
         charging_actions = {robot.robot_id: [] for robot in robots}
+        charging_action_audit: list[dict[str, Any]] = []
         charging_calendar = _ChargingResourceCalendar.from_warehouse_map(
-            warehouse_map
+            warehouse_map,
+            chargers,
         )
         task_records: list[GlobalTaskRecord] = []
         assignments: list[ScheduleAssignment] = []
@@ -315,6 +425,8 @@ class TaskAllocator:
                 warehouse_map,
                 wave.created_time,
                 charging_calendar,
+                chargers,
+                charging_action_audit,
             )
             # The per-wave allocator receives deep-copied robots.  Persist the
             # absolute cross-wave clock on each copy so deadline projection is
@@ -418,6 +530,8 @@ class TaskAllocator:
                         target_battery=target_battery,
                         warehouse_map=warehouse_map,
                         calendar=charging_calendar,
+                        chargers=chargers,
+                        audit_records=charging_action_audit,
                         reason=(
                             "Mid-wave charge required before energy-infeasible "
                             f"task {task.task_id}."
@@ -612,6 +726,33 @@ class TaskAllocator:
                 "required_robot_constraint_enforcement": (
                     "pre_solver_feasible_pair_hard_constraint"
                 ),
+                "mrta_charging_resource_mode": (
+                    "legacy_map_only"
+                    if chargers is None
+                    else "physical_registry"
+                    if chargers
+                    else "authoritative_empty_registry"
+                ),
+                "mrta_physical_charger_registry_authoritative": (
+                    chargers is not None
+                ),
+                "mrta_registered_charger_count": (
+                    None if chargers is None else len(chargers)
+                ),
+                "mrta_charging_physics_policy": (
+                    PHYSICAL_CHARGING_POLICY
+                    if chargers is not None
+                    else "legacy_declared_unit_duration_compatibility"
+                ),
+                "mrta_charging_action_audit": charging_action_audit,
+                "mrta_physical_charging_action_count": sum(
+                    item.get("status") == "scheduled_physical_charge"
+                    for item in charging_action_audit
+                ),
+                "mrta_legacy_charging_action_count": sum(
+                    item.get("status") == "scheduled_legacy_charge"
+                    for item in charging_action_audit
+                ),
             },
             violations=[f"unassigned_task:{task_id}" for task_id in unassigned],
             explanation=(
@@ -728,6 +869,8 @@ class TaskAllocator:
         warehouse_map: WarehouseMap | None,
         wave_time: int,
         charging_calendar: "_ChargingResourceCalendar",
+        chargers: list[Charger] | None,
+        charging_action_audit: list[dict[str, Any]],
     ) -> None:
         """Make scheduled charging explicit before a robot enters another wave."""
 
@@ -747,6 +890,8 @@ class TaskAllocator:
                 target_battery=target_battery,
                 warehouse_map=warehouse_map,
                 calendar=charging_calendar,
+                chargers=chargers,
+                audit_records=charging_action_audit,
                 reason=(
                     "Pre-wave energy reserve recovery for the global task "
                     "sequence."
@@ -775,6 +920,8 @@ class TaskAllocator:
         target_battery: float,
         warehouse_map: WarehouseMap | None,
         calendar: "_ChargingResourceCalendar",
+        chargers: list[Charger] | None,
+        audit_records: list[dict[str, Any]],
         reason: str,
     ) -> ChargingAction | None:
         """Reserve the earliest capacity-feasible half-open charging slot.
@@ -784,6 +931,85 @@ class TaskAllocator:
         the robot reaches the charger on the preceding path step and begins
         charging at the next time step.
         """
+
+        if chargers is not None:
+            if warehouse_map is None or not chargers:
+                audit_records.append(
+                    {
+                        "robot_id": robot.robot_id,
+                        "status": "physical_charge_not_scheduled",
+                        "reason": (
+                            "warehouse_map_missing"
+                            if warehouse_map is None
+                            else "authoritative_charger_registry_empty"
+                        ),
+                        "physical_rate_validated": False,
+                        "registered_charger_count": len(chargers),
+                    }
+                )
+                return None
+            eligible = rank_reachable_chargers(
+                robot.position,
+                chargers,
+                warehouse_map,
+            )
+            reservation = calendar.reserve_physical_earliest(
+                origin=robot.position,
+                candidates=eligible,
+                earliest_departure=max(0, int(earliest_departure)),
+                battery_before=float(robot.battery),
+                target_battery=float(target_battery),
+            )
+            if reservation is None:
+                audit_records.append(
+                    {
+                        "robot_id": robot.robot_id,
+                        "status": "physical_charge_not_scheduled",
+                        "reason": "no_available_registered_reachable_charger",
+                        "physical_rate_validated": False,
+                        "registered_charger_count": len(chargers),
+                    }
+                )
+                return None
+            selected, start_time, end_time, duration = reservation
+            action = ChargingAction(
+                planned_start_time=start_time,
+                planned_end_time=end_time,
+                battery_before=round(robot.battery, 4),
+                battery_after=target_battery,
+                charging_position=deepcopy(selected.charger.position),
+                charger_id=selected.charger.charger_id,
+                reason=reason,
+            )
+            audit_records.append(
+                {
+                    "robot_id": robot.robot_id,
+                    "charger_id": selected.charger.charger_id,
+                    "charging_position": selected.charger.position.model_dump(
+                        mode="json"
+                    ),
+                    "status": "scheduled_physical_charge",
+                    "battery_before": round(float(robot.battery), 4),
+                    "battery_after": round(float(target_battery), 4),
+                    "charging_rate": float(selected.charger.charging_rate),
+                    "mrta_estimated_required_charging_steps": duration,
+                    "planned_start_time": start_time,
+                    "planned_end_time": end_time,
+                    "static_path_distance": selected.path_distance,
+                    "eligible_charger_count": len(eligible),
+                    "selection_policy": (
+                        "mrta_earliest_estimated_finish_physical_rate_v1"
+                    ),
+                    "eligibility_policy": selected.policy,
+                    "rate_source": "physical_charger_registry",
+                    "physical_rate_validated": True,
+                    "duration_stage": "mrta_pre_path_estimate",
+                    "final_duration_authority": (
+                        "mapf_post_approach_battery_recalculation"
+                    ),
+                }
+            )
+            return action
 
         zones = list(warehouse_map.charging_zones) if warehouse_map else []
         if not zones:
@@ -798,7 +1024,7 @@ class TaskAllocator:
         if reservation is None:
             return None
         zone, start_time, end_time = reservation
-        return ChargingAction(
+        action = ChargingAction(
             planned_start_time=start_time,
             planned_end_time=end_time,
             battery_before=round(robot.battery, 4),
@@ -806,6 +1032,22 @@ class TaskAllocator:
             charging_position=deepcopy(zone),
             reason=reason,
         )
+        audit_records.append(
+            {
+                "robot_id": robot.robot_id,
+                "charger_id": None,
+                "charging_position": zone.model_dump(mode="json"),
+                "status": "scheduled_legacy_charge",
+                "battery_before": round(float(robot.battery), 4),
+                "battery_after": round(float(target_battery), 4),
+                "required_charging_steps": duration,
+                "planned_start_time": start_time,
+                "planned_end_time": end_time,
+                "rate_source": "legacy_implicit_unit_rate",
+                "physical_rate_validated": False,
+            }
+        )
+        return action
 
     def summarize_plans(self, plans: list[SchedulePlan]) -> dict[str, Any]:
         """Summarize candidate MRTA plans for reporting and selection."""

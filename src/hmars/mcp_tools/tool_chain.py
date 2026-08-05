@@ -103,6 +103,9 @@ class ToolChainRunner:
                 "waves": wes_result["waves"],
                 "robots": state["robots"],
                 "warehouse_map": state["warehouse_map"],
+                "chargers": (
+                    state.get("chargers") if "chargers" in state else None
+                ),
                 "strategies": profile.get("strategies"),
                 "max_tasks_per_robot": profile.get("max_tasks_per_robot"),
                 "low_battery_threshold": profile.get("low_battery_threshold"),
@@ -140,6 +143,9 @@ class ToolChainRunner:
                 "robots": state["robots"],
                 "tasks": wes_result["tasks"],
                 "warehouse_map": state["warehouse_map"],
+                "chargers": (
+                    state.get("chargers") if "chargers" in state else None
+                ),
                 "planner_name": profile.get("planner_name", "prioritized_mapf"),
                 "max_time": profile.get("mapf_max_time", 200),
                 "movement_energy_rate_per_edge": profile.get(
@@ -319,6 +325,9 @@ class ToolChainRunner:
                     "waves": wes_result["waves"],
                     "robots": state["robots"],
                     "warehouse_map": state["warehouse_map"],
+                    "chargers": (
+                        state.get("chargers") if "chargers" in state else None
+                    ),
                     "strategies": profile.get("strategies"),
                     "max_tasks_per_robot": profile.get("max_tasks_per_robot"),
                     "low_battery_threshold": profile.get("low_battery_threshold"),
@@ -365,6 +374,9 @@ class ToolChainRunner:
                     "robots": state["robots"],
                     "tasks": wes_result["tasks"],
                     "warehouse_map": state["warehouse_map"],
+                    "chargers": (
+                        state.get("chargers") if "chargers" in state else None
+                    ),
                     "planner_name": profile.get("planner_name", "prioritized_mapf"),
                     "max_time": profile.get("mapf_max_time", 200),
                     "movement_energy_rate_per_edge": profile.get(
