@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -100,6 +101,16 @@ class Charger(HmarsBaseModel):
     status: ChargerStatus = ChargerStatus.AVAILABLE
     occupied_by: str | None = None
     charging_rate: float = 1.0
+
+    @field_validator("charging_rate")
+    @classmethod
+    def validate_charging_rate(cls, value: float) -> float:
+        """Require a finite, strictly positive physical energy rate."""
+
+        normalized = float(value)
+        if not math.isfinite(normalized) or normalized <= 0.0:
+            raise ValueError("charging_rate must be finite and greater than zero")
+        return normalized
 
 
 class Task(HmarsBaseModel):

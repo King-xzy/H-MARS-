@@ -1,7 +1,10 @@
 """Tests for H-MARS core Pydantic models."""
 
+import pytest
+from pydantic import ValidationError
+
 from hmars.core.enums import OrderType, RobotStatus
-from hmars.core.models import Order, Position, Robot, WarehouseMap, WarehouseState
+from hmars.core.models import Charger, Order, Position, Robot, WarehouseMap, WarehouseState
 
 
 def test_position_robot_order_map_state_json_serialization() -> None:
@@ -43,3 +46,28 @@ def test_position_robot_order_map_state_json_serialization() -> None:
     assert "robot_test" in json_payload
     assert "order_test" in json_payload
     assert robot.status == RobotStatus.IDLE
+
+
+@pytest.mark.parametrize(
+    "charging_rate",
+    [0, -1, float("nan"), float("inf"), float("-inf")],
+)
+def test_charger_rejects_nonpositive_or_nonfinite_rate(
+    charging_rate: float,
+) -> None:
+    with pytest.raises(ValidationError, match="finite and greater than zero"):
+        Charger(
+            charger_id="charger_invalid",
+            position=Position(x=0, y=0),
+            charging_rate=charging_rate,
+        )
+
+
+def test_charger_accepts_positive_finite_rate() -> None:
+    charger = Charger(
+        charger_id="charger_valid",
+        position=Position(x=0, y=0),
+        charging_rate=1.5,
+    )
+
+    assert charger.charging_rate == 1.5
