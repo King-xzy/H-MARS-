@@ -574,6 +574,10 @@ def _apply_structural_actions(
             {
                 "tasks": wes_result.get("tasks", []),
                 "robots": state.get("robots", []),
+                # Presence of this key selects the strict physical-resource
+                # contract in OptimizationActionValidator.  An explicit empty
+                # registry must fail closed rather than fall back to map zones.
+                "chargers": state.get("chargers", []),
                 "warehouse_map": state.get("warehouse_map"),
                 "current_time": 0,
                 "low_battery_threshold": profile.get("low_battery_threshold", 30.0),

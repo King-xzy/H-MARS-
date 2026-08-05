@@ -18,12 +18,14 @@ from typing import Any
 from pydantic import Field
 
 from hmars.algorithms.allocation_scoring import score_robot_task_assignment
+from hmars.algorithms.charger_selection import rank_reachable_chargers
 from hmars.algorithms.hard_constraint_validator import HardConstraintValidator
 from hmars.algorithms.task_allocator import build_assignment_fingerprint
 from hmars.core.enums import RobotStatus
 from hmars.core.plan_fingerprints import build_schedule_fingerprint
 from hmars.core.models import (
     BatteryPoint,
+    Charger,
     ChargingAction,
     GlobalSchedulePlan,
     HmarsBaseModel,
@@ -55,6 +57,7 @@ class OptimizationAction(HmarsBaseModel):
     robot_id: str | None = None
     from_robot_id: str | None = None
     to_robot_id: str | None = None
+    charger_id: str | None = Field(default=None, min_length=1)
     charging_position: Position | None = None
     target_battery: float | None = Field(default=None, ge=0.0, le=100.0)
     priority: int | None = Field(default=None, ge=-100, le=100)
@@ -177,6 +180,71 @@ class OptimizationActionValidator:
             if action.target_battery is None:
                 return ActionValidation(False, "target_battery_required")
             warehouse_map = _warehouse_map(context)
+            if "chargers" in context:
+                if warehouse_map is None:
+                    return ActionValidation(False, "charging_map_required")
+                chargers = _chargers(context)
+                if not chargers:
+                    return ActionValidation(
+                        False,
+                        "charging_resource_registry_empty",
+                    )
+                charger_id = str(action.charger_id or "").strip()
+                if not charger_id:
+                    return ActionValidation(False, "charger_id_required")
+                physical = next(
+                    (
+                        charger
+                        for charger in chargers
+                        if charger.charger_id == charger_id
+                    ),
+                    None,
+                )
+                if physical is None:
+                    return ActionValidation(
+                        False,
+                        "charging_resource_not_registered",
+                    )
+                if action.charging_position is None:
+                    return ActionValidation(False, "charging_position_required")
+                if action.charging_position != physical.position:
+                    return ActionValidation(
+                        False,
+                        "charging_position_resource_mismatch",
+                    )
+                origin = _charge_anchor_origin(plan, action, context)
+                if origin is None:
+                    return ActionValidation(
+                        False,
+                        "charging_anchor_origin_unresolved",
+                    )
+                reachable = rank_reachable_chargers(
+                    origin,
+                    chargers,
+                    warehouse_map,
+                )
+                if not reachable:
+                    return ActionValidation(
+                        False,
+                        "no_reachable_available_charger",
+                    )
+                reachable_ids = {
+                    item.charger.charger_id for item in reachable
+                }
+                if charger_id not in reachable_ids:
+                    return ActionValidation(
+                        False,
+                        "charging_resource_unavailable_or_unreachable",
+                    )
+                if reachable[0].charger.charger_id != charger_id:
+                    return ActionValidation(
+                        False,
+                        "charging_resource_not_nearest_reachable",
+                    )
+                return ActionValidation(
+                    True,
+                    "validated_registered_reachable_charger",
+                )
             if warehouse_map is not None and warehouse_map.charging_zones:
                 if action.charging_position is None:
                     return ActionValidation(False, "charging_position_required")
@@ -420,6 +488,7 @@ class OptimizationActionExecutor:
                     planned_end_time=end,
                     battery_before=round(before, 4),
                     battery_after=round(target, 4),
+                    charger_id=action.charger_id,
                     charging_position=action.charging_position,
                     anchor_task_id=str(action.task_id),
                     reason=f"Validated charge insertion by {action.agent}: {action.reason}",
@@ -491,11 +560,84 @@ def _robots_by_id(context: dict[str, Any]) -> dict[str, Robot]:
     return robots
 
 
+def _chargers(context: dict[str, Any]) -> list[Charger]:
+    chargers: list[Charger] = []
+    for item in context.get("chargers", []):
+        chargers.append(item if isinstance(item, Charger) else Charger(**item))
+    return chargers
+
+
 def _warehouse_map(context: dict[str, Any]) -> WarehouseMap | None:
     value = context.get("warehouse_map")
     if value is None:
         return None
     return value if isinstance(value, WarehouseMap) else WarehouseMap(**value)
+
+
+def _charge_anchor_origin(
+    plan: SchedulePlan,
+    action: OptimizationAction,
+    context: dict[str, Any],
+) -> Position | None:
+    """Resolve the robot position immediately before the anchored task."""
+
+    task_id = str(action.task_id or "")
+    robot_id = str(action.robot_id or "")
+    assignment = next(
+        (
+            item
+            for item in plan.assignments
+            if item.task_id == task_id and item.robot_id == robot_id
+        ),
+        None,
+    )
+    if (
+        assignment is not None
+        and assignment.path is not None
+        and assignment.path.path
+    ):
+        return deepcopy(assignment.path.path[0].position)
+
+    tasks = _tasks_by_id(context)
+    ordered = sorted(
+        (item for item in plan.assignments if item.robot_id == robot_id),
+        key=lambda item: (
+            item.planned_start_time
+            if item.planned_start_time is not None
+            else 10**12,
+            item.task_id,
+        ),
+    )
+    ordered_ids = [item.task_id for item in ordered]
+    if task_id in ordered_ids:
+        index = ordered_ids.index(task_id)
+        if index > 0:
+            previous = tasks.get(ordered[index - 1].task_id)
+            if previous is not None:
+                return deepcopy(previous.delivery_location)
+
+    same_robot = [item for item in ordered if item.task_id != task_id]
+    anchor_start = (
+        int(assignment.planned_start_time)
+        if assignment is not None
+        and assignment.planned_start_time is not None
+        else None
+    )
+    previous_assignments = [
+        item
+        for item in same_robot
+        if item.planned_end_time is not None
+        and (
+            anchor_start is None
+            or int(item.planned_end_time) <= anchor_start
+        )
+    ]
+    if previous_assignments:
+        previous_task = tasks.get(previous_assignments[-1].task_id)
+        if previous_task is not None:
+            return deepcopy(previous_task.delivery_location)
+    robot = _robots_by_id(context).get(robot_id)
+    return deepcopy(robot.position) if robot is not None else None
 
 
 def _synchronize_plan_views(plan: SchedulePlan) -> None:
@@ -766,6 +908,7 @@ def _stable_action_proposal_id(action: OptimizationAction) -> str:
         "robot_id": action.robot_id,
         "from_robot_id": action.from_robot_id,
         "to_robot_id": action.to_robot_id,
+        "charger_id": action.charger_id,
         "charging_position": (
             action.charging_position.model_dump(mode="json")
             if action.charging_position is not None

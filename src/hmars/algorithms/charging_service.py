@@ -10,6 +10,9 @@ from statistics import mean
 from typing import Any
 
 from hmars.algorithms.battery_model import BatteryModel
+from hmars.algorithms.charger_selection import (
+    select_nearest_reachable_charger,
+)
 from hmars.algorithms.charging_scheduler import ChargingDecision, ChargingScheduler
 from hmars.algorithms.energy_risk import EnergyRiskAnalyzer
 from hmars.algorithms.opportunity_charging import OpportunityChargingAdvisor
@@ -71,7 +74,18 @@ class ChargingService:
                 if decision.robot_id not in scheduled_robot_ids
             ]
         all_decisions = charging_decisions + opportunity_decisions
-        self._apply_to_plan(updated, energy_analysis, all_decisions, state)
+        energy_action_candidate = _build_energy_action_candidate(
+            updated,
+            energy_analysis,
+            state,
+        )
+        self._apply_to_plan(
+            updated,
+            energy_analysis,
+            all_decisions,
+            state,
+            energy_action_candidate=energy_action_candidate,
+        )
         return updated
 
     def analyze_plans(self, plans: list[SchedulePlan], state: WarehouseState, tasks: list[Task]) -> list[SchedulePlan]:
@@ -125,6 +139,8 @@ class ChargingService:
         energy_analysis: dict[str, Any],
         decisions: list[ChargingDecision],
         state: WarehouseState,
+        *,
+        energy_action_candidate: dict[str, Any] | None,
     ) -> None:
         charge_now_count = sum(decision.action == "charge_now" for decision in decisions)
         queue_count = sum(decision.action == "queue_for_charging" for decision in decisions)
@@ -149,6 +165,15 @@ class ChargingService:
                 "charging_recommended_robot_ids": sorted({decision.robot_id for decision in decisions}),
                 "charging_decisions": [asdict(decision) for decision in decisions],
                 "energy_robot_details": energy_analysis["robot_energy_details"],
+                # This key is always present on newly analyzed plans.  ``None``
+                # is an explicit fail-closed result and prevents downstream
+                # Agents from guessing a charger from historical plan actions.
+                "energy_action_candidate": energy_action_candidate,
+                "energy_action_candidate_status": (
+                    "selected_registered_reachable_charger"
+                    if energy_action_candidate is not None
+                    else "no_eligible_registered_reachable_charger"
+                ),
             }
         )
         for detail in energy_analysis["high_risk_assignments"]:
@@ -160,6 +185,95 @@ class ChargingService:
             f"risk_score={energy_analysis['risk_score']:.2f}, charging_decisions={len(decisions)}, "
             f"charge_now={charge_now_count}, queue={queue_count}, opportunity={opportunity_count}."
         ).strip()
+
+
+def _build_energy_action_candidate(
+    plan: SchedulePlan,
+    energy_analysis: dict[str, Any],
+    state: WarehouseState,
+) -> dict[str, Any] | None:
+    """Bind one energy-risk task to its nearest physical reachable charger."""
+
+    assignments = {
+        assignment.task_id: assignment
+        for assignment in plan.assignments
+    }
+    severity = {
+        "infeasible": 0,
+        "critical": 1,
+        "low_battery": 2,
+        "warning": 3,
+    }
+    details = [
+        item
+        for item in energy_analysis.get("robot_energy_details", [])
+        if isinstance(item, dict)
+        and item.get("segment_type", "task_assignment")
+        == "task_assignment"
+        and int(item.get("applied_planned_charging_actions", 0) or 0)
+        == 0
+    ]
+    details.sort(
+        key=lambda item: (
+            severity.get(str(item.get("risk_level") or ""), 9),
+            float(
+                item["remaining_battery"]
+                if item.get("remaining_battery") is not None
+                else 101.0
+            ),
+            int(
+                item["sequence_index"]
+                if item.get("sequence_index") is not None
+                else 10**9
+            ),
+            str(item.get("task_id") or ""),
+        )
+    )
+    for detail in details:
+        risk_level = str(detail.get("risk_level") or "")
+        if risk_level not in severity and detail.get("feasible") is not False:
+            continue
+        task_id = str(detail.get("task_id") or "")
+        robot_id = str(detail.get("robot_id") or "")
+        assignment = assignments.get(task_id)
+        if (
+            assignment is None
+            or assignment.robot_id != robot_id
+            or assignment.path is None
+            or not assignment.path.path
+        ):
+            continue
+        origin = assignment.path.path[0].position
+        selected = select_nearest_reachable_charger(
+            origin,
+            state.chargers,
+            state.warehouse_map,
+        )
+        if selected is None:
+            continue
+        return {
+            "task_id": task_id,
+            "robot_id": robot_id,
+            "charger_id": selected.charger.charger_id,
+            "charging_position": selected.charger.position.model_dump(
+                mode="json"
+            ),
+            "charge_origin": origin.model_dump(mode="json"),
+            "static_path_distance": selected.path_distance,
+            "selection_policy": selected.policy,
+            "registered": True,
+            "available": True,
+            "reachable": True,
+            "target_battery": 90.0,
+            "risk_level": risk_level or "infeasible",
+            "remaining_battery": detail.get("remaining_battery"),
+            "battery_before": detail.get("battery_before"),
+            "sequence_index": detail.get("sequence_index"),
+            "evidence_source": (
+                "energy_robot_details+physical_charger_registry+static_astar"
+            ),
+        }
+    return None
 
 
 def save_charging_analysis_result(result: dict[str, Any], output_dir: str = "outputs/schedules") -> str:

@@ -160,22 +160,26 @@ class ChargingAction(HmarsBaseModel):
     battery_before: float
     battery_after: float
     charging_position: Position | None = None
+    # A concrete charger identity is optional for legacy artifacts.  New
+    # actions can bind execution to one physical charger when multiple
+    # resources share a logical charging location.
+    charger_id: str | None = Field(default=None, min_length=1)
     # New agent-authored charges bind to one exact task boundary.  ``None``
     # deliberately preserves legacy plans whose binding lived only in plan
     # metrics or was inferred from the declared time interval.
     anchor_task_id: str | None = Field(default=None, min_length=1)
     reason: str = ""
 
-    @field_validator("anchor_task_id")
+    @field_validator("charger_id", "anchor_task_id")
     @classmethod
-    def normalize_anchor_task_id(cls, value: str | None) -> str | None:
-        """Keep explicit anchors non-empty while preserving legacy ``None``."""
+    def normalize_optional_identity(cls, value: str | None) -> str | None:
+        """Keep explicit identities non-empty while preserving legacy ``None``."""
 
         if value is None:
             return None
         normalized = value.strip()
         if not normalized:
-            raise ValueError("anchor_task_id must contain non-whitespace text")
+            raise ValueError("optional identity must contain non-whitespace text")
         return normalized
 
 

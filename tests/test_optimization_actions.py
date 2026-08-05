@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from hmars.core.enums import RobotStatus
 from hmars.core.models import (
+    Charger,
     GlobalSchedulePlan,
     GlobalTaskRecord,
     Position,
@@ -64,6 +65,17 @@ def _context() -> dict:
         congestion_zones=[],
     )
     return {"robots": robots, "tasks": tasks, "warehouse_map": warehouse_map}
+
+
+def _strict_charging_context() -> dict:
+    context = _context()
+    context["chargers"] = [
+        Charger(
+            charger_id="charger-near",
+            position=Position(x=0, y=1),
+        )
+    ]
+    return context
 
 
 def _plan() -> GlobalSchedulePlan:
@@ -609,3 +621,144 @@ def test_invalid_llm_action_never_mutates_plan() -> None:
     assert result.changed is False
     assert result.accepted == ()
     assert result.rejected[0]["rejected_reason"] == "task_not_assigned"
+
+
+def test_strict_charge_contract_persists_physical_charger_id() -> None:
+    result = OptimizationActionExecutor().apply(
+        _plan(),
+        [
+            {
+                "agent": "ChargingResourceAgent",
+                "action_type": "INSERT_CHARGE",
+                "target_plan_id": "p1",
+                "task_id": "t1",
+                "robot_id": "r1",
+                "charger_id": "charger-near",
+                "charging_position": {"x": 0, "y": 1},
+                "target_battery": 95,
+                "reason": "Use the nearest registered reachable charger.",
+            }
+        ],
+        _strict_charging_context(),
+        validate_hard_constraints=False,
+    )
+
+    assert len(result.accepted) == 1
+    assert result.accepted[0]["validation_reason"] == (
+        "validated_registered_reachable_charger"
+    )
+    action = result.plan.robot_schedules[0].charging_actions[0]
+    assert action.charger_id == "charger-near"
+    assert action.anchor_task_id == "t1"
+
+
+def test_explicit_empty_charger_registry_fails_closed() -> None:
+    context = _context()
+    context["chargers"] = []
+    result = OptimizationActionExecutor().apply(
+        _plan(),
+        [
+            {
+                "agent": "ChargingResourceAgent",
+                "action_type": "INSERT_CHARGE",
+                "target_plan_id": "p1",
+                "task_id": "t1",
+                "robot_id": "r1",
+                "charger_id": "phantom",
+                "charging_position": {"x": 0, "y": 1},
+                "target_battery": 95,
+                "reason": "This resource does not exist.",
+            }
+        ],
+        context,
+        validate_hard_constraints=False,
+    )
+
+    assert result.accepted == ()
+    assert result.rejected[0]["rejected_reason"] == (
+        "charging_resource_registry_empty"
+    )
+
+
+def test_nearest_charger_uses_anchor_predecessor_not_initial_robot() -> None:
+    context = _context()
+    context["warehouse_map"].charging_zones = [
+        Position(x=0, y=1),
+        Position(x=4, y=0),
+    ]
+    context["chargers"] = [
+        Charger(
+            charger_id="near-initial",
+            position=Position(x=0, y=1),
+        ),
+        Charger(
+            charger_id="near-anchor",
+            position=Position(x=4, y=0),
+        ),
+    ]
+    result = OptimizationActionExecutor().apply(
+        _plan(),
+        [
+            {
+                "agent": "ChargingResourceAgent",
+                "action_type": "INSERT_CHARGE",
+                "target_plan_id": "p1",
+                "task_id": "t2",
+                "robot_id": "r1",
+                "charger_id": "near-anchor",
+                "charging_position": {"x": 4, "y": 0},
+                "target_battery": 95,
+                "reason": "Task t1 ends at (2,0), so this is nearest.",
+            }
+        ],
+        context,
+        validate_hard_constraints=False,
+    )
+
+    assert len(result.accepted) == 1
+    assert result.plan.robot_schedules[0].charging_actions[0].charger_id == (
+        "near-anchor"
+    )
+
+
+def test_registered_but_unreachable_charger_is_rejected_before_mapf() -> None:
+    context = _context()
+    context["warehouse_map"] = WarehouseMap(
+        width=5,
+        height=3,
+        obstacles=[Position(x=1, y=y) for y in range(3)],
+        narrow_aisles=[],
+        workstations=[],
+        delivery_points=[Position(x=2, y=0)],
+        charging_zones=[Position(x=2, y=0)],
+        congestion_zones=[],
+    )
+    context["chargers"] = [
+        Charger(
+            charger_id="isolated",
+            position=Position(x=2, y=0),
+        )
+    ]
+    result = OptimizationActionExecutor().apply(
+        _plan(),
+        [
+            {
+                "agent": "ChargingResourceAgent",
+                "action_type": "INSERT_CHARGE",
+                "target_plan_id": "p1",
+                "task_id": "t1",
+                "robot_id": "r1",
+                "charger_id": "isolated",
+                "charging_position": {"x": 2, "y": 0},
+                "target_battery": 95,
+                "reason": "The wall makes this charger unreachable.",
+            }
+        ],
+        context,
+        validate_hard_constraints=False,
+    )
+
+    assert result.accepted == ()
+    assert result.rejected[0]["rejected_reason"] == (
+        "no_reachable_available_charger"
+    )

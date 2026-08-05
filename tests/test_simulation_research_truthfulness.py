@@ -338,6 +338,97 @@ def test_planned_charging_occupies_capacity_increases_battery_and_records_episod
     assert not next(iter(store.charger_state.values()))["occupants"]
 
 
+def test_declared_physical_charger_is_used_at_shared_location() -> None:
+    action = ChargingAction(
+        planned_start_time=0,
+        planned_end_time=2,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+        charger_id="c2",
+    )
+    plan = GlobalSchedulePlan(
+        plan_id="physical-charge",
+        strategy_name="s",
+        assignments=[],
+        robot_schedules=[
+            RobotTaskSequence(robot_id="r1", charging_actions=[action])
+        ],
+    )
+    state = _state()
+    state.chargers.append(
+        Charger(
+            charger_id="c2",
+            position=Position(x=0, y=0),
+            charging_rate=10,
+        )
+    )
+    state.robots[0].battery = 20
+    store = RuntimeStateStore(
+        RuntimeStateBuilder().build_robot_states(state, plan),
+        [],
+        active_plan=plan,
+        warehouse_state=state,
+    )
+    engine = ExecutionEngine()
+
+    engine.step(0, plan, store)
+
+    robot = store.get_robot("r1")
+    outcome = next(iter(robot.metadata["charging_action_outcomes"].values()))
+    assert outcome["status"] == "executed"
+    assert outcome["charger_id"] == "c2"
+    assert store.charger_state["c2"]["occupants"] == {"r1"}
+    assert store.charger_state["c1"]["occupants"] == set()
+
+
+def test_declared_charger_at_other_position_does_not_fall_back() -> None:
+    action = ChargingAction(
+        planned_start_time=0,
+        planned_end_time=1,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+        charger_id="c2",
+    )
+    plan = GlobalSchedulePlan(
+        plan_id="missing-physical-charge",
+        strategy_name="s",
+        assignments=[],
+        robot_schedules=[
+            RobotTaskSequence(robot_id="r1", charging_actions=[action])
+        ],
+    )
+    state = _state()
+    state.chargers.append(
+        Charger(
+            charger_id="c2",
+            position=Position(x=1, y=0),
+            charging_rate=10,
+        )
+    )
+    state.robots[0].battery = 20
+    store = RuntimeStateStore(
+        RuntimeStateBuilder().build_robot_states(state, plan),
+        [],
+        active_plan=plan,
+        warehouse_state=state,
+    )
+    engine = ExecutionEngine()
+
+    engine.step(0, plan, store)
+    engine.step(1, plan, store)
+
+    robot = store.get_robot("r1")
+    outcome = next(iter(robot.metadata["charging_action_outcomes"].values()))
+    assert outcome["status"] == "unserved"
+    assert outcome["reason"] == "declared_charger_unavailable"
+    assert outcome["declared_charger_id"] == "c2"
+    assert robot.battery == 20
+    assert store.charger_state["c1"]["occupants"] == set()
+    assert store.charger_state["c2"]["occupants"] == set()
+
+
 def test_infeasible_paper_charging_is_reported_as_unserved_not_applied() -> None:
     action = ChargingAction(
         planned_start_time=0,

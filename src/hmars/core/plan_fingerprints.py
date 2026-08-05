@@ -72,6 +72,12 @@ def build_schedule_fingerprint(
                     action.get("charging_position")
                 ),
                 **(
+                    {"charger_id": action.get("charger_id").strip()}
+                    if isinstance(action.get("charger_id"), str)
+                    and action.get("charger_id").strip()
+                    else {}
+                ),
+                **(
                     {"anchor_task_id": action.get("anchor_task_id").strip()}
                     if isinstance(action.get("anchor_task_id"), str)
                     and action.get("anchor_task_id").strip()
@@ -300,6 +306,15 @@ def _valid_plan_payload(payload: Mapping[str, Any]) -> bool:
             return False
         if any(
             not _optional_position_valid(action.get("charging_position"))
+            for action in charging_actions
+        ):
+            return False
+        if any(
+            action.get("charger_id") is not None
+            and (
+                not isinstance(action.get("charger_id"), str)
+                or not action.get("charger_id").strip()
+            )
             for action in charging_actions
         ):
             return False

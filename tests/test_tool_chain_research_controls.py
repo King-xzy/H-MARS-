@@ -455,3 +455,142 @@ def test_regeneration_applies_structural_action_before_mapf_and_invalidates_mrta
     assert report["changed_plan_ids"] == ["p1"]
     assert report["hard_validation_deferred"] is True
     assert OptimizationScope.from_profile(profile) is OptimizationScope.MRTA
+
+
+def _insert_charge_structural_fixture() -> tuple[dict, dict, dict]:
+    allocation = {
+        "plans": [
+            {
+                "plan_id": "p-charge",
+                "strategy_name": "test",
+                "plan_scope": "global",
+                "assignments": [
+                    {
+                        "task_id": "t-charge",
+                        "order_id": "o-charge",
+                        "robot_id": "r-charge",
+                    }
+                ],
+                "task_records": [
+                    {
+                        "task_id": "t-charge",
+                        "order_id": "o-charge",
+                        "wave_id": "w-charge",
+                        "pickup": {"x": 1, "y": 0},
+                        "delivery": {"x": 2, "y": 0},
+                        "deadline": 30,
+                        "assigned_robot": "r-charge",
+                    }
+                ],
+                "robot_schedules": [
+                    {"robot_id": "r-charge", "task_sequence": ["t-charge"]}
+                ],
+            }
+        ]
+    }
+    state = {
+        "robots": [
+            {
+                "robot_id": "r-charge",
+                "position": {"x": 0, "y": 0},
+                "battery": 80,
+                "max_payload": 10,
+                "status": "idle",
+            }
+        ],
+        "chargers": [
+            {
+                "charger_id": "charger-near",
+                "position": {"x": 0, "y": 1},
+                "charging_rate": 2,
+                "status": "available",
+            }
+        ],
+        "warehouse_map": {
+            "width": 5,
+            "height": 5,
+            "obstacles": [],
+            "narrow_aisles": [],
+            "workstations": [],
+            "delivery_points": [{"x": 2, "y": 0}],
+            "charging_zones": [{"x": 0, "y": 1}],
+            "congestion_zones": [],
+        },
+    }
+    wes = {
+        "tasks": [
+            {
+                "task_id": "t-charge",
+                "order_id": "o-charge",
+                "pickup_location": {"x": 1, "y": 0},
+                "delivery_location": {"x": 2, "y": 0},
+                "required_payload": 1,
+                "priority": 5,
+                "deadline": 30,
+            }
+        ]
+    }
+    return allocation, state, wes
+
+
+def test_structural_insert_charge_uses_strict_physical_registry() -> None:
+    allocation, state, wes = _insert_charge_structural_fixture()
+    action = {
+        "agent": "ChargingResourceAgent",
+        "action_type": "INSERT_CHARGE",
+        "target_plan_id": "p-charge",
+        "task_id": "t-charge",
+        "robot_id": "r-charge",
+        "charger_id": "charger-near",
+        "charging_position": {"x": 0, "y": 1},
+        "target_battery": 90,
+        "reason": "Use the nearest registered reachable physical charger.",
+    }
+
+    updated, report = _apply_structural_actions(
+        allocation,
+        [action],
+        state,
+        wes,
+        {"low_battery_threshold": 30},
+    )
+
+    assert report["accepted_action_count"] == 1
+    assert report["rejected_action_count"] == 0
+    assert report["changed_plan_ids"] == ["p-charge"]
+    charge = updated["plans"][0]["robot_schedules"][0]["charging_actions"][0]
+    assert charge["charger_id"] == "charger-near"
+    assert charge["charging_position"] == {"x": 0, "y": 1}
+    assert charge["anchor_task_id"] == "t-charge"
+
+
+def test_structural_insert_charge_does_not_fall_back_to_map_zone_without_registry() -> None:
+    allocation, state, wes = _insert_charge_structural_fixture()
+    state["chargers"] = []
+    action = {
+        "agent": "ChargingResourceAgent",
+        "action_type": "INSERT_CHARGE",
+        "target_plan_id": "p-charge",
+        "task_id": "t-charge",
+        "robot_id": "r-charge",
+        "charger_id": "charger-near",
+        "charging_position": {"x": 0, "y": 1},
+        "target_battery": 90,
+        "reason": "A map marker alone is not a physical charging resource.",
+    }
+
+    updated, report = _apply_structural_actions(
+        allocation,
+        [action],
+        state,
+        wes,
+        {"low_battery_threshold": 30},
+    )
+
+    assert report["accepted_action_count"] == 0
+    assert report["rejected_action_count"] == 1
+    assert report["changed_plan_ids"] == []
+    assert report["rejected"][0]["rejected_reason"] == (
+        "charging_resource_registry_empty"
+    )
+    assert updated["plans"][0]["robot_schedules"][0]["charging_actions"] == []

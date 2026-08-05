@@ -821,9 +821,14 @@ class HardConstraintValidator:
     ) -> None:
         """Require every declared charge to occur on a physical charger."""
 
+        physical_chargers = tuple(chargers)
+        chargers_by_id = {
+            str(charger.charger_id): charger
+            for charger in physical_chargers
+        }
         charger_positions = {
             (int(charger.position.x), int(charger.position.y))
-            for charger in chargers
+            for charger in physical_chargers
         }
         path_positions: dict[str, dict[int, set[tuple[int, int]]]] = (
             defaultdict(lambda: defaultdict(set))
@@ -864,6 +869,60 @@ class HardConstraintValidator:
                         int(action.charging_position.x),
                         int(action.charging_position.y),
                     )
+                if action.charger_id is not None:
+                    charger_id = str(action.charger_id)
+                    physical_charger = chargers_by_id.get(charger_id)
+                    if physical_charger is None:
+                        violations.append(
+                            HardViolation(
+                                code="charging_resource_id_missing",
+                                robot_ids=(schedule.robot_id,),
+                                message=(
+                                    "Charging action references a charger ID "
+                                    "that is absent from the authoritative "
+                                    "physical resource registry."
+                                ),
+                                evidence={
+                                    "charger_id": charger_id,
+                                    "registered_charger_ids": sorted(
+                                        chargers_by_id
+                                    ),
+                                },
+                            )
+                        )
+                    else:
+                        physical_location = (
+                            int(physical_charger.position.x),
+                            int(physical_charger.position.y),
+                        )
+                        if location != physical_location:
+                            violations.append(
+                                HardViolation(
+                                    code=(
+                                        "charging_resource_identity_mismatch"
+                                    ),
+                                    robot_ids=(schedule.robot_id,),
+                                    message=(
+                                        "Charging action position does not "
+                                        "match its declared physical charger."
+                                    ),
+                                    evidence={
+                                        "charger_id": charger_id,
+                                        "charging_position": (
+                                            {
+                                                "x": location[0],
+                                                "y": location[1],
+                                            }
+                                            if location is not None
+                                            else None
+                                        ),
+                                        "physical_charger_position": {
+                                            "x": physical_location[0],
+                                            "y": physical_location[1],
+                                        },
+                                    },
+                                )
+                            )
                 if location not in charger_positions:
                     violations.append(
                         HardViolation(
@@ -874,6 +933,7 @@ class HardConstraintValidator:
                                 "authoritative physical charger."
                             ),
                             evidence={
+                                "charger_id": action.charger_id,
                                 "charging_position": (
                                     {"x": location[0], "y": location[1]}
                                     if location is not None

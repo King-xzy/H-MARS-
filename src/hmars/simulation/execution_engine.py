@@ -640,14 +640,37 @@ class ExecutionEngine:
                 )
                 continue
             resources = runtime_store.charging_resources_at(location, time_step)
+            declared_charger_id = action.charger_id
+            if declared_charger_id is not None:
+                # A modern action names one physical resource.  Match its
+                # typed identifier exactly: a missing, blocked, or misplaced
+                # declaration must never fall back to another charger that
+                # happens to share the same position.
+                resources = [
+                    resource
+                    for resource in resources
+                    if resource.get("charger_id") == declared_charger_id
+                ]
             occupied_charger_id = None
             for resource in sorted(resources, key=lambda item: str(item.get("charger_id"))):
-                charger_id = str(resource.get("charger_id"))
+                charger_id = (
+                    declared_charger_id
+                    if declared_charger_id is not None
+                    else str(resource.get("charger_id"))
+                )
                 if runtime_store.occupy_charger(charger_id, robot_id):
                     occupied_charger_id = charger_id
                     break
             if occupied_charger_id is None:
-                outcome.update(status="pending", reason="charging_capacity_unavailable")
+                outcome.update(
+                    status="pending",
+                    reason=(
+                        "declared_charger_unavailable"
+                        if declared_charger_id is not None
+                        else "charging_capacity_unavailable"
+                    ),
+                    declared_charger_id=declared_charger_id,
+                )
                 continue
 
             first_step = outcome.get("status") != "executed"
@@ -859,10 +882,13 @@ def _charging_action_id(
     """Return a plan-version-independent identity for one physical action."""
 
     position = action.charging_position
-    return (
+    legacy_identity = (
         f"charge:{robot_id}:"
         f"{int(action.planned_start_time)}-{int(action.planned_end_time)}:"
         f"{int(position.x) if position is not None else 'na'},"
         f"{int(position.y) if position is not None else 'na'}:"
         f"{float(action.battery_before):.4f}-{float(action.battery_after):.4f}"
     )
+    if action.charger_id is None:
+        return legacy_identity
+    return f"{legacy_identity}:charger={action.charger_id}"

@@ -27,8 +27,14 @@ from hmars.core.models import (
     WarehouseMap,
     WarehouseState,
 )
-from hmars.simulation.execution_engine import ExecutionEngine
-from hmars.simulation.replan_service import _merge_local_plan
+from hmars.simulation.execution_engine import (
+    ExecutionEngine,
+    _charging_action_id,
+)
+from hmars.simulation.replan_service import (
+    _merge_charging_actions,
+    _merge_local_plan,
+)
 from hmars.simulation.runtime_conflicts import RuntimeConflictAnalyzer
 from hmars.simulation.runtime_reservations import (
     MergedPlanSafetyValidator,
@@ -583,6 +589,54 @@ def test_same_physical_charge_has_one_identity_across_plan_versions() -> None:
     assert outcome["completion_delta"] == 0.0
 
 
+def test_charge_identity_is_legacy_stable_and_physical_charger_specific() -> None:
+    legacy = ChargingAction(
+        planned_start_time=0,
+        planned_end_time=3,
+        battery_before=10,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+    )
+    expected_legacy_id = "charge:r1:0-3:0,0:10.0000-40.0000"
+
+    assert _charging_action_id("r1", legacy) == expected_legacy_id
+    assert (
+        _charging_action_id(
+            "r1",
+            legacy.model_copy(update={"charger_id": None}),
+        )
+        == expected_legacy_id
+    )
+    assert _charging_action_id(
+        "r1",
+        legacy.model_copy(update={"charger_id": "c1"}),
+    ) == f"{expected_legacy_id}:charger=c1"
+
+
+def test_runtime_charge_merge_keeps_distinct_physical_chargers() -> None:
+    def charge(charger_id: str) -> ChargingAction:
+        return ChargingAction(
+            planned_start_time=10,
+            planned_end_time=12,
+            battery_before=20,
+            battery_after=40,
+            charging_position=Position(x=0, y=0),
+            charger_id=charger_id,
+        )
+
+    merged = _merge_charging_actions(
+        "r1",
+        RobotTaskSequence(robot_id="r1", charging_actions=[charge("c1")]),
+        RobotTaskSequence(robot_id="r1", charging_actions=[charge("c2")]),
+        None,
+        set(),
+        0,
+        True,
+    )
+
+    assert [action.charger_id for action in merged] == ["c1", "c2"]
+
+
 def test_merged_energy_validation_does_not_replay_current_tick_charge() -> None:
     samples = [(1, 0, 0)] + [
         (time_step + 1, time_step, 0) for time_step in range(1, 51)
@@ -688,6 +742,110 @@ def test_hard_validator_requires_a_physical_charger_for_charging_action() -> Non
 
     assert result.feasible is False
     assert "charging_resource_missing" in _codes(result)
+
+
+def test_hard_validator_binds_explicit_charger_id_to_physical_position() -> None:
+    robot = _planning_robot("r1")
+    task = _planning_task("task", 0, 1)
+    action = ChargingAction(
+        planned_start_time=0,
+        planned_end_time=1,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+        charger_id="missing-id",
+    )
+    plan = SchedulePlan(
+        plan_id="explicit-charger-identity",
+        strategy_name="test",
+        assignments=[_assignment("task", "r1", [(0, 0, 0), (1, 1, 0)])],
+        robot_schedules=[
+            RobotTaskSequence(robot_id="r1", charging_actions=[action])
+        ],
+    )
+    map_with_both_chargers = _map(
+        charging_zones=[Position(x=0, y=0), Position(x=2, y=0)]
+    )
+
+    missing_id = HardConstraintValidator().validate(
+        plan,
+        _hard_context(
+            tasks=[task],
+            robots=[robot],
+            warehouse_map=map_with_both_chargers,
+            chargers=[
+                Charger(
+                    charger_id="c-at-zero",
+                    position=Position(x=0, y=0),
+                )
+            ],
+        ),
+    )
+    wrong_position = HardConstraintValidator().validate(
+        plan.model_copy(
+            update={
+                "robot_schedules": [
+                    RobotTaskSequence(
+                        robot_id="r1",
+                        charging_actions=[
+                            action.model_copy(update={"charger_id": "c-at-two"})
+                        ],
+                    )
+                ]
+            }
+        ),
+        _hard_context(
+            tasks=[task],
+            robots=[robot],
+            warehouse_map=map_with_both_chargers,
+            chargers=[
+                Charger(charger_id="c-at-zero", position=Position(x=0, y=0)),
+                Charger(charger_id="c-at-two", position=Position(x=2, y=0)),
+            ],
+        ),
+    )
+
+    assert "charging_resource_id_missing" in _codes(missing_id)
+    assert "charging_resource_identity_mismatch" in _codes(wrong_position)
+
+
+def test_hard_validator_keeps_legacy_position_bound_charging_compatible() -> None:
+    robot = _planning_robot("r1")
+    task = _planning_task("task", 0, 1)
+    charger_position = Position(x=0, y=0)
+    plan = SchedulePlan(
+        plan_id="legacy-position-bound-charge",
+        strategy_name="test",
+        assignments=[_assignment("task", "r1", [(0, 0, 0), (1, 1, 0)])],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                charging_actions=[
+                    ChargingAction(
+                        planned_start_time=0,
+                        planned_end_time=1,
+                        battery_before=20,
+                        battery_after=40,
+                        charging_position=charger_position,
+                    )
+                ],
+            )
+        ],
+    )
+
+    result = HardConstraintValidator().validate(
+        plan,
+        _hard_context(
+            tasks=[task],
+            robots=[robot],
+            warehouse_map=_map(charging_zones=[charger_position]),
+            chargers=[Charger(charger_id="c1", position=charger_position)],
+        ),
+    )
+
+    assert "charging_resource_id_missing" not in _codes(result)
+    assert "charging_resource_identity_mismatch" not in _codes(result)
+    assert "charging_resource_missing" not in _codes(result)
 
 
 def test_hard_validator_rejects_charge_when_route_is_not_at_charger() -> None:

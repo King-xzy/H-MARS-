@@ -496,6 +496,7 @@ def default_guidance(
                     "target_plan_id": selected,
                     "task_id": action_evidence.get("task_id"),
                     "robot_id": action_evidence.get("robot_id"),
+                    "charger_id": action_evidence.get("charger_id"),
                     "charging_position": action_evidence.get("charging_position"),
                     "target_battery": action_evidence.get("target_battery", 90.0),
                     "reason": (
@@ -671,6 +672,37 @@ def _energy_action_candidate(
         for item in plan.get("assignments", [])
         if isinstance(item, dict) and item.get("task_id") and item.get("robot_id")
     }
+    # ChargingService writes this key for every newly analyzed plan.  Its
+    # explicit ``None`` value is a fail-closed result: downstream Agents must
+    # not recover a station by inspecting unrelated historical charge actions.
+    if "energy_action_candidate" in metrics:
+        candidate = metrics.get("energy_action_candidate")
+        if not isinstance(candidate, dict):
+            return None
+        task_id = str(candidate.get("task_id") or "")
+        robot_id = str(candidate.get("robot_id") or "")
+        charger_id = str(candidate.get("charger_id") or "").strip()
+        position = candidate.get("charging_position")
+        distance = candidate.get("static_path_distance")
+        if (
+            not task_id
+            or not robot_id
+            or assignments.get(task_id) != robot_id
+            or not charger_id
+            or not isinstance(position, dict)
+            or not {"x", "y"}.issubset(position)
+            or isinstance(distance, bool)
+            or not isinstance(distance, int)
+            or distance < 0
+            or candidate.get("registered") is not True
+            or candidate.get("available") is not True
+            or candidate.get("reachable") is not True
+        ):
+            return None
+        return deepcopy(candidate)
+
+    # Compatibility path for historical plans that predate the canonical
+    # resource-bound evidence.  Production plans never enter this branch.
     schedules = [
         item for item in plan.get("robot_schedules", []) if isinstance(item, dict)
     ]

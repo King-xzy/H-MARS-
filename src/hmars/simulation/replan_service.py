@@ -1568,5 +1568,8 @@ def _charging_action_key(action) -> tuple[object, ...]:
         int(position.y) if position is not None else None,
         round(float(action.battery_before), 4),
         round(float(action.battery_after), 4),
+        str(action.charger_id).strip()
+        if action.charger_id is not None
+        else None,
         str(action.anchor_task_id or "").strip() or None,
     )

@@ -460,7 +460,15 @@ def test_insert_charge_is_rebuilt_from_source_opinion_judge_candidate_evidence()
                             "energy_action_candidate": {
                                 "task_id": "judge-task",
                                 "robot_id": "robot-judge",
+                                "charger_id": "charger-judge",
                                 "charging_position": {"x": 8, "y": 3},
+                                "static_path_distance": 7,
+                                "selection_policy": (
+                                    "nearest_registered_available_reachable_astar"
+                                ),
+                                "registered": True,
+                                "available": True,
+                                "reachable": True,
                                 "target_battery": 88.0,
                                 "risk_level": "low_battery",
                             },
@@ -497,6 +505,7 @@ def test_insert_charge_is_rebuilt_from_source_opinion_judge_candidate_evidence()
     assert action["target_plan_id"] == "judge-plan"
     assert action["task_id"] == "judge-task"
     assert action["robot_id"] == "robot-judge"
+    assert action["charger_id"] == "charger-judge"
     assert action["charging_position"] == {"x": 8, "y": 3}
     assert action["source_target_plan_id"] == "auction"
     assert action["execution_target_plan_id"] == "judge-plan"
@@ -504,11 +513,89 @@ def test_insert_charge_is_rebuilt_from_source_opinion_judge_candidate_evidence()
         "judge_candidate_evaluation.energy_action_candidate"
     )
     assert action["binding_status"] == "reconstructed"
+    assert action["evidence"]["energy_action_candidate"]["charger_id"] == (
+        "charger-judge"
+    )
     registry = debate["compromise_proposal_registry"][0]
     assert registry["source_target_plan_id"] == "auction"
     assert registry["execution_target_plan_id"] == "judge-plan"
     assert registry["binding_status"] == "reconstructed"
     assert action["evidence"]["proposal_id"] == registry["proposal_id"]
+
+
+def test_insert_charge_binding_fails_closed_when_modern_evidence_has_no_charger_id() -> None:
+    debate = {
+        "compromise_directives": [],
+        "compromise_actions": [
+            {
+                "agent": "ChargingResourceAgent",
+                "action_type": "INSERT_CHARGE",
+                "target_plan_id": "auction",
+                "task_id": "auction-task",
+                "robot_id": "robot-auction",
+                "charging_position": {"x": 2, "y": 1},
+                "target_battery": 90.0,
+                "reason": "Source-candidate energy risk.",
+                "evidence": {
+                    "selected_plan_id": "auction",
+                    "debate_provenance": {
+                        "source_agent_name": "ChargingResourceAgent",
+                        "source_opinion_id": "charge-opinion",
+                    },
+                },
+            }
+        ],
+        "compromise_rejections": [],
+    }
+    opinions = [
+        {
+            "opinion_id": "charge-opinion",
+            "agent_name": "ChargingResourceAgent",
+            "metadata": {
+                "selected_plan_id": "auction",
+                "candidate_evaluations": [
+                    {
+                        "plan_id": "judge-plan",
+                        "evidence": {
+                            "energy_action_candidate": {
+                                "task_id": "judge-task",
+                                "robot_id": "robot-judge",
+                                "charging_position": {"x": 8, "y": 3},
+                                "static_path_distance": 7,
+                                "selection_policy": (
+                                    "nearest_registered_available_reachable_astar"
+                                ),
+                                "registered": True,
+                                "available": True,
+                                "reachable": True,
+                            }
+                        },
+                    }
+                ],
+            },
+        }
+    ]
+
+    _reconcile_compromise_execution_targets(
+        debate,
+        judge_selected_candidate_id="judge-plan",
+        opinions=opinions,
+        candidate_plans=[
+            {
+                "plan_id": "judge-plan",
+                "assignments": [
+                    {"task_id": "judge-task", "robot_id": "robot-judge"}
+                ],
+            }
+        ],
+    )
+
+    assert debate["compromise_actions"] == []
+    assert debate["binding_status"] == "no_executable_compromise_after_binding"
+    rejection = debate["compromise_rejections"][0]
+    assert rejection["reason"] == "judge_candidate_charger_id_missing"
+    assert rejection["source_target_plan_id"] == "auction"
+    assert rejection["execution_target_plan_id"] == "judge-plan"
 
 
 def test_insert_charge_binding_fails_closed_without_judge_candidate_evidence() -> None:

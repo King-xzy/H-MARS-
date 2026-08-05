@@ -1720,6 +1720,21 @@ def _rebuild_insert_charge_for_candidate(
         and {"x", "y"}.issubset(charging_position)
     ):
         return None, "judge_candidate_charging_position_missing"
+    charger_id = str(action_candidate.get("charger_id") or "").strip()
+    # Newly scored candidates carry a physical resource identity.  Historical
+    # candidate evidence remains readable, but cannot be upgraded silently by
+    # inventing an ID during Judge rebinding.
+    modern_resource_evidence = any(
+        key in action_candidate
+        for key in (
+            "charger_id",
+            "selection_policy",
+            "registered",
+            "reachable",
+        )
+    )
+    if modern_resource_evidence and not charger_id:
+        return None, "judge_candidate_charger_id_missing"
 
     rebuilt = deepcopy(proposal)
     rebuilt.update(
@@ -1727,6 +1742,7 @@ def _rebuild_insert_charge_for_candidate(
             "target_plan_id": execution_target_plan_id,
             "task_id": task_id,
             "robot_id": robot_id,
+            "charger_id": charger_id or None,
             "charging_position": deepcopy(charging_position),
             "target_battery": action_candidate.get("target_battery", 90.0),
         }
