@@ -10,7 +10,7 @@ from hmars.algorithms.mapf_prioritized import PrioritizedMAPFPlanner
 from hmars.algorithms.reservation_table import ReservationTable
 from hmars.algorithms.time_expanded_astar import TimeExpandedAStarPlanner
 from hmars.core.exceptions import PathPlanningError
-from hmars.core.models import Conflict, Position, Robot, RobotPath, ScheduleAssignment, SchedulePlan, Task, WarehouseMap
+from hmars.core.models import Charger, Conflict, Position, Robot, RobotPath, ScheduleAssignment, SchedulePlan, Task, WarehouseMap
 from hmars.utils.geometry import position_to_tuple
 
 
@@ -28,12 +28,28 @@ class _CBSNode:
 class CBSPlanner:
     """Run a bounded CBS search with prioritized MAPF fallback."""
 
-    def __init__(self, warehouse_map: WarehouseMap, max_iterations: int = 100, max_time: int = 200):
+    def __init__(
+        self,
+        warehouse_map: WarehouseMap,
+        max_iterations: int = 100,
+        max_time: int = 200,
+        allow_wait: bool = True,
+        movement_energy_rate_per_edge: float = 0.2,
+        terminal_dwell_steps: int = 2,
+        chargers: list[Charger] | None = None,
+    ):
         """Create a CBS planner."""
 
         self.warehouse_map = warehouse_map
         self.max_iterations = max_iterations
         self.max_time = max_time
+        self.allow_wait = allow_wait
+        self.movement_energy_rate_per_edge = max(
+            0.0,
+            float(movement_energy_rate_per_edge),
+        )
+        self.terminal_dwell_steps = max(0, int(terminal_dwell_steps))
+        self.chargers = chargers
 
     def plan_for_assignments(
         self,
@@ -42,6 +58,15 @@ class CBSPlanner:
         tasks: list[Task],
     ) -> SchedulePlan:
         """Plan paths with a basic CBS constraint tree."""
+
+        if _has_charging_actions(plan):
+            return self._fallback(
+                plan,
+                robots,
+                tasks,
+                0,
+                "CBS native planner does not model charging actions",
+            )
 
         robots_by_id = {robot.robot_id: robot for robot in robots}
         tasks_by_id = {task.task_id: task for task in tasks}
@@ -116,7 +141,7 @@ class CBSPlanner:
                         self.warehouse_map,
                         reservation_table=child_constraints,
                         max_time=self.max_time,
-                        allow_wait=True,
+                        allow_wait=self.allow_wait,
                     ).plan_task_path(robot, task, start_time=0)
                 except PathPlanningError:
                     continue
@@ -152,7 +177,7 @@ class CBSPlanner:
                     self.warehouse_map,
                     reservation_table=constraints,
                     max_time=self.max_time,
-                    allow_wait=True,
+                    allow_wait=self.allow_wait,
                 ).plan_task_path(robot, task, start_time=0)
             except PathPlanningError:
                 continue
@@ -193,7 +218,16 @@ class CBSPlanner:
         return planned_plan
 
     def _fallback(self, plan: SchedulePlan, robots: list[Robot], tasks: list[Task], iterations: int, reason: str) -> SchedulePlan:
-        fallback = PrioritizedMAPFPlanner(self.warehouse_map, max_time=self.max_time).plan_for_assignments(plan, robots, tasks)
+        fallback = PrioritizedMAPFPlanner(
+            self.warehouse_map,
+            max_time=self.max_time,
+            allow_wait=self.allow_wait,
+            movement_energy_rate_per_edge=(
+                self.movement_energy_rate_per_edge
+            ),
+            terminal_dwell_steps=self.terminal_dwell_steps,
+            chargers=self.chargers,
+        ).plan_for_assignments(plan, robots, tasks)
         fallback.metrics.update(
             {
                 "planner_name": "cbs",
@@ -212,6 +246,13 @@ class CBSPlanner:
         fallback.violations.append(f"cbs_fallback:{reason}")
         fallback.explanation = f"{fallback.explanation} CBS fallback used: {reason}."
         return fallback
+
+
+def _has_charging_actions(plan: SchedulePlan) -> bool:
+    return any(
+        schedule.charging_actions
+        for schedule in plan.robot_schedules
+    )
 
 
 def detect_first_conflict(

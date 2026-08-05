@@ -762,6 +762,7 @@ class ReplanService:
                 self.config.movement_energy_rate_per_edge
             ),
             terminal_dwell_steps=self.config.terminal_dwell_steps,
+            chargers=updated_state.chargers,
         ).plan_for_assignments(local_plan, updated_state.robots, runtime_tasks)
         merged = _merge_local_plan(
             current_plan,

@@ -10,7 +10,7 @@ from hmars.algorithms.path_planning_service import (
     PathPlanningService,
     save_path_planning_result,
 )
-from hmars.core.models import Robot, SchedulePlan, Task, WarehouseMap
+from hmars.core.models import Charger, Robot, SchedulePlan, Task, WarehouseMap
 from hmars.mcp_tools.base_tool import BaseTool
 
 
@@ -20,7 +20,14 @@ class PathPlannerTool(BaseTool):
     name = "path_planner_tool"
     description = "Run path planning for candidate SchedulePlans."
     tags = ["path", "mapf"]
-    input_schema = {"type": "object", "properties": {"plans": {"type": "array"}, "planner_name": {"type": "string"}}}
+    input_schema = {
+        "type": "object",
+        "properties": {
+            "plans": {"type": "array"},
+            "planner_name": {"type": "string"},
+            "chargers": {"type": "array"},
+        },
+    }
     output_schema = {"type": "object", "properties": {"path_planned_plans": {"type": "array"}}}
 
     def _run(self, payload: dict[str, Any], context: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -28,6 +35,12 @@ class PathPlannerTool(BaseTool):
         robots = [Robot(**item) for item in payload.get("robots", [])]
         tasks = [Task(**item) for item in payload.get("tasks", [])]
         warehouse_map = WarehouseMap(**payload["warehouse_map"])
+        raw_chargers = payload.get("chargers")
+        chargers = (
+            None
+            if raw_chargers is None
+            else [Charger(**item) for item in raw_chargers]
+        )
         config = PathPlanningConfig(
             planner_name=str(payload.get("planner_name", "prioritized_mapf")),
             max_time=max(1, int(payload.get("max_time", 200))),
@@ -60,7 +73,13 @@ class PathPlannerTool(BaseTool):
                         )
                 plan.metrics["mapf_priority_override_applied"] = True
             path_plans.append(
-                service.plan_paths(plan, robots, plan_tasks, warehouse_map)
+                service.plan_paths(
+                    plan,
+                    robots,
+                    plan_tasks,
+                    warehouse_map,
+                    chargers=chargers,
+                )
             )
         summary = service.summarize_path_plans(path_plans)
         result = {

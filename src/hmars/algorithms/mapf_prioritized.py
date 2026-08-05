@@ -4,10 +4,16 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from hmars.algorithms.charging_physics import (
+    PHYSICAL_CHARGING_POLICY,
+    required_charging_steps,
+)
 from hmars.algorithms.reservation_table import ReservationTable
 from hmars.algorithms.time_expanded_astar import TimeExpandedAStarPlanner
+from hmars.core.enums import ChargerStatus
 from hmars.core.exceptions import PathPlanningError
 from hmars.core.models import (
+    Charger,
     ChargingAction,
     PathStep,
     Position,
@@ -21,7 +27,7 @@ from hmars.core.models import (
     WarehouseMap,
 )
 from hmars.core.plan_fingerprints import stamp_plan_fingerprints
-from hmars.core.resource_capacity import resource_capacity_map
+from hmars.core.resource_capacity import capacity_for, resource_capacity_map
 
 
 class PrioritizedMAPFPlanner:
@@ -37,6 +43,7 @@ class PrioritizedMAPFPlanner:
         start_time_floor: int = 0,
         movement_energy_rate_per_edge: float = 0.2,
         terminal_dwell_steps: int = 2,
+        chargers: list[Charger] | None = None,
     ):
         """Create a prioritized MAPF planner."""
 
@@ -51,6 +58,15 @@ class PrioritizedMAPFPlanner:
             float(movement_energy_rate_per_edge),
         )
         self.terminal_dwell_steps = max(0, int(terminal_dwell_steps))
+        # ``None`` preserves legacy callers whose charging intervals were
+        # already declared.  An explicit list, including an empty list, is an
+        # authoritative physical-resource registry and therefore must not be
+        # conflated with legacy absence.
+        self.chargers = (
+            None
+            if chargers is None
+            else tuple(deepcopy(chargers))
+        )
 
     def plan_for_assignments(
         self,
@@ -80,10 +96,7 @@ class PrioritizedMAPFPlanner:
             if self.initial_reservation_table is not None
             else ReservationTable()
         )
-        capacities, _ = resource_capacity_map(
-            self.warehouse_map,
-            defaults={"charging_zone": 1},
-        )
+        capacities = self._planning_resource_capacities()
         for (x, y), capacity in capacities.items():
             reservation_table.set_vertex_capacity(
                 Position(x=x, y=y),
@@ -517,6 +530,46 @@ class PrioritizedMAPFPlanner:
         ).strip()
         return stamp_plan_fingerprints(planned_plan)
 
+    def _planning_resource_capacities(self) -> dict[tuple[int, int], int]:
+        """Resolve shared-cell capacity from authoritative physical chargers."""
+
+        capacities, _ = resource_capacity_map(
+            self.warehouse_map,
+            defaults={"charging_zone": 1, "charger": 1},
+        )
+        if self.chargers is None:
+            return capacities
+
+        chargers_by_location: dict[tuple[int, int], list[Charger]] = {}
+        for charger in self.chargers:
+            if charger.position not in self.warehouse_map.charging_zones:
+                continue
+            location = (int(charger.position.x), int(charger.position.y))
+            chargers_by_location.setdefault(location, []).append(charger)
+        for location, physical_resources in chargers_by_location.items():
+            available = [
+                charger
+                for charger in physical_resources
+                if ChargerStatus(charger.status) == ChargerStatus.AVAILABLE
+            ]
+            # Runtime models capacity per physical charger.  Co-located
+            # resources therefore contribute the sum of their individual
+            # capacities; an unavailable-only location remains an ordinary
+            # single-capacity transit cell and cannot serve a charge action.
+            capacities[location] = max(
+                1,
+                sum(
+                    capacity_for(
+                        self.warehouse_map.metadata,
+                        "charger",
+                        location,
+                        1,
+                    )
+                    for _ in available
+                ),
+            )
+        return capacities
+
     @staticmethod
     def _bind_charging_actions(
         plan: SchedulePlan,
@@ -647,11 +700,7 @@ class PrioritizedMAPFPlanner:
 
         maximum_charge_duration = max(
             (
-                max(
-                    1,
-                    int(action.planned_end_time)
-                    - int(action.planned_start_time),
-                )
+                self._conservative_charge_duration(action)
                 for schedule in plan.robot_schedules
                 for action in schedule.charging_actions
             ),
@@ -676,6 +725,40 @@ class PrioritizedMAPFPlanner:
             self.start_time_floor + self.max_time,
             latest_scheduled + 2 * self.max_time + maximum_charge_duration,
         )
+
+    def _conservative_charge_duration(
+        self,
+        action: ChargingAction,
+    ) -> int:
+        """Bound stationary holds for intervals MAPF may physically expand."""
+
+        declared = max(
+            1,
+            int(action.planned_end_time) - int(action.planned_start_time),
+        )
+        if self.chargers is None:
+            return declared
+        candidates = [
+            charger
+            for charger in self.chargers
+            if ChargerStatus(charger.status) == ChargerStatus.AVAILABLE
+            and charger.position == action.charging_position
+            and (
+                action.charger_id is None
+                or charger.charger_id == action.charger_id
+            )
+        ]
+        if len(candidates) != 1:
+            return declared
+        try:
+            physical_upper_bound = required_charging_steps(
+                0,
+                action.battery_after,
+                candidates[0].charging_rate,
+            )
+        except ValueError:
+            return declared
+        return max(declared, physical_upper_bound)
 
     @staticmethod
     def _task_time_boundaries(
@@ -780,9 +863,20 @@ class PrioritizedMAPFPlanner:
                 f"Charging action for {robot.robot_id} has no position"
             )
         target = action.charging_position
-        duration = max(
+        declared_duration = max(
             1,
             int(action.planned_end_time) - int(action.planned_start_time),
+        )
+        physical_resolution = self._physical_charger_for_action(action)
+        physical_charger = (
+            physical_resolution[0]
+            if physical_resolution is not None
+            else None
+        )
+        charger_binding_source = (
+            physical_resolution[1]
+            if physical_resolution is not None
+            else "legacy_registry_absent"
         )
         old_end_time = int(action.planned_end_time)
         candidate_start = max(
@@ -793,11 +887,14 @@ class PrioritizedMAPFPlanner:
         approach_buffer = 1 if moved_to_charger else 0
 
         for _ in range(max(10, self.max_time * 4)):
-            if not _vertex_window_available(
+            # Legacy artifacts keep their declared interval exactly.  Modern
+            # ID-bound actions must wait until the authoritative arrival
+            # battery is known before their physical duration can be derived.
+            if physical_charger is None and not _vertex_window_available(
                 reservation_table,
                 target,
                 candidate_start - approach_buffer,
-                candidate_start + duration,
+                candidate_start + declared_duration,
                 robot.robot_id,
             ):
                 candidate_start += 1
@@ -822,6 +919,59 @@ class PrioritizedMAPFPlanner:
             if required_start > candidate_start:
                 candidate_start = required_start
                 continue
+
+            approach_distance = _movement_distance(approach)
+            declared_battery_before = float(action.battery_before)
+            arrival_battery = max(
+                -1.0,
+                float(robot.battery)
+                - approach_distance * self.movement_energy_rate_per_edge,
+            )
+            if arrival_battery < 0.0:
+                adjustment = {
+                    "robot_id": robot.robot_id,
+                    "charger_id": action.charger_id,
+                    "charging_position": target.model_dump(mode="json"),
+                    "approach_distance": approach_distance,
+                    "movement_energy_rate_per_edge": self.movement_energy_rate_per_edge,
+                    "declared_battery_before": round(declared_battery_before, 4),
+                    "arrival_battery_before": round(arrival_battery, 4),
+                    "target_battery_after": round(float(action.battery_after), 4),
+                    "energy_reachable": False,
+                }
+                planned_plan.metrics.setdefault(
+                    "charging_approach_energy_adjustments",
+                    [],
+                ).append(adjustment)
+                action.battery_before = round(arrival_battery, 4)
+                raise PathPlanningError(
+                    f"Robot {robot.robot_id} cannot reach charger at "
+                    f"({target.x}, {target.y}); predicted arrival battery "
+                    f"{arrival_battery:.4f}."
+                )
+
+            duration = declared_duration
+            charging_rate: float | None = None
+            if physical_charger is not None:
+                charging_rate = float(physical_charger.charging_rate)
+                try:
+                    duration = required_charging_steps(
+                        arrival_battery,
+                        action.battery_after,
+                        charging_rate,
+                    )
+                except ValueError as exc:
+                    raise PathPlanningError(
+                        "Invalid physical charging contract for "
+                        f"{robot.robot_id}:{physical_charger.charger_id}:{exc}"
+                    ) from exc
+                if duration <= 0:
+                    raise PathPlanningError(
+                        "Physical charging action must request a positive "
+                        f"battery gain:{robot.robot_id}:"
+                        f"{physical_charger.charger_id}"
+                    )
+
             charge_start = candidate_start
             charge_end = charge_start + duration
             if not _vertex_window_available(
@@ -834,34 +984,31 @@ class PrioritizedMAPFPlanner:
                 candidate_start += 1
                 continue
 
-            approach_distance = _movement_distance(approach)
-            declared_battery_before = float(action.battery_before)
-            arrival_battery = max(
-                -1.0,
-                float(robot.battery)
-                - approach_distance * self.movement_energy_rate_per_edge,
-            )
             action.battery_before = round(arrival_battery, 4)
             adjustment = {
                 "robot_id": robot.robot_id,
+                "charger_id": action.charger_id,
                 "charging_position": target.model_dump(mode="json"),
                 "approach_distance": approach_distance,
                 "movement_energy_rate_per_edge": self.movement_energy_rate_per_edge,
                 "declared_battery_before": round(declared_battery_before, 4),
                 "arrival_battery_before": round(arrival_battery, 4),
                 "target_battery_after": round(float(action.battery_after), 4),
-                "energy_reachable": arrival_battery >= 0.0,
+                "energy_reachable": True,
+                "declared_charging_steps": declared_duration,
+                "required_charging_steps": duration,
+                "charging_rate": charging_rate,
+                "charging_resource_binding_source": charger_binding_source,
+                "charging_rate_source": (
+                    PHYSICAL_CHARGING_POLICY
+                    if physical_charger is not None
+                    else "legacy_declared_interval"
+                ),
             }
             planned_plan.metrics.setdefault(
                 "charging_approach_energy_adjustments",
                 [],
             ).append(adjustment)
-            if arrival_battery < 0.0:
-                raise PathPlanningError(
-                    f"Robot {robot.robot_id} cannot reach charger at "
-                    f"({target.x}, {target.y}); predicted arrival battery "
-                    f"{arrival_battery:.4f}."
-                )
             action.planned_start_time = charge_start
             action.planned_end_time = charge_end
             _move_planned_charge_battery_point(
@@ -896,6 +1043,61 @@ class PrioritizedMAPFPlanner:
             f"No capacity-feasible charging slot for {robot.robot_id} at "
             f"({target.x}, {target.y})"
         )
+
+    def _physical_charger_for_action(
+        self,
+        action: ChargingAction,
+    ) -> tuple[Charger, str] | None:
+        """Resolve an explicit physical resource without legacy guessing."""
+
+        if self.chargers is None:
+            return None
+        if not self.chargers:
+            raise PathPlanningError(
+                "Authoritative physical charger registry is empty"
+            )
+        if action.charger_id is None:
+            matching = [
+                charger
+                for charger in self.chargers
+                if charger.position == action.charging_position
+                and charger.position in self.warehouse_map.charging_zones
+                and ChargerStatus(charger.status) == ChargerStatus.AVAILABLE
+            ]
+            if len(matching) != 1:
+                raise PathPlanningError(
+                    "Legacy charging position must resolve to exactly one "
+                    "available registered physical charger:"
+                    f"matches={len(matching)}"
+                )
+            return matching[0], "legacy_unique_position"
+        charger = next(
+            (
+                candidate
+                for candidate in self.chargers
+                if candidate.charger_id == action.charger_id
+            ),
+            None,
+        )
+        if charger is None:
+            raise PathPlanningError(
+                f"Declared physical charger is not registered:{action.charger_id}"
+            )
+        if action.charging_position != charger.position:
+            raise PathPlanningError(
+                "Declared physical charger position mismatch:"
+                f"{action.charger_id}"
+            )
+        if charger.position not in self.warehouse_map.charging_zones:
+            raise PathPlanningError(
+                "Declared physical charger is not registered on the "
+                f"warehouse map:{action.charger_id}"
+            )
+        if ChargerStatus(charger.status) != ChargerStatus.AVAILABLE:
+            raise PathPlanningError(
+                f"Declared physical charger is unavailable:{action.charger_id}"
+            )
+        return charger, "explicit_charger_id"
 
     @staticmethod
     def _attach_terminal_egress(

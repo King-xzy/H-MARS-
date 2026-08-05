@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from hmars.algorithms.cbs_planner import count_conflicts
 from hmars.algorithms.mapf_prioritized import PrioritizedMAPFPlanner
-from hmars.core.models import Robot, SchedulePlan, Task, WarehouseMap
+from hmars.core.models import Charger, Robot, SchedulePlan, Task, WarehouseMap
 
 
 class RHCRPlanner:
@@ -16,6 +16,10 @@ class RHCRPlanner:
         window_size: int = 10,
         replan_interval: int = 5,
         max_time: int = 200,
+        allow_wait: bool = True,
+        movement_energy_rate_per_edge: float = 0.2,
+        terminal_dwell_steps: int = 2,
+        chargers: list[Charger] | None = None,
     ):
         """Create an RHCR planner."""
 
@@ -23,6 +27,13 @@ class RHCRPlanner:
         self.window_size = window_size
         self.replan_interval = replan_interval
         self.max_time = max_time
+        self.allow_wait = allow_wait
+        self.movement_energy_rate_per_edge = max(
+            0.0,
+            float(movement_energy_rate_per_edge),
+        )
+        self.terminal_dwell_steps = max(0, int(terminal_dwell_steps))
+        self.chargers = chargers
 
     def plan_for_assignments(
         self,
@@ -32,7 +43,16 @@ class RHCRPlanner:
     ) -> SchedulePlan:
         """Plan with prioritized MAPF, then inspect rolling windows for conflicts."""
 
-        planned = PrioritizedMAPFPlanner(self.warehouse_map, max_time=self.max_time).plan_for_assignments(plan, robots, tasks)
+        planned = PrioritizedMAPFPlanner(
+            self.warehouse_map,
+            max_time=self.max_time,
+            allow_wait=self.allow_wait,
+            movement_energy_rate_per_edge=(
+                self.movement_energy_rate_per_edge
+            ),
+            terminal_dwell_steps=self.terminal_dwell_steps,
+            chargers=self.chargers,
+        ).plan_for_assignments(plan, robots, tasks)
         paths = [assignment.path for assignment in planned.assignments if assignment.path is not None]
         max_time = max((path.path[-1].t for path in paths if path.path), default=0)
         window_count = 0

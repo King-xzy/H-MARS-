@@ -14,7 +14,7 @@ from hmars.algorithms.mapf_prioritized import PrioritizedMAPFPlanner
 from hmars.algorithms.path_planner import AStarPathPlanner
 from hmars.algorithms.rhcr_planner import RHCRPlanner
 from hmars.core.exceptions import PathPlanningError
-from hmars.core.models import Robot, SchedulePlan, Task, WarehouseMap
+from hmars.core.models import Charger, Robot, SchedulePlan, Task, WarehouseMap
 from hmars.core.output_paths import resolve_output_path
 from hmars.utils.time_utils import utc_now_str
 
@@ -47,11 +47,16 @@ class PathPlanningService:
         robots: list[Robot],
         tasks: list[Task],
         warehouse_map: WarehouseMap,
+        chargers: list[Charger] | None = None,
     ) -> SchedulePlan:
         """Plan paths for one SchedulePlan using the configured planner."""
 
         planner_name = self.config.planner_name
         if planner_name == "astar_single":
+            if _has_charging_actions(schedule_plan):
+                raise PathPlanningError(
+                    "astar_single does not support executable charging actions"
+                )
             return self._plan_astar_single(schedule_plan, robots, tasks, warehouse_map)
         if planner_name == "prioritized_mapf":
             return PrioritizedMAPFPlanner(
@@ -62,12 +67,19 @@ class PathPlanningService:
                     self.config.movement_energy_rate_per_edge
                 ),
                 terminal_dwell_steps=self.config.terminal_dwell_steps,
+                chargers=chargers,
             ).plan_for_assignments(schedule_plan, robots, tasks)
         if planner_name == "cbs":
             return CBSPlanner(
                 warehouse_map,
                 max_iterations=self.config.cbs_max_iterations,
                 max_time=self.config.max_time,
+                allow_wait=self.config.allow_wait,
+                movement_energy_rate_per_edge=(
+                    self.config.movement_energy_rate_per_edge
+                ),
+                terminal_dwell_steps=self.config.terminal_dwell_steps,
+                chargers=chargers,
             ).plan_for_assignments(schedule_plan, robots, tasks)
         if planner_name == "rhcr":
             return RHCRPlanner(
@@ -75,6 +87,12 @@ class PathPlanningService:
                 window_size=self.config.rhcr_window_size,
                 replan_interval=self.config.rhcr_replan_interval,
                 max_time=self.config.max_time,
+                allow_wait=self.config.allow_wait,
+                movement_energy_rate_per_edge=(
+                    self.config.movement_energy_rate_per_edge
+                ),
+                terminal_dwell_steps=self.config.terminal_dwell_steps,
+                chargers=chargers,
             ).plan_for_assignments(schedule_plan, robots, tasks)
         raise ValueError(f"Unsupported path planner: {planner_name}")
 
@@ -84,10 +102,20 @@ class PathPlanningService:
         robots: list[Robot],
         tasks: list[Task],
         warehouse_map: WarehouseMap,
+        chargers: list[Charger] | None = None,
     ) -> list[SchedulePlan]:
         """Plan paths for multiple SchedulePlans."""
 
-        return [self.plan_paths(plan, robots, tasks, warehouse_map) for plan in plans]
+        return [
+            self.plan_paths(
+                plan,
+                robots,
+                tasks,
+                warehouse_map,
+                chargers=chargers,
+            )
+            for plan in plans
+        ]
 
     def summarize_path_plans(self, plans: list[SchedulePlan]) -> dict[str, Any]:
         """Summarize path-planned SchedulePlans."""
@@ -176,6 +204,15 @@ class PathPlanningService:
             f"{planned.explanation} A* single-agent baseline planned paths independently without MAPF conflict avoidance."
         ).strip()
         return planned
+
+
+def _has_charging_actions(plan: SchedulePlan) -> bool:
+    """Return whether a plan carries an executable charging interval."""
+
+    return any(
+        schedule.charging_actions
+        for schedule in plan.robot_schedules
+    )
 
 
 def save_path_planning_result(result: dict[str, Any], output_dir: str = "outputs/schedules") -> str:
