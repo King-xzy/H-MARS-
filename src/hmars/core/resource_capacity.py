@@ -9,6 +9,7 @@ different capacity default.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any
 
@@ -73,6 +74,38 @@ def capacity_for(
     return _positive_int(fallback) or 1
 
 
+def physical_charger_capacity_for(
+    metadata: Mapping[str, Any] | None,
+    location: tuple[int, int],
+    default: int = 1,
+) -> int:
+    """Resolve the service capacity of one physical charger identity.
+
+    A charging-zone capacity describes how many robots may occupy the shared
+    facility cell.  It must not silently turn one physical ``charger_id`` into
+    that many independent energy sources.  Per-charger capacity therefore
+    reads only the explicit ``charger``/``chargers`` schema and otherwise
+    defaults to one.  Location capacity remains the separate responsibility
+    of :func:`resource_capacity_map`.
+    """
+
+    sources = _capacity_sources(metadata)
+    aliases = _aliases("charger", include_charging_zone_fallback=False)
+    for exact_only in (True, False):
+        for source in sources:
+            parsed = _positive_int(
+                _lookup_source(
+                    source,
+                    aliases,
+                    location,
+                    exact_only=exact_only,
+                )
+            )
+            if parsed is not None:
+                return parsed
+    return _positive_int(default) or 1
+
+
 def resource_capacity_map(
     warehouse_map: Any,
     chargers: Iterable[Any] = (),
@@ -96,18 +129,11 @@ def resource_capacity_map(
                 resolved_defaults[canonical_resource_type(raw_type)] = parsed
 
     metadata = getattr(warehouse_map, "metadata", {})
+    physical_chargers = tuple(chargers)
     groups = (
         ("workstation", getattr(warehouse_map, "workstations", ())),
         ("delivery", getattr(warehouse_map, "delivery_points", ())),
         ("charging_zone", getattr(warehouse_map, "charging_zones", ())),
-        (
-            "charger",
-            tuple(
-                position
-                for item in chargers
-                if (position := getattr(item, "position", None)) is not None
-            ),
-        ),
     )
     capacities: dict[tuple[int, int], int] = {}
     resource_types: dict[tuple[int, int], str] = {}
@@ -121,6 +147,47 @@ def resource_capacity_map(
                 resolved_defaults[resource_type],
             )
             resource_types[location] = resource_type
+
+    # Spatial facility capacity and physical service capacity are independent.
+    # Co-located AVAILABLE chargers can raise the cell capacity to the sum of
+    # their explicit per-device capacities, but an explicitly larger charging-
+    # zone capacity remains valid for waiting/transit occupancy.  A separate
+    # charger-ID reservation prevents that spatial allowance from multiplying
+    # one energy source.  Resources outside a declared charging zone are
+    # excluded here and rejected by charging-contract validators.
+    registered_zone_locations = {
+        (int(position.x), int(position.y))
+        for position in getattr(warehouse_map, "charging_zones", ())
+    }
+    chargers_by_location: dict[tuple[int, int], list[Any]] = {}
+    charger_id_counts = Counter(
+        str(getattr(item, "charger_id", ""))
+        for item in physical_chargers
+    )
+    for item in physical_chargers:
+        if charger_id_counts[str(getattr(item, "charger_id", ""))] != 1:
+            continue
+        position = getattr(item, "position", None)
+        if position is None:
+            continue
+        location = (int(position.x), int(position.y))
+        if location not in registered_zone_locations:
+            continue
+        chargers_by_location.setdefault(location, []).append(item)
+    for location, resources in chargers_by_location.items():
+        available = [item for item in resources if _resource_is_available(item)]
+        capacities[location] = max(
+            capacities.get(location, 1),
+            sum(
+                physical_charger_capacity_for(
+                    metadata,
+                    location,
+                    resolved_defaults["charger"],
+                )
+                for _ in available
+            ),
+        )
+        resource_types[location] = "charger"
     return capacities, resource_types
 
 
@@ -244,3 +311,9 @@ def _positive_int(value: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return parsed if parsed > 0 else None
+
+
+def _resource_is_available(resource: Any) -> bool:
+    status = getattr(resource, "status", "available")
+    normalized = getattr(status, "value", status)
+    return str(normalized).strip().lower() == "available"

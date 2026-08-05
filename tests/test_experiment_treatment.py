@@ -53,6 +53,49 @@ def test_m0_to_m4_presets_have_distinct_executable_semantics() -> None:
     )
 
 
+def test_research_energy_profile_survives_initial_and_round_profiles() -> None:
+    charging = {
+        "low_battery_threshold": 30.0,
+        "safe_battery_threshold": 45.0,
+        "critical_battery_threshold": 15.0,
+        "reserve_battery": 10.0,
+        "enable_opportunity_charging": True,
+        "opportunity_threshold": 55.0,
+        "near_charger_distance": 6,
+        "base_consumption_rate": 0.35,
+        "payload_consumption_rate": 0.03,
+        "turn_consumption_rate": 0.05,
+        "congestion_consumption_rate": 0.10,
+    }
+    treatment = ExperimentTreatment.preset("M4").model_copy(
+        update={
+            "baseline_charging_parameters": charging,
+            "movement_energy_rate_per_edge": 0.25,
+        }
+    )
+
+    initial = treatment.to_profile()
+    regenerated = _optimization_profile(
+        {},
+        {},
+        1,
+        20,
+        "run-energy-profile",
+        treatment,
+    )
+
+    assert initial["charging_parameters"] == charging
+    assert initial["low_battery_threshold"] == 30.0
+    assert initial["movement_energy_rate_per_edge"] == 0.25
+    assert regenerated["charging_parameters"][
+        "critical_battery_threshold"
+    ] == 15.0
+    assert regenerated["charging_parameters"][
+        "base_consumption_rate"
+    ] == 0.35
+    assert regenerated["movement_energy_rate_per_edge"] == 0.25
+
+
 def test_role_ablation_filters_opinions_before_optimization_input() -> None:
     treatment = ExperimentTreatment.preset(
         "M4",

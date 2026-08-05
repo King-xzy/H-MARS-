@@ -4,9 +4,21 @@ from __future__ import annotations
 
 from typing import Any
 
+from hmars.algorithms.charging_physics import (
+    PHYSICAL_CHARGING_POLICY,
+    charging_step_gain,
+    required_charging_steps,
+)
 from hmars.core.enums import RobotStatus, TaskStatus
 from hmars.core.models import ChargingAction, SchedulePlan
+from hmars.simulation.charging_identity import charging_action_id
 from hmars.simulation.runtime_state import RuntimeStateStore
+
+
+# Backwards-compatible private import retained for callers that used the old
+# execution-engine helper.  New code must import ``charging_action_id`` from
+# ``hmars.simulation.charging_identity`` directly.
+_charging_action_id = charging_action_id
 
 
 class ExecutionEngine:
@@ -546,7 +558,7 @@ class ExecutionEngine:
         declared_actions: dict[str, ChargingAction] = {}
         for schedule in plan.robot_schedules:
             for index, action in enumerate(schedule.charging_actions):
-                action_id = _charging_action_id(
+                action_id = charging_action_id(
                     schedule.robot_id,
                     action,
                 )
@@ -554,6 +566,47 @@ class ExecutionEngine:
                 if int(action.planned_start_time) <= time_step < int(action.planned_end_time):
                     active.append((schedule.robot_id, action_id, action))
 
+        active_by_robot: dict[str, list[tuple[str, ChargingAction]]] = {}
+        for robot_id, action_id, action in active:
+            active_by_robot.setdefault(robot_id, []).append(
+                (action_id, action)
+            )
+        overlapping_robot_ids = {
+            robot_id
+            for robot_id, actions in active_by_robot.items()
+            if len(actions) > 1
+        }
+        for robot_id in sorted(overlapping_robot_ids):
+            robot = runtime_store.get_robot(robot_id)
+            if robot is None:
+                continue
+            outcomes = robot.metadata.setdefault(
+                "charging_action_outcomes",
+                {},
+            )
+            for action_id, action in active_by_robot[robot_id]:
+                outcome = outcomes.setdefault(
+                    action_id,
+                    _charging_outcome(action_id, action),
+                )
+                outcome.update(
+                    status="unserved",
+                    reason="charging_action_overlap",
+                    overlap_time_step=int(time_step),
+                )
+            runtime_store.release_charger(robot_id)
+            robot.metadata.pop("active_charging_action_id", None)
+            robot.metadata.pop("active_charger_id", None)
+            if robot.status == RobotStatus.CHARGING:
+                robot.status = RobotStatus.IDLE
+                robot.task_phase = "idle"
+            runtime_store.update_robot(robot)
+
+        active = [
+            item
+            for item in active
+            if item[0] not in overlapping_robot_ids
+        ]
         active_ids = {action_id for _, action_id, _ in active}
         for robot in runtime_store.robots.values():
             current_action = robot.metadata.get("active_charging_action_id")
@@ -572,16 +625,10 @@ class ExecutionEngine:
             )
             if isinstance(outcomes, dict):
                 for action_id, outcome in outcomes.items():
+                    if not isinstance(outcome, dict):
+                        continue
                     if (
-                        isinstance(outcome, dict)
-                        and outcome.get("status") == "pending"
-                        and int(outcome.get("planned_end_time", time_step + 1)) <= time_step
-                    ):
-                        outcome["status"] = "unserved"
-                    if (
-                        isinstance(outcome, dict)
-                        and outcome.get("status") == "executed"
-                        and int(outcome.get("planned_end_time", time_step + 1))
+                        int(outcome.get("planned_end_time", time_step + 1))
                         <= time_step
                         and "completion_delta" not in outcome
                     ):
@@ -589,9 +636,20 @@ class ExecutionEngine:
                         declared_after = (
                             float(action.battery_after)
                             if action is not None
-                            else float(robot.battery)
+                            else float(
+                                outcome.get(
+                                    "declared_battery_after",
+                                    robot.battery,
+                                )
+                            )
                         )
-                        delta = round(declared_after - float(robot.battery), 6)
+                        shortfall = round(
+                            max(
+                                0.0,
+                                declared_after - float(robot.battery),
+                            ),
+                            6,
+                        )
                         outcome["observed_battery_after"] = round(
                             float(robot.battery),
                             6,
@@ -600,14 +658,30 @@ class ExecutionEngine:
                             declared_after,
                             6,
                         )
-                        outcome["completion_delta"] = delta
-                        if abs(delta) > 1e-6:
+                        outcome["completion_delta"] = shortfall
+                        if outcome.get("status") == "pending":
+                            outcome.update(
+                                status="unserved",
+                                reason=(
+                                    outcome.get("reason")
+                                    or "charging_window_expired_unserved"
+                                ),
+                            )
+                        elif outcome.get("status") in {
+                            "executing",
+                            "target_reached_holding",
+                        } and shortfall > 1e-6:
                             outcome["status"] = (
                                 "executed_with_energy_shortfall"
                             )
                             outcome["reason"] = (
                                 "observed_battery_below_declared_target"
                             )
+                        elif outcome.get("status") in {
+                            "executing",
+                            "target_reached_holding",
+                        }:
+                            outcome.update(status="executed", reason=None)
 
         charging_robots: set[str] = set()
         for robot_id, action_id, action in sorted(
@@ -615,19 +689,21 @@ class ExecutionEngine:
             key=lambda item: (int(item[2].planned_start_time), item[0], item[1]),
         ):
             robot = runtime_store.get_robot(robot_id)
-            if robot is None or robot.status == RobotStatus.FAULT:
+            if robot is None:
                 continue
             outcomes = robot.metadata.setdefault("charging_action_outcomes", {})
             outcome = outcomes.setdefault(
                 action_id,
-                {
-                    "action_id": action_id,
-                    "planned_start_time": int(action.planned_start_time),
-                    "planned_end_time": int(action.planned_end_time),
-                    "status": "pending",
-                    "reason": None,
-                },
+                _charging_outcome(action_id, action),
             )
+            if outcome.get("status") == "unserved":
+                continue
+            if robot.status == RobotStatus.FAULT:
+                outcome.update(
+                    status="unserved",
+                    reason="robot_faulted_before_charge",
+                )
+                continue
             if action.charging_position is None:
                 outcome.update(status="unserved", reason="charging_position_missing")
                 continue
@@ -639,47 +715,138 @@ class ExecutionEngine:
                     observed_position=robot.position.model_dump(mode="json"),
                 )
                 continue
-            resources = runtime_store.charging_resources_at(location, time_step)
             declared_charger_id = action.charger_id
             if declared_charger_id is not None:
-                # A modern action names one physical resource.  Match its
-                # typed identifier exactly: a missing, blocked, or misplaced
-                # declaration must never fall back to another charger that
-                # happens to share the same position.
-                resources = [
-                    resource
-                    for resource in resources
-                    if resource.get("charger_id") == declared_charger_id
-                ]
-            occupied_charger_id = None
-            for resource in sorted(resources, key=lambda item: str(item.get("charger_id"))):
-                charger_id = (
-                    declared_charger_id
-                    if declared_charger_id is not None
-                    else str(resource.get("charger_id"))
+                resource = runtime_store.charger_state.get(
+                    str(declared_charger_id)
                 )
-                if runtime_store.occupy_charger(charger_id, robot_id):
-                    occupied_charger_id = charger_id
-                    break
-            if occupied_charger_id is None:
+                resolution_mode = "explicit_id"
+                if resource is None:
+                    registry_errors = runtime_store.charger_registry_errors.get(
+                        str(declared_charger_id),
+                        [],
+                    )
+                    outcome.update(
+                        status="unserved",
+                        reason="declared_charger_unavailable",
+                        failure_code=(
+                            registry_errors[0]
+                            if registry_errors
+                            else "charging_resource_id_missing"
+                        ),
+                        declared_charger_id=declared_charger_id,
+                    )
+                    continue
+                if tuple(resource.get("position", ())) != location:
+                    outcome.update(
+                        status="unserved",
+                        reason="declared_charger_unavailable",
+                        failure_code=(
+                            "charging_resource_identity_mismatch"
+                        ),
+                        declared_charger_id=declared_charger_id,
+                    )
+                    continue
+            else:
+                registered = (
+                    runtime_store.registered_charging_resources_at(
+                        location
+                    )
+                )
+                resolution_mode = "legacy_unique_position"
+                if not registered:
+                    outcome.update(
+                        status="unserved",
+                        reason="charging_resource_missing",
+                    )
+                    continue
+                if len(registered) > 1:
+                    outcome.update(
+                        status="unserved",
+                        reason="charging_resource_identity_ambiguous",
+                        matching_charger_ids=sorted(
+                            str(item.get("charger_id"))
+                            for item in registered
+                        ),
+                    )
+                    continue
+                resource = registered[0]
+
+            if not bool(resource.get("registered_on_warehouse_map")):
+                outcome.update(
+                    status="unserved",
+                    reason="charging_resource_not_registered_on_map",
+                    failure_code="charging_resource_not_registered_on_map",
+                    declared_charger_id=declared_charger_id,
+                )
+                continue
+
+            charger_id = str(resource.get("charger_id"))
+            available_ids = {
+                str(item.get("charger_id"))
+                for item in runtime_store.charging_resources_at(
+                    location,
+                    time_step,
+                )
+            }
+            if charger_id not in available_ids:
                 outcome.update(
                     status="pending",
                     reason=(
                         "declared_charger_unavailable"
                         if declared_charger_id is not None
-                        else "charging_capacity_unavailable"
+                        else "charging_resource_status_unavailable"
+                    ),
+                    failure_code=(
+                        "charging_resource_status_unavailable"
                     ),
                     declared_charger_id=declared_charger_id,
+                    capacity_blocked_steps=int(
+                        outcome.get("capacity_blocked_steps", 0)
+                    )
+                    + 1,
+                )
+                continue
+            if not runtime_store.occupy_charger(charger_id, robot_id):
+                outcome.update(
+                    status="pending",
+                    reason="charging_capacity_unavailable",
+                    declared_charger_id=declared_charger_id,
+                    capacity_blocked_steps=int(
+                        outcome.get("capacity_blocked_steps", 0)
+                    )
+                    + 1,
                 )
                 continue
 
-            first_step = outcome.get("status") != "executed"
-            duration = max(1, int(action.planned_end_time) - int(action.planned_start_time))
-            target_gain = max(0.0, float(action.battery_after) - float(action.battery_before))
-            received = min(
-                target_gain / duration,
-                max(0.0, float(action.battery_after) - float(robot.battery)),
+            charging_rate = float(resource.get("charging_rate", 0.0))
+            duration = (
+                int(action.planned_end_time)
+                - int(action.planned_start_time)
             )
+            try:
+                required_steps = required_charging_steps(
+                    action.battery_before,
+                    action.battery_after,
+                    charging_rate,
+                )
+                if required_steps == 0:
+                    raise ValueError("charging_zero_gain")
+                received = charging_step_gain(
+                    robot.battery,
+                    action.battery_after,
+                    charging_rate,
+                )
+            except ValueError as exc:
+                runtime_store.release_charger(robot_id)
+                outcome.update(
+                    status="unserved",
+                    reason=str(exc),
+                    charging_rate=charging_rate,
+                )
+                continue
+
+            first_step = "first_execution_time" not in outcome
             robot.battery = min(100.0, float(robot.battery) + received)
             robot.charging_energy_received = round(robot.charging_energy_received + received, 6)
             robot.status = RobotStatus.CHARGING
@@ -688,28 +855,62 @@ class ExecutionEngine:
             robot.next_target = action.charging_position
             robot.metadata.pop("terminal_resource_release_time", None)
             robot.metadata["active_charging_action_id"] = action_id
-            robot.metadata["active_charger_id"] = occupied_charger_id
+            robot.metadata["active_charger_id"] = charger_id
+            reached_target = (
+                float(robot.battery)
+                >= float(action.battery_after) - 1e-6
+            )
             outcome.update(
-                status="executed",
+                status=(
+                    "target_reached_holding"
+                    if reached_target
+                    else "executing"
+                ),
                 reason=None,
-                charger_id=occupied_charger_id,
+                charger_id=charger_id,
+                charger_resolution_mode=resolution_mode,
+                physics_policy=PHYSICAL_CHARGING_POLICY,
+                charging_rate=charging_rate,
+                declared_battery_before=float(action.battery_before),
+                declared_battery_after=float(action.battery_after),
+                planned_steps=duration,
+                required_steps=required_steps,
+                slack_steps=duration - required_steps,
                 first_execution_time=outcome.get("first_execution_time", time_step),
                 last_execution_time=time_step,
+                executing_steps=int(outcome.get("executing_steps", 0)) + 1,
                 received_energy=round(float(outcome.get("received_energy", 0.0)) + received, 6),
             )
+            if first_step:
+                outcome["observed_battery_before"] = round(
+                    float(robot.battery) - received,
+                    6,
+                )
+                try:
+                    outcome["runtime_required_steps"] = (
+                        required_charging_steps(
+                            outcome["observed_battery_before"],
+                            action.battery_after,
+                            charging_rate,
+                        )
+                    )
+                except ValueError:
+                    outcome["runtime_required_steps"] = None
+            if reached_target and outcome.get("target_reached_time") is None:
+                outcome["target_reached_time"] = int(time_step) + 1
             if first_step:
                 robot.charging_episode_count += 1
                 runtime_store.charging_episodes.append(
                     {
                         "action_id": action_id,
                         "robot_id": robot_id,
-                        "charger_id": occupied_charger_id,
+                        "charger_id": charger_id,
                         "start_time": time_step,
                         "planned_end_time": int(action.planned_end_time),
                     }
                 )
                 notes.append(
-                    f"Robot {robot_id} started charging at {occupied_charger_id} "
+                    f"Robot {robot_id} started charging at {charger_id} "
                     f"for action {action_id}."
                 )
             charging_robots.add(robot_id)
@@ -875,20 +1076,22 @@ def _charging_bound_task_ids(plan: SchedulePlan) -> set[str]:
     }
 
 
-def _charging_action_id(
-    robot_id: str,
+def _charging_outcome(
+    action_id: str,
     action: ChargingAction,
-) -> str:
-    """Return a plan-version-independent identity for one physical action."""
+) -> dict[str, Any]:
+    """Create one auditable non-terminal charging outcome."""
 
-    position = action.charging_position
-    legacy_identity = (
-        f"charge:{robot_id}:"
-        f"{int(action.planned_start_time)}-{int(action.planned_end_time)}:"
-        f"{int(position.x) if position is not None else 'na'},"
-        f"{int(position.y) if position is not None else 'na'}:"
-        f"{float(action.battery_before):.4f}-{float(action.battery_after):.4f}"
-    )
-    if action.charger_id is None:
-        return legacy_identity
-    return f"{legacy_identity}:charger={action.charger_id}"
+    return {
+        "action_id": action_id,
+        "planned_start_time": int(action.planned_start_time),
+        "planned_end_time": int(action.planned_end_time),
+        "declared_battery_before": float(action.battery_before),
+        "declared_battery_after": float(action.battery_after),
+        "declared_charger_id": action.charger_id,
+        "status": "pending",
+        "reason": None,
+        "physics_policy": PHYSICAL_CHARGING_POLICY,
+        "received_energy": 0.0,
+        "capacity_blocked_steps": 0,
+    }

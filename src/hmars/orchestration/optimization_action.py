@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from enum import Enum
@@ -19,6 +18,10 @@ from pydantic import Field
 
 from hmars.algorithms.allocation_scoring import score_robot_task_assignment
 from hmars.algorithms.charger_selection import rank_reachable_chargers
+from hmars.algorithms.charging_physics import (
+    PHYSICAL_CHARGING_POLICY,
+    required_charging_steps,
+)
 from hmars.algorithms.hard_constraint_validator import HardConstraintValidator
 from hmars.algorithms.task_allocator import build_assignment_fingerprint
 from hmars.core.enums import RobotStatus
@@ -31,6 +34,7 @@ from hmars.core.models import (
     HmarsBaseModel,
     Position,
     Robot,
+    RobotTaskSequence,
     SchedulePlan,
     Task,
     WarehouseMap,
@@ -241,6 +245,16 @@ class OptimizationActionValidator:
                         False,
                         "charging_resource_not_nearest_reachable",
                     )
+                if not _charge_has_positive_physical_gain(
+                    plan,
+                    action,
+                    context,
+                    charging_rate=physical.charging_rate,
+                ):
+                    return ActionValidation(
+                        False,
+                        "charging_target_not_above_current_battery",
+                    )
                 return ActionValidation(
                     True,
                     "validated_registered_reachable_charger",
@@ -250,6 +264,16 @@ class OptimizationActionValidator:
                     return ActionValidation(False, "charging_position_required")
                 if action.charging_position not in warehouse_map.charging_zones:
                     return ActionValidation(False, "charging_position_not_registered")
+            if not _charge_has_positive_physical_gain(
+                plan,
+                action,
+                context,
+                charging_rate=1.0,
+            ):
+                return ActionValidation(
+                    False,
+                    "charging_target_not_above_current_battery",
+                )
             return ActionValidation(True, "validated")
 
         if action.action_type == OptimizationActionType.SET_MAPF_PRIORITY:
@@ -349,6 +373,11 @@ class OptimizationActionExecutor:
                 )
                 continue
             before_action = _action_semantic_fingerprint(working)
+            charging_evidence = (
+                _charging_application_evidence(working, action, context)
+                if action.action_type == OptimizationActionType.INSERT_CHARGE
+                else {}
+            )
             self._apply_one(working, action, context)
             after_action = _action_semantic_fingerprint(working)
             accepted.append(
@@ -362,6 +391,7 @@ class OptimizationActionExecutor:
                     "individual_plan_change_observed": (
                         before_action != after_action
                     ),
+                    **charging_evidence,
                 }
             )
 
@@ -382,11 +412,11 @@ class OptimizationActionExecutor:
         working.metrics["structurally_changed_by_agent"] = changed
 
         if validate_hard_constraints and accepted:
+            hard_context = dict(context)
+            hard_context["tasks"] = list(_tasks_by_id(context).values())
             hard_result = self.hard_validator.validate(
                 working,
-                {
-                    "tasks": list(_tasks_by_id(context).values()),
-                },
+                hard_context,
             )
             if not hard_result.feasible:
                 hard_reasons = [asdict(item) for item in hard_result.hard_violations]
@@ -460,28 +490,13 @@ class OptimizationActionExecutor:
             schedule = next(
                 item for item in plan.robot_schedules if item.robot_id == robot_id
             )
-            anchor = assignments.get(str(action.task_id or ""))
-            start = max(
-                0,
-                int(
-                    (anchor.planned_start_time - 1)
-                    if anchor is not None and anchor.planned_start_time is not None
-                    else (schedule.planned_start_time or 0)
-                ),
-            )
+            start = _charge_planned_start(plan, action, schedule)
             robot = _robots_by_id(context)[robot_id]
-            eligible_points = [
-                point
-                for point in schedule.battery_curve
-                if int(point.time_step) <= start
-            ]
-            before = (
-                max(eligible_points, key=lambda point: point.time_step).battery
-                if eligible_points
-                else float(robot.battery)
-            )
-            target = max(before, float(action.target_battery))
-            end = start + max(1, int(math.ceil(target - before)))
+            before = _charge_battery_before(schedule, robot, start)
+            target = float(action.target_battery)
+            rate, rate_source = _resolve_action_charging_rate(action, context)
+            duration = required_charging_steps(before, target, rate)
+            end = start + duration
             schedule.charging_actions.append(
                 ChargingAction(
                     planned_start_time=start,
@@ -491,7 +506,11 @@ class OptimizationActionExecutor:
                     charger_id=action.charger_id,
                     charging_position=action.charging_position,
                     anchor_task_id=str(action.task_id),
-                    reason=f"Validated charge insertion by {action.agent}: {action.reason}",
+                    reason=(
+                        f"Validated charge insertion by {action.agent}: "
+                        f"{action.reason} [policy={PHYSICAL_CHARGING_POLICY}, "
+                        f"rate={rate:g}, source={rate_source}]"
+                    ),
                 )
             )
             schedule.charging_actions.sort(
@@ -572,6 +591,134 @@ def _warehouse_map(context: dict[str, Any]) -> WarehouseMap | None:
     if value is None:
         return None
     return value if isinstance(value, WarehouseMap) else WarehouseMap(**value)
+
+
+def _charge_planned_start(
+    plan: SchedulePlan,
+    action: OptimizationAction,
+    schedule: RobotTaskSequence,
+) -> int:
+    assignments = {item.task_id: item for item in plan.assignments}
+    anchor = assignments.get(str(action.task_id or ""))
+    return max(
+        0,
+        int(
+            (anchor.planned_start_time - 1)
+            if anchor is not None and anchor.planned_start_time is not None
+            else (schedule.planned_start_time or 0)
+        ),
+    )
+
+
+def _charge_battery_before(
+    schedule: RobotTaskSequence,
+    robot: Robot,
+    start: int,
+) -> float:
+    eligible_points = [
+        point
+        for point in schedule.battery_curve
+        if int(point.time_step) <= start
+    ]
+    if eligible_points:
+        return float(
+            max(eligible_points, key=lambda point: point.time_step).battery
+        )
+    return float(robot.battery)
+
+
+def _resolve_action_charging_rate(
+    action: OptimizationAction,
+    context: dict[str, Any],
+) -> tuple[float, str]:
+    if "chargers" not in context:
+        return 1.0, "legacy_implicit_rate"
+    charger_id = str(action.charger_id or "").strip()
+    physical = next(
+        (
+            charger
+            for charger in _chargers(context)
+            if charger.charger_id == charger_id
+        ),
+        None,
+    )
+    if physical is None:
+        raise ValueError("charging_resource_not_registered")
+    return float(physical.charging_rate), "registered_physical_charger"
+
+
+def _charge_application_inputs(
+    plan: SchedulePlan,
+    action: OptimizationAction,
+    context: dict[str, Any],
+    *,
+    charging_rate: float | None = None,
+) -> tuple[float, float, float, int] | None:
+    robot_id = str(action.robot_id or "")
+    schedule = next(
+        (
+            item
+            for item in plan.robot_schedules
+            if item.robot_id == robot_id
+        ),
+        None,
+    )
+    robot = _robots_by_id(context).get(robot_id)
+    if schedule is None or robot is None or action.target_battery is None:
+        return None
+    start = _charge_planned_start(plan, action, schedule)
+    before = _charge_battery_before(schedule, robot, start)
+    target = float(action.target_battery)
+    rate = (
+        float(charging_rate)
+        if charging_rate is not None
+        else _resolve_action_charging_rate(action, context)[0]
+    )
+    try:
+        steps = required_charging_steps(before, target, rate)
+    except ValueError:
+        return None
+    return before, target, rate, steps
+
+
+def _charge_has_positive_physical_gain(
+    plan: SchedulePlan,
+    action: OptimizationAction,
+    context: dict[str, Any],
+    *,
+    charging_rate: float,
+) -> bool:
+    inputs = _charge_application_inputs(
+        plan,
+        action,
+        context,
+        charging_rate=charging_rate,
+    )
+    return inputs is not None and inputs[3] > 0
+
+
+def _charging_application_evidence(
+    plan: SchedulePlan,
+    action: OptimizationAction,
+    context: dict[str, Any],
+) -> dict[str, Any]:
+    inputs = _charge_application_inputs(plan, action, context)
+    if inputs is None:
+        return {}
+    before, target, rate, steps = inputs
+    rate_source = _resolve_action_charging_rate(action, context)[1]
+    return {
+        "charging_physics_policy": PHYSICAL_CHARGING_POLICY,
+        "charging_rate": rate,
+        "charging_rate_source": rate_source,
+        "charging_battery_before": round(before, 4),
+        "charging_battery_after": round(target, 4),
+        "required_charging_steps": steps,
+        "charging_duration_stage": "pre_mapf_schedule_estimate",
+        "final_duration_authority": (
+            "mapf_post_approach_battery_recalculation"
+        ),
+    }
 
 
 def _charge_anchor_origin(

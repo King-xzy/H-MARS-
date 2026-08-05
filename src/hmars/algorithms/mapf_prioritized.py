@@ -27,7 +27,10 @@ from hmars.core.models import (
     WarehouseMap,
 )
 from hmars.core.plan_fingerprints import stamp_plan_fingerprints
-from hmars.core.resource_capacity import capacity_for, resource_capacity_map
+from hmars.core.resource_capacity import (
+    physical_charger_capacity_for,
+    resource_capacity_map,
+)
 
 
 class PrioritizedMAPFPlanner:
@@ -44,6 +47,7 @@ class PrioritizedMAPFPlanner:
         movement_energy_rate_per_edge: float = 0.2,
         terminal_dwell_steps: int = 2,
         chargers: list[Charger] | None = None,
+        charger_id_reservations: dict[tuple[str, int], set[str]] | None = None,
     ):
         """Create a prioritized MAPF planner."""
 
@@ -52,6 +56,14 @@ class PrioritizedMAPFPlanner:
         self.allow_wait = allow_wait
         self.initial_reservation_table = reservation_table.clone() if reservation_table is not None else None
         self.initial_robot_available_time = dict(robot_available_time or {})
+        self.initial_charger_id_reservations = {
+            (str(charger_id), int(time_step)): {
+                str(robot_id) for robot_id in robot_ids
+            }
+            for (charger_id, time_step), robot_ids in (
+                charger_id_reservations or {}
+            ).items()
+        }
         self.start_time_floor = max(0, int(start_time_floor))
         self.movement_energy_rate_per_edge = max(
             0.0,
@@ -103,6 +115,17 @@ class PrioritizedMAPFPlanner:
                 capacity,
             )
         reservation_table.configure_narrow_aisles(self.warehouse_map)
+        # Spatial reservations and physical service reservations are separate.
+        # Two co-located charger identities may serve concurrently, while the
+        # same physical identity may not be double-booked beyond its own
+        # explicitly configured capacity.
+        charger_reservations: dict[tuple[str, int], set[str]] = {
+            key: set(robot_ids)
+            for key, robot_ids in self.initial_charger_id_reservations.items()
+        }
+        initial_charger_reservation_slot_count = sum(
+            len(robot_ids) for robot_ids in charger_reservations.values()
+        )
         stationary_horizon = self._stationary_reservation_horizon(
             planned_plan,
             robots,
@@ -192,6 +215,7 @@ class PrioritizedMAPFPlanner:
                         reservation_table=reservation_table,
                         available_time=robot_available_time.get(robot.robot_id, 0),
                         planned_plan=planned_plan,
+                        charger_reservations=charger_reservations,
                     )
                     prefix_steps = _merge_steps(prefix_steps, action_prefix)
                     robot.position = deepcopy(action.charging_position)
@@ -480,6 +504,9 @@ class PrioritizedMAPFPlanner:
                 ),
                 "orphaned_charging_actions_removed": orphaned_charging_count,
                 "charging_action_task_bindings": charging_bindings,
+                "initial_physical_charger_reservation_slot_count": (
+                    initial_charger_reservation_slot_count
+                ),
                 "shared_resource_capacity_count": len(capacities),
                 "stationary_reservation_horizon": stationary_horizon,
                 "initial_stationary_hold_count": len(robots),
@@ -535,39 +562,9 @@ class PrioritizedMAPFPlanner:
 
         capacities, _ = resource_capacity_map(
             self.warehouse_map,
+            self.chargers or (),
             defaults={"charging_zone": 1, "charger": 1},
         )
-        if self.chargers is None:
-            return capacities
-
-        chargers_by_location: dict[tuple[int, int], list[Charger]] = {}
-        for charger in self.chargers:
-            if charger.position not in self.warehouse_map.charging_zones:
-                continue
-            location = (int(charger.position.x), int(charger.position.y))
-            chargers_by_location.setdefault(location, []).append(charger)
-        for location, physical_resources in chargers_by_location.items():
-            available = [
-                charger
-                for charger in physical_resources
-                if ChargerStatus(charger.status) == ChargerStatus.AVAILABLE
-            ]
-            # Runtime models capacity per physical charger.  Co-located
-            # resources therefore contribute the sum of their individual
-            # capacities; an unavailable-only location remains an ordinary
-            # single-capacity transit cell and cannot serve a charge action.
-            capacities[location] = max(
-                1,
-                sum(
-                    capacity_for(
-                        self.warehouse_map.metadata,
-                        "charger",
-                        location,
-                        1,
-                    )
-                    for _ in available
-                ),
-            )
         return capacities
 
     @staticmethod
@@ -855,6 +852,7 @@ class PrioritizedMAPFPlanner:
         reservation_table: ReservationTable,
         available_time: int,
         planned_plan: SchedulePlan,
+        charger_reservations: dict[tuple[str, int], set[str]],
     ) -> list[PathStep]:
         """Plan an executable approach and half-open charging dwell prefix."""
 
@@ -877,6 +875,15 @@ class PrioritizedMAPFPlanner:
             physical_resolution[1]
             if physical_resolution is not None
             else "legacy_registry_absent"
+        )
+        physical_charger_capacity = (
+            physical_charger_capacity_for(
+                self.warehouse_map.metadata,
+                (int(physical_charger.position.x), int(physical_charger.position.y)),
+                1,
+            )
+            if physical_charger is not None
+            else None
         )
         old_end_time = int(action.planned_end_time)
         candidate_start = max(
@@ -974,6 +981,16 @@ class PrioritizedMAPFPlanner:
 
             charge_start = candidate_start
             charge_end = charge_start + duration
+            if physical_charger is not None and not _charger_window_available(
+                charger_reservations,
+                physical_charger.charger_id,
+                charge_start,
+                charge_end,
+                robot.robot_id,
+                int(physical_charger_capacity or 1),
+            ):
+                candidate_start += 1
+                continue
             if not _vertex_window_available(
                 reservation_table,
                 target,
@@ -999,6 +1016,7 @@ class PrioritizedMAPFPlanner:
                 "required_charging_steps": duration,
                 "charging_rate": charging_rate,
                 "charging_resource_binding_source": charger_binding_source,
+                "physical_charger_capacity": physical_charger_capacity,
                 "charging_rate_source": (
                     PHYSICAL_CHARGING_POLICY
                     if physical_charger is not None
@@ -1033,6 +1051,11 @@ class PrioritizedMAPFPlanner:
                     target,
                     time_step,
                 )
+                if physical_charger is not None:
+                    charger_reservations.setdefault(
+                        (str(physical_charger.charger_id), time_step),
+                        set(),
+                    ).add(robot.robot_id)
             dwell = [
                 PathStep(t=time_step, position=deepcopy(target))
                 for time_step in range(arrival_time + 1, charge_end + 1)
@@ -1062,27 +1085,33 @@ class PrioritizedMAPFPlanner:
                 for charger in self.chargers
                 if charger.position == action.charging_position
                 and charger.position in self.warehouse_map.charging_zones
-                and ChargerStatus(charger.status) == ChargerStatus.AVAILABLE
             ]
             if len(matching) != 1:
                 raise PathPlanningError(
                     "Legacy charging position must resolve to exactly one "
-                    "available registered physical charger:"
+                    "registered physical charger before status validation:"
                     f"matches={len(matching)}"
                 )
+            if ChargerStatus(matching[0].status) != ChargerStatus.AVAILABLE:
+                raise PathPlanningError(
+                    "Legacy charging position resolves to an unavailable "
+                    f"physical charger:{matching[0].charger_id}"
+                )
             return matching[0], "legacy_unique_position"
-        charger = next(
-            (
-                candidate
-                for candidate in self.chargers
-                if candidate.charger_id == action.charger_id
-            ),
-            None,
-        )
-        if charger is None:
+        matching_ids = [
+            candidate
+            for candidate in self.chargers
+            if candidate.charger_id == action.charger_id
+        ]
+        if not matching_ids:
             raise PathPlanningError(
                 f"Declared physical charger is not registered:{action.charger_id}"
             )
+        if len(matching_ids) > 1:
+            raise PathPlanningError(
+                f"Declared physical charger ID is duplicated:{action.charger_id}"
+            )
+        charger = matching_ids[0]
         if action.charging_position != charger.position:
             raise PathPlanningError(
                 "Declared physical charger position mismatch:"
@@ -1388,6 +1417,27 @@ def _vertex_window_available(
             time_step,
             ignore_robot_id=robot_id,
         )
+        for time_step in range(max(0, int(start_time)), max(0, int(end_time)))
+    )
+
+
+def _charger_window_available(
+    reservations: dict[tuple[str, int], set[str]],
+    charger_id: str,
+    start_time: int,
+    end_time: int,
+    robot_id: str,
+    capacity: int,
+) -> bool:
+    """Return whether one physical charger identity has a free service slot."""
+
+    resolved_capacity = max(1, int(capacity))
+    return all(
+        len(
+            reservations.get((str(charger_id), time_step), set())
+            - {str(robot_id)}
+        )
+        < resolved_capacity
         for time_step in range(max(0, int(start_time)), max(0, int(end_time)))
     )
 

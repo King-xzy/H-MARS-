@@ -45,6 +45,11 @@ class ExperimentTreatment(HmarsBaseModel):
     strict_role_ablation: bool = True
     max_optimization_rounds: int = Field(default=1, ge=0, le=20)
     ablated_agent_roles: tuple[str, ...] = ()
+    # Research runners bind these values explicitly from the preregistered
+    # energy contract.  Interactive presets keep the existing production
+    # defaults until an explicit contract is supplied.
+    baseline_charging_parameters: dict[str, Any] = Field(default_factory=dict)
+    movement_energy_rate_per_edge: float = Field(default=0.2, ge=0.0)
 
     @classmethod
     def preset(
@@ -149,6 +154,13 @@ class ExperimentTreatment(HmarsBaseModel):
             "directive_execution_enabled": self.directive_execution_enabled,
             "structural_actions_enabled": self.structural_actions_enabled,
             "regeneration_enabled": self.regeneration_enabled,
+            "charging_parameters": dict(self.baseline_charging_parameters),
+            "low_battery_threshold": self.baseline_charging_parameters.get(
+                "low_battery_threshold"
+            ),
+            "movement_energy_rate_per_edge": float(
+                self.movement_energy_rate_per_edge
+            ),
         }
 
 

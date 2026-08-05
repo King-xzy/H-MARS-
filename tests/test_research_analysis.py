@@ -13,7 +13,9 @@ from hmars.monitoring.research_campaign import (
     ResearchCampaign,
 )
 from scripts.research.analyze_campaign import (
+    PHYSICAL_ENERGY_EVIDENCE_FIELDS,
     REQUIRED_ANALYSIS_EVIDENCE_FIELDS,
+    _schema_version_at_least,
     _completed_result_summary,
     aggregate_scenario_clusters,
     analyze_campaign,
@@ -22,6 +24,7 @@ from scripts.research.analyze_campaign import (
     complete_blocks,
     friedman_test,
     holm_adjust,
+    load_valid_completed_cases,
     mcnemar_exact,
     paired_binary_values,
     paired_cohen_dz,
@@ -29,6 +32,130 @@ from scripts.research.analyze_campaign import (
     paired_values,
     wilcoxon_signed_rank,
 )
+
+
+def test_physical_energy_evidence_contract_is_version_gated() -> None:
+    assert _schema_version_at_least("2.3", (2, 3)) is True
+    assert _schema_version_at_least("2.2", (2, 3)) is False
+    assert _schema_version_at_least(None, (2, 3)) is False
+    assert {
+        "planning_energy_model_hash",
+        "execution_energy_model_hash",
+        "execution_charging_request_conservation_ok",
+        "execution_duplicate_charging_action_declaration_count",
+    }.issubset(PHYSICAL_ENERGY_EVIDENCE_FIELDS)
+
+
+def _schema_bound_completed_campaign(
+    tmp_path: Path,
+    *,
+    campaign_schema: str,
+    record_schema: str,
+) -> ResearchCampaign:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "input.json").write_text("{}", encoding="utf-8")
+    campaign = ResearchCampaign.create(
+        tmp_path / "campaign",
+        campaign_id="schema-bound-analysis",
+        cases=[
+            {
+                "case_id": "case-1",
+                "parameters": {
+                    "dataset_hash": "dataset-1",
+                    "treatment_id": "M0",
+                },
+            }
+        ],
+        config={
+            "phase": "development",
+            "campaign_schema_version": campaign_schema,
+        },
+        data_paths=[data_dir],
+        git_commit="a" * 40,
+    )
+    claim = campaign.claim_case("case-1", resume=True)
+    artifact = campaign.attempt_output_dir(
+        "case-1",
+        claim.attempt_id or "",
+    ) / "raw.json"
+    artifact.write_text("{}", encoding="utf-8")
+    result = {
+        "schema_version": record_schema,
+        "valid_completed_case": True,
+        "treatment_integrity_valid": True,
+        "integrity_failures": [],
+        "case_id": "case-1",
+        "dataset_hash": "dataset-1",
+        "treatment_id": "M0",
+        "treatment_family": "collaboration",
+        "run_mode": "mock",
+        "repeat": 1,
+        "canonical_score": 0.8,
+        "completion_rate": 1.0,
+        "failed_tasks": 0,
+        "energy_failure_count": 0,
+        "runtime_collision_events": 0,
+        "edge_swap_events": 0,
+        "hard_constraint_feasible": True,
+        "data_origin": "controlled_synthetic_experiment_input",
+    }
+    for field in REQUIRED_ANALYSIS_EVIDENCE_FIELDS:
+        result.setdefault(field, 0)
+    result.update(
+        {
+            "planning_plan_id": "plan-1",
+            "planning_plan_fingerprint": "plan-fingerprint",
+            "simulation_initial_plan_id": "plan-1",
+            "simulation_final_plan_id": "plan-1",
+            "simulation_final_plan_fingerprint": "plan-fingerprint",
+            "replan_chain_continuous": True,
+            "observed_evaluation_weight_hash": "weights",
+            "hard_constraint_feasible": True,
+            "execution_replan_policy": "adaptive_safe",
+        }
+    )
+    campaign.complete_attempt(
+        "case-1",
+        claim.attempt_id or "",
+        result_summary=result,
+        output_paths=[artifact],
+    )
+    return campaign
+
+
+def test_campaign_schema_23_rejects_record_schema_downgrade(
+    tmp_path: Path,
+) -> None:
+    campaign = _schema_bound_completed_campaign(
+        tmp_path,
+        campaign_schema="2.3",
+        record_schema="2.2",
+    )
+
+    valid, excluded = load_valid_completed_cases(campaign.root)
+
+    assert valid == []
+    assert len(excluded) == 1
+    assert "campaign_record_schema_mismatch:2.3->2.2" in excluded[0][
+        "reason"
+    ]
+    assert "missing_required_evidence:" in excluded[0]["reason"]
+
+
+def test_legacy_campaign_schema_22_record_remains_readable(
+    tmp_path: Path,
+) -> None:
+    campaign = _schema_bound_completed_campaign(
+        tmp_path,
+        campaign_schema="2.2",
+        record_schema="2.2",
+    )
+
+    valid, excluded = load_valid_completed_cases(campaign.root)
+
+    assert len(valid) == 1
+    assert excluded == []
 
 
 def _case(dataset: str, treatment: str, score: float, success: bool = True):

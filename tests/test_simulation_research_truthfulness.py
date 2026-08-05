@@ -356,6 +356,7 @@ def test_declared_physical_charger_is_used_at_shared_location() -> None:
         ],
     )
     state = _state()
+    state.chargers[0].charging_rate = 1
     state.chargers.append(
         Charger(
             charger_id="c2",
@@ -376,10 +377,78 @@ def test_declared_physical_charger_is_used_at_shared_location() -> None:
 
     robot = store.get_robot("r1")
     outcome = next(iter(robot.metadata["charging_action_outcomes"].values()))
-    assert outcome["status"] == "executed"
+    assert outcome["status"] == "executing"
+    assert outcome["charging_rate"] == 10
     assert outcome["charger_id"] == "c2"
+    assert robot.battery == 30
     assert store.charger_state["c2"]["occupants"] == {"r1"}
     assert store.charger_state["c1"]["occupants"] == set()
+
+
+def test_runtime_never_double_supplies_one_colocated_charger_identity() -> None:
+    def run_case(charger_ids: tuple[str, str]) -> list[float]:
+        position = Position(x=0, y=0)
+        state = _state(
+            metadata={
+                "facility_capacities": {
+                    "charging_zones": {"0,0": 2},
+                }
+            }
+        )
+        state.robots[0].battery = 20
+        state.robots.append(
+            Robot(
+                robot_id="r2",
+                position=position,
+                battery=20,
+                max_payload=10,
+                status=RobotStatus.IDLE,
+            )
+        )
+        state.chargers = [
+            Charger(
+                charger_id=charger_id,
+                position=position,
+                charging_rate=10,
+            )
+            for charger_id in ("c1", "c2")
+        ]
+        plan = GlobalSchedulePlan(
+            plan_id="runtime-per-id-capacity",
+            strategy_name="test",
+            assignments=[],
+            robot_schedules=[
+                RobotTaskSequence(
+                    robot_id=f"r{index}",
+                    charging_actions=[
+                        ChargingAction(
+                            planned_start_time=0,
+                            planned_end_time=2,
+                            battery_before=20,
+                            battery_after=40,
+                            charging_position=position,
+                            charger_id=charger_id,
+                        )
+                    ],
+                )
+                for index, charger_id in enumerate(charger_ids, start=1)
+            ],
+        )
+        store = RuntimeStateStore(
+            RuntimeStateBuilder().build_robot_states(state, plan),
+            [],
+            active_plan=plan,
+            warehouse_state=state,
+        )
+
+        ExecutionEngine().step(0, plan, store)
+
+        return sorted(
+            [store.get_robot("r1").battery, store.get_robot("r2").battery]
+        )
+
+    assert run_case(("c1", "c2")) == [30.0, 30.0]
+    assert run_case(("c1", "c1")) == [20.0, 30.0]
 
 
 def test_declared_charger_at_other_position_does_not_fall_back() -> None:
@@ -427,6 +496,369 @@ def test_declared_charger_at_other_position_does_not_fall_back() -> None:
     assert robot.battery == 20
     assert store.charger_state["c1"]["occupants"] == set()
     assert store.charger_state["c2"]["occupants"] == set()
+
+
+def test_runtime_duplicate_charger_identity_is_explicitly_unserved() -> None:
+    action = ChargingAction(
+        planned_start_time=0,
+        planned_end_time=2,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+        charger_id="c1",
+    )
+    plan, store, engine = _charging_only_runtime(
+        action,
+        battery=20,
+        chargers=[
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            ),
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            ),
+        ],
+    )
+
+    engine.step(0, plan, store)
+
+    outcome = next(
+        iter(store.get_robot("r1").metadata["charging_action_outcomes"].values())
+    )
+    assert store.get_robot("r1").battery == 20
+    assert outcome["status"] == "unserved"
+    assert outcome["failure_code"] == "charging_resource_duplicate_id"
+
+
+def test_runtime_out_of_zone_charger_is_explicitly_unserved() -> None:
+    position = Position(x=1, y=0)
+    action = ChargingAction(
+        planned_start_time=0,
+        planned_end_time=2,
+        battery_before=20,
+        battery_after=40,
+        charging_position=position,
+        charger_id="outside",
+    )
+    plan = GlobalSchedulePlan(
+        plan_id="out-of-zone-charge",
+        strategy_name="test",
+        assignments=[],
+        robot_schedules=[
+            RobotTaskSequence(robot_id="r1", charging_actions=[action])
+        ],
+    )
+    state = _state()
+    state.robots[0].position = position
+    state.robots[0].battery = 20
+    state.chargers = [
+        Charger(
+            charger_id="outside",
+            position=position,
+            charging_rate=10,
+        )
+    ]
+    store = RuntimeStateStore(
+        RuntimeStateBuilder().build_robot_states(state, plan),
+        [],
+        active_plan=plan,
+        warehouse_state=state,
+    )
+
+    ExecutionEngine().step(0, plan, store)
+
+    outcome = next(
+        iter(store.get_robot("r1").metadata["charging_action_outcomes"].values())
+    )
+    assert store.get_robot("r1").battery == 20
+    assert outcome["status"] == "unserved"
+    assert outcome["failure_code"] == (
+        "charging_resource_not_registered_on_map"
+    )
+
+
+def _charging_only_runtime(
+    action: ChargingAction,
+    *,
+    battery: float,
+    chargers: list[Charger],
+) -> tuple[GlobalSchedulePlan, RuntimeStateStore, ExecutionEngine]:
+    plan = GlobalSchedulePlan(
+        plan_id="physical-runtime",
+        strategy_name="test",
+        assignments=[],
+        robot_schedules=[
+            RobotTaskSequence(robot_id="r1", charging_actions=[action])
+        ],
+    )
+    state = _state()
+    state.robots[0].battery = battery
+    state.chargers = chargers
+    store = RuntimeStateStore(
+        RuntimeStateBuilder().build_robot_states(state, plan),
+        [],
+        active_plan=plan,
+        warehouse_state=state,
+    )
+    return plan, store, ExecutionEngine()
+
+
+def test_runtime_charging_is_terminal_only_after_window_end() -> None:
+    action = ChargingAction(
+        planned_start_time=0,
+        planned_end_time=3,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+        charger_id="c1",
+    )
+    plan, store, engine = _charging_only_runtime(
+        action,
+        battery=20,
+        chargers=[
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            )
+        ],
+    )
+
+    engine.step(0, plan, store)
+    outcome = next(
+        iter(store.get_robot("r1").metadata["charging_action_outcomes"].values())
+    )
+    assert store.get_robot("r1").battery == 30
+    assert outcome["status"] == "executing"
+    engine.step(1, plan, store)
+    assert store.get_robot("r1").battery == 40
+    assert outcome["status"] == "target_reached_holding"
+    engine.step(2, plan, store)
+    assert store.get_robot("r1").battery == 40
+    assert outcome["status"] == "target_reached_holding"
+    engine.step(3, plan, store)
+    assert outcome["status"] == "executed"
+    assert outcome["completion_delta"] == 0
+    assert outcome["slack_steps"] == 1
+
+
+def test_simulation_early_stop_waits_for_post_task_charging_window() -> None:
+    position = Position(x=0, y=0)
+    action = ChargingAction(
+        planned_start_time=1,
+        planned_end_time=3,
+        battery_before=50,
+        battery_after=70,
+        charging_position=position,
+        charger_id="c1",
+        anchor_task_id="t1",
+    )
+    assignment = _assignment("t1", "r1", [(0, 0, 0)])
+    record = GlobalTaskRecord(
+        task_id="t1",
+        order_id="o1",
+        wave_id="w1",
+        pickup=position,
+        delivery=position,
+        deadline=20,
+        assigned_robot="r1",
+        planned_start_time=0,
+        planned_end_time=0,
+        status=TaskStatus.ASSIGNED,
+    )
+    plan = GlobalSchedulePlan(
+        plan_id="post-task-charge",
+        strategy_name="test",
+        assignments=[assignment],
+        task_records=[record],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                task_sequence=["t1"],
+                charging_actions=[action],
+            )
+        ],
+    )
+    state = _state()
+
+    result = SimulationService(
+        SimulationConfig(
+            end_time=3,
+            enable_event_injection=False,
+            enable_replanning=False,
+        )
+    ).run(state, plan)
+
+    assert result.task_metrics["completed_tasks"] == 1
+    assert result.frames[-1].time_step == 3
+    assert result.metrics["early_stop_reason"] == "all_tasks_completed"
+    assert result.energy_metrics["planned_charging_action_count"] == 1
+    assert result.energy_metrics["executed_charging_action_count"] == 1
+    assert result.energy_metrics["unserved_charging_request_count"] == 0
+    execution_model = result.metrics["execution_energy_model"]
+    assert execution_model["scope"] == "simulation_execution"
+    assert execution_model["is_planning_estimator"] is False
+    assert execution_model["parameters"][
+        "movement_energy_rate_per_edge"
+    ] == 0.2
+    assert result.energy_metrics["execution_energy_model"] == execution_model
+    outcome = next(
+        iter(
+            result.frames[-1]
+            .robot_states[0]
+            .metadata["charging_action_outcomes"]
+            .values()
+        )
+    )
+    assert outcome["status"] == "executed"
+    assert outcome["completion_delta"] == 0
+
+
+def test_runtime_underduration_records_only_physical_energy_and_shortfall() -> None:
+    action = ChargingAction(
+        planned_start_time=0,
+        planned_end_time=2,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+        charger_id="c1",
+    )
+    plan, store, engine = _charging_only_runtime(
+        action,
+        battery=20,
+        chargers=[
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=6,
+            )
+        ],
+    )
+
+    for time_step in range(3):
+        engine.step(time_step, plan, store)
+
+    robot = store.get_robot("r1")
+    outcome = next(iter(robot.metadata["charging_action_outcomes"].values()))
+    assert robot.battery == 32
+    assert robot.charging_energy_received == 12
+    assert outcome["status"] == "executed_with_energy_shortfall"
+    assert outcome["completion_delta"] == 8
+    assert outcome["required_steps"] == 4
+
+
+def test_runtime_battery_deviation_cannot_receive_declared_paper_target() -> None:
+    action = ChargingAction(
+        planned_start_time=0,
+        planned_end_time=2,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+        charger_id="c1",
+    )
+    plan, store, engine = _charging_only_runtime(
+        action,
+        battery=10,
+        chargers=[
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            )
+        ],
+    )
+
+    for time_step in range(3):
+        engine.step(time_step, plan, store)
+
+    robot = store.get_robot("r1")
+    outcome = next(iter(robot.metadata["charging_action_outcomes"].values()))
+    assert robot.battery == 30
+    assert outcome["observed_battery_before"] == 10
+    assert outcome["runtime_required_steps"] == 3
+    assert outcome["completion_delta"] == 10
+
+
+def test_runtime_overlapping_actions_never_double_credit_energy() -> None:
+    actions = [
+        ChargingAction(
+            planned_start_time=0,
+            planned_end_time=2,
+            battery_before=20,
+            battery_after=target,
+            charging_position=Position(x=0, y=0),
+            charger_id=charger_id,
+        )
+        for charger_id, target in (("c1", 40), ("c2", 50))
+    ]
+    plan = GlobalSchedulePlan(
+        plan_id="overlap-runtime",
+        strategy_name="test",
+        assignments=[],
+        robot_schedules=[
+            RobotTaskSequence(robot_id="r1", charging_actions=actions)
+        ],
+    )
+    state = _state()
+    state.robots[0].battery = 20
+    state.chargers = [
+        Charger(
+            charger_id=charger_id,
+            position=Position(x=0, y=0),
+            charging_rate=20,
+        )
+        for charger_id in ("c1", "c2")
+    ]
+    store = RuntimeStateStore(
+        RuntimeStateBuilder().build_robot_states(state, plan),
+        [],
+        active_plan=plan,
+        warehouse_state=state,
+    )
+
+    ExecutionEngine().step(0, plan, store)
+
+    robot = store.get_robot("r1")
+    outcomes = robot.metadata["charging_action_outcomes"].values()
+    assert robot.battery == 20
+    assert robot.charging_energy_received == 0
+    assert {item["reason"] for item in outcomes} == {
+        "charging_action_overlap"
+    }
+
+
+def test_runtime_legacy_shared_position_is_ambiguous_and_unserved() -> None:
+    action = ChargingAction(
+        planned_start_time=0,
+        planned_end_time=2,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+    )
+    plan, store, engine = _charging_only_runtime(
+        action,
+        battery=20,
+        chargers=[
+            Charger(
+                charger_id=charger_id,
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            )
+            for charger_id in ("c1", "c2")
+        ],
+    )
+
+    engine.step(0, plan, store)
+
+    robot = store.get_robot("r1")
+    outcome = next(iter(robot.metadata["charging_action_outcomes"].values()))
+    assert robot.battery == 20
+    assert outcome["status"] == "unserved"
+    assert outcome["reason"] == "charging_resource_identity_ambiguous"
 
 
 def test_infeasible_paper_charging_is_reported_as_unserved_not_applied() -> None:

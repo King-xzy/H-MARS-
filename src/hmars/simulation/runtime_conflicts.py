@@ -18,7 +18,7 @@ from itertools import combinations
 from typing import Any
 
 from hmars.core.models import Charger, Position, WarehouseMap
-from hmars.core.resource_capacity import capacity_for
+from hmars.core.resource_capacity import resource_capacity_map
 from hmars.simulation.schemas import RuntimeRobotState, SimulationFrame
 
 
@@ -348,26 +348,18 @@ class RuntimeConflictAnalyzer:
         return samples
 
     def _resource_cells(self) -> dict[tuple[int, int], dict[str, Any]]:
-        cells: dict[tuple[int, int], dict[str, Any]] = {}
-        if self.warehouse_map is not None:
-            for resource_type, positions in (
-                ("workstation", self.warehouse_map.workstations),
-                ("delivery", self.warehouse_map.delivery_points),
-                ("charging_zone", self.warehouse_map.charging_zones),
-            ):
-                for position in positions:
-                    key = _position_key(position)
-                    cells[key] = {
-                        "resource_type": resource_type,
-                        "capacity": self._capacity(resource_type, key),
-                    }
-        for charger in self.chargers:
-            key = _position_key(charger.position)
-            cells[key] = {
-                "resource_type": "charger",
-                "capacity": self._capacity("charger", key),
+        capacities, resource_types = resource_capacity_map(
+            self.warehouse_map,
+            self.chargers,
+            defaults=self.default_capacities,
+        )
+        return {
+            location: {
+                "resource_type": resource_types[location],
+                "capacity": capacity,
             }
-        return cells
+            for location, capacity in capacities.items()
+        }
 
     def _narrow_aisle_resources(self) -> list[dict[str, Any]]:
         """Return logical aisle groups with explicit, positive capacities."""
@@ -405,12 +397,6 @@ class RuntimeConflictAnalyzer:
                 }
             )
         return resources
-
-    def _capacity(self, resource_type: str, location: tuple[int, int]) -> int:
-        default = self.default_capacities[resource_type]
-        metadata = self.warehouse_map.metadata if self.warehouse_map is not None else {}
-        return capacity_for(metadata, resource_type, location, default)
-
 
 def _sample(
     *,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import hashlib
 import math
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,7 +28,7 @@ from hmars.algorithms.charging_physics import (
     required_charging_steps,
 )
 from hmars.algorithms.ortools_allocator import ORToolsAllocator
-from hmars.core.enums import RobotStatus, TaskStatus
+from hmars.core.enums import ChargerStatus, RobotStatus, TaskStatus
 from hmars.core.models import (
     BatteryPoint,
     Charger,
@@ -44,7 +45,10 @@ from hmars.core.models import (
     WarehouseMap,
 )
 from hmars.core.output_paths import resolve_output_path
-from hmars.core.resource_capacity import resource_capacity_map
+from hmars.core.resource_capacity import (
+    physical_charger_capacity_for,
+    resource_capacity_map,
+)
 from hmars.utils.geometry import manhattan_distance
 from hmars.utils.time_utils import utc_now_str
 
@@ -82,12 +86,21 @@ class TaskAllocationConfig:
 class _ChargingResourceCalendar:
     """Capacity-aware charging reservations shared by every wave in a plan."""
 
-    def __init__(self, capacities: dict[tuple[int, int], int] | None = None):
+    def __init__(
+        self,
+        capacities: dict[tuple[int, int], int] | None = None,
+        charger_capacities: dict[str, int] | None = None,
+    ):
         self.capacities = {
             (int(location[0]), int(location[1])): max(1, int(capacity))
             for location, capacity in (capacities or {}).items()
         }
         self.occupancy: dict[tuple[int, int, int], int] = {}
+        self.charger_capacities = {
+            str(charger_id): max(1, int(capacity))
+            for charger_id, capacity in (charger_capacities or {}).items()
+        }
+        self.charger_occupancy: dict[tuple[str, int], int] = {}
 
     @classmethod
     def from_warehouse_map(
@@ -106,11 +119,31 @@ class _ChargingResourceCalendar:
             (int(position.x), int(position.y))
             for position in warehouse_map.charging_zones
         }
+        physical_chargers = tuple(chargers or ())
+        charger_id_counts = Counter(
+            str(charger.charger_id) for charger in physical_chargers
+        )
+        registered_locations = {
+            (int(position.x), int(position.y))
+            for position in warehouse_map.charging_zones
+        }
         return cls(
             {
                 location: capacities.get(location, 1)
                 for location in charging_locations
-            }
+            },
+            {
+                str(charger.charger_id): physical_charger_capacity_for(
+                    warehouse_map.metadata,
+                    (int(charger.position.x), int(charger.position.y)),
+                    1,
+                )
+                for charger in physical_chargers
+                if charger_id_counts[str(charger.charger_id)] == 1
+                and (int(charger.position.x), int(charger.position.y))
+                in registered_locations
+                and ChargerStatus(charger.status) == ChargerStatus.AVAILABLE
+            },
         )
 
     def reserve_earliest(
@@ -219,8 +252,9 @@ class _ChargingResourceCalendar:
                 + travel_time
                 + approach_buffer
             )
-            start_time = self._first_available_start(
+            start_time = self._first_available_physical_start(
                 candidate.charger.position,
+                candidate.charger.charger_id,
                 earliest_start,
                 duration,
                 approach_buffer,
@@ -259,7 +293,50 @@ class _ChargingResourceCalendar:
         for time_step in range(start_time - approach_buffer, end_time):
             key = (location[0], location[1], time_step)
             self.occupancy[key] = self.occupancy.get(key, 0) + 1
+        for time_step in range(start_time, end_time):
+            key = (str(selected.charger.charger_id), time_step)
+            self.charger_occupancy[key] = (
+                self.charger_occupancy.get(key, 0) + 1
+            )
         return selected, start_time, end_time, duration
+
+    def _first_available_physical_start(
+        self,
+        zone: Position,
+        charger_id: str,
+        earliest_start: int,
+        duration: int,
+        approach_buffer: int,
+    ) -> int:
+        """Find a slot satisfying both cell and physical-device capacity."""
+
+        location = (int(zone.x), int(zone.y))
+        location_capacity = self.capacities.get(location, 1)
+        physical_capacity = self.charger_capacities.get(str(charger_id), 1)
+        start_time = max(0, int(earliest_start))
+        while True:
+            location_occupied = any(
+                self.occupancy.get(
+                    (location[0], location[1], time_step),
+                    0,
+                )
+                >= location_capacity
+                for time_step in range(
+                    start_time - approach_buffer,
+                    start_time + duration,
+                )
+            )
+            charger_occupied = any(
+                self.charger_occupancy.get(
+                    (str(charger_id), time_step),
+                    0,
+                )
+                >= physical_capacity
+                for time_step in range(start_time, start_time + duration)
+            )
+            if not location_occupied and not charger_occupied:
+                return start_time
+            start_time += 1
 
     def _first_available_start(
         self,

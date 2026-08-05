@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+import math
 from copy import deepcopy
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
@@ -13,6 +16,7 @@ from hmars.algorithms.battery_model import BatteryModel
 from hmars.algorithms.charger_selection import (
     select_nearest_reachable_charger,
 )
+from hmars.algorithms.charging_physics import PHYSICAL_CHARGING_POLICY
 from hmars.algorithms.charging_scheduler import ChargingDecision, ChargingScheduler
 from hmars.algorithms.energy_risk import EnergyRiskAnalyzer
 from hmars.algorithms.opportunity_charging import OpportunityChargingAdvisor
@@ -33,6 +37,68 @@ class ChargingAnalysisConfig:
     enable_opportunity_charging: bool = True
     opportunity_threshold: float = 55.0
     near_charger_distance: int = 6
+    # Keep newly added model parameters after the original seven positional
+    # fields.  Older callers constructed this config positionally, so inserting
+    # fields above ``enable_opportunity_charging`` silently changed semantics.
+    base_consumption_rate: float = 0.35
+    payload_consumption_rate: float = 0.03
+    turn_consumption_rate: float = 0.05
+    congestion_consumption_rate: float = 0.10
+
+    def __post_init__(self) -> None:
+        """Reject unsafe or non-reproducible energy configuration values."""
+
+        if not isinstance(self.enable_opportunity_charging, bool):
+            raise ValueError("enable_opportunity_charging must be a boolean")
+        bounded_names = (
+            "low_battery_threshold",
+            "safe_battery_threshold",
+            "critical_battery_threshold",
+            "reserve_battery",
+            "opportunity_threshold",
+        )
+        for name in bounded_names:
+            _require_finite_config_number(
+                name,
+                getattr(self, name),
+                minimum=0.0,
+                maximum=100.0,
+            )
+
+        _require_finite_config_number(
+            "base_consumption_rate",
+            self.base_consumption_rate,
+            minimum=0.0,
+            minimum_exclusive=True,
+        )
+        for name in (
+            "payload_consumption_rate",
+            "turn_consumption_rate",
+            "congestion_consumption_rate",
+        ):
+            _require_finite_config_number(
+                name,
+                getattr(self, name),
+                minimum=0.0,
+            )
+
+        if not (
+            float(self.critical_battery_threshold)
+            <= float(self.low_battery_threshold)
+            <= float(self.safe_battery_threshold)
+        ):
+            raise ValueError(
+                "battery thresholds must satisfy "
+                "critical_battery_threshold <= low_battery_threshold "
+                "<= safe_battery_threshold"
+            )
+        if isinstance(self.near_charger_distance, bool) or not isinstance(
+            self.near_charger_distance,
+            int,
+        ):
+            raise ValueError("near_charger_distance must be a nonnegative integer")
+        if self.near_charger_distance < 0:
+            raise ValueError("near_charger_distance must be a nonnegative integer")
 
 
 class ChargingService:
@@ -43,6 +109,10 @@ class ChargingService:
 
         self.config = config or ChargingAnalysisConfig()
         self.battery_model = BatteryModel(
+            base_rate=self.config.base_consumption_rate,
+            payload_rate=self.config.payload_consumption_rate,
+            turn_rate=self.config.turn_consumption_rate,
+            congestion_rate=self.config.congestion_consumption_rate,
             low_battery_threshold=self.config.low_battery_threshold,
             safe_battery_threshold=self.config.safe_battery_threshold,
             reserve_battery=self.config.reserve_battery,
@@ -62,7 +132,13 @@ class ChargingService:
         """Analyze one plan and write energy/charging evidence into it."""
 
         updated = deepcopy(plan)
-        energy_analysis = self.energy_analyzer.analyze_plan(updated, state.robots, tasks)
+        energy_analysis = self.energy_analyzer.analyze_plan(
+            updated,
+            state.robots,
+            tasks,
+            state.chargers,
+            state.warehouse_map,
+        )
         charging_decisions = self.scheduler.schedule_charging(state.robots, state.chargers, energy_analysis)
         assigned_robot_ids = {assignment.robot_id for assignment in updated.assignments}
         opportunity_decisions: list[ChargingDecision] = []
@@ -165,6 +241,13 @@ class ChargingService:
                 "charging_recommended_robot_ids": sorted({decision.robot_id for decision in decisions}),
                 "charging_decisions": [asdict(decision) for decision in decisions],
                 "energy_robot_details": energy_analysis["robot_energy_details"],
+                "planning_energy_model": deepcopy(
+                    energy_analysis["planning_energy_model"]
+                ),
+                "charging_scheduler_parameters": asdict(self.config),
+                "charging_physics_policy": energy_analysis[
+                    "charging_physics_policy"
+                ],
                 # This key is always present on newly analyzed plans.  ``None``
                 # is an explicit fail-closed result and prevents downstream
                 # Agents from guessing a charger from historical plan actions.
@@ -261,6 +344,9 @@ def _build_energy_action_candidate(
             "charge_origin": origin.model_dump(mode="json"),
             "static_path_distance": selected.path_distance,
             "selection_policy": selected.policy,
+            "charging_physics_policy": PHYSICAL_CHARGING_POLICY,
+            "charging_rate": float(selected.charger.charging_rate),
+            "charging_rate_source": "registered_physical_charger",
             "registered": True,
             "available": True,
             "reachable": True,
@@ -279,12 +365,31 @@ def _build_energy_action_candidate(
 def save_charging_analysis_result(result: dict[str, Any], output_dir: str = "outputs/schedules") -> str:
     """Save charging analysis result as JSON and return the file path."""
 
+    serialized = json.dumps(
+        _to_jsonable(result),
+        ensure_ascii=False,
+        indent=2,
+        allow_nan=False,
+    ) + "\n"
     target_dir = resolve_output_path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     timestamp = utc_now_str().replace(":", "").replace("-", "").replace(".", "")
     output_path = target_dir / f"charging_analysis_result_{timestamp}.json"
-    with output_path.open("w", encoding="utf-8") as file:
-        json.dump(_to_jsonable(result), file, ensure_ascii=False, indent=2)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{output_path.name}.",
+        suffix=".tmp",
+        dir=target_dir,
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as file:
+            file.write(serialized)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_path, output_path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
     return str(output_path)
 
 
@@ -298,3 +403,26 @@ def _to_jsonable(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: _to_jsonable(item) for key, item in value.items()}
     return value
+
+
+def _require_finite_config_number(
+    name: str,
+    value: Any,
+    *,
+    minimum: float,
+    maximum: float | None = None,
+    minimum_exclusive: bool = False,
+) -> None:
+    """Validate one numeric configuration value without accepting booleans."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"{name} must be a finite number")
+    if minimum_exclusive and numeric <= minimum:
+        raise ValueError(f"{name} must be greater than {minimum:g}")
+    if not minimum_exclusive and numeric < minimum:
+        raise ValueError(f"{name} must be at least {minimum:g}")
+    if maximum is not None and numeric > maximum:
+        raise ValueError(f"{name} must be at most {maximum:g}")

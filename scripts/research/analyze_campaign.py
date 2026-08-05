@@ -130,6 +130,47 @@ REQUIRED_ANALYSIS_EVIDENCE_FIELDS = (
     "execution_replan_time_seconds",
     "execution_replan_policy",
 )
+PHYSICAL_ENERGY_EVIDENCE_FIELDS = (
+    "energy_evidence_schema_version",
+    "expected_energy_contract_hash",
+    "planning_charging_physics_policy",
+    "planning_energy_model_id",
+    "planning_energy_model_scope",
+    "planning_energy_model_parameters",
+    "planning_energy_model_hash",
+    "planning_charging_scheduler_parameters",
+    "planning_charging_scheduler_parameters_hash",
+    "execution_energy_model_id",
+    "execution_energy_model_scope",
+    "execution_energy_model_parameters",
+    "execution_energy_model_hash",
+    "execution_charging_request_lifecycle_version",
+    "execution_initial_planned_charging_request_count",
+    "execution_adopted_replan_charging_request_count",
+    "execution_effective_charging_request_count",
+    "execution_executed_charging_request_count",
+    "execution_cancelled_charging_request_count",
+    "execution_unserved_charging_request_count",
+    "execution_charging_energy_shortfall_count",
+    "execution_charging_energy_shortfall_total",
+    "execution_orphan_charging_outcome_count",
+    "execution_duplicate_charging_action_declaration_count",
+    "execution_charging_request_conservation_ok",
+    "execution_charging_request_conservation_delta",
+    "execution_charging_request_lifecycle_record_count",
+    "execution_charging_request_lifecycle_hash",
+)
+
+
+def _schema_version_at_least(value: Any, minimum: tuple[int, int]) -> bool:
+    """Compare the numeric major/minor prefix without breaking legacy evidence."""
+
+    parts = str(value or "").split(".")
+    try:
+        observed = (int(parts[0]), int(parts[1]))
+    except (IndexError, TypeError, ValueError):
+        return False
+    return observed >= minimum
 
 
 def load_valid_completed_cases(
@@ -216,6 +257,20 @@ def _collect_analysis_records(
     failed_by_id = {
         str(item["case_id"]): item for item in summary.get("failed_cases", [])
     }
+    campaign_config = campaign.manifest.get("config", {})
+    campaign_config = (
+        dict(campaign_config)
+        if isinstance(campaign_config, Mapping)
+        else {}
+    )
+    authoritative_schema = campaign_config.get("campaign_schema_version")
+    authoritative_schema_text = (
+        str(authoritative_schema) if authoritative_schema is not None else ""
+    )
+    campaign_requires_physical_energy = _schema_version_at_least(
+        authoritative_schema,
+        (2, 3),
+    )
     flow: list[dict[str, Any]] = []
     for case in campaign.iter_case_specs():
         case_id = str(case["case_id"])
@@ -276,6 +331,20 @@ def _collect_analysis_records(
             record.setdefault(field, value)
         record.setdefault("case_id", case_id)
         reasons: list[str] = []
+        record_schema = record.get("schema_version")
+        if (
+            authoritative_schema_text
+            and str(record_schema or "") != authoritative_schema_text
+        ):
+            reasons.append(
+                "campaign_record_schema_mismatch:"
+                f"{authoritative_schema_text}->{record_schema or 'missing'}"
+            )
+        physical_energy_required = (
+            campaign_requires_physical_energy
+            if authoritative_schema_text
+            else _schema_version_at_least(record_schema, (2, 3))
+        )
         if record.get("valid_completed_case") is not True:
             reasons.append("valid_completed_case_false")
         if record.get("treatment_integrity_valid") is not True:
@@ -289,15 +358,32 @@ def _collect_analysis_records(
             reasons.append("mock_mislabeled_as_real")
         if record.get("data_origin") != "controlled_synthetic_experiment_input":
             reasons.append("unregistered_data_origin")
+        required_evidence_fields = list(REQUIRED_ANALYSIS_EVIDENCE_FIELDS)
+        if physical_energy_required:
+            required_evidence_fields.extend(PHYSICAL_ENERGY_EVIDENCE_FIELDS)
         missing_evidence = [
             field
-            for field in REQUIRED_ANALYSIS_EVIDENCE_FIELDS
+            for field in required_evidence_fields
             if field not in record or record.get(field) is None
         ]
         if missing_evidence:
             reasons.append(
                 "missing_required_evidence:" + ",".join(missing_evidence)
             )
+        if physical_energy_required:
+            if (
+                record.get("execution_charging_request_conservation_ok")
+                is not True
+            ):
+                reasons.append("charging_request_lifecycle_not_conserved")
+            for field in (
+                "execution_charging_request_conservation_delta",
+                "execution_orphan_charging_outcome_count",
+                "execution_duplicate_charging_action_declaration_count",
+            ):
+                number = _number_or_none(record.get(field))
+                if number is not None and abs(number) > 1e-12:
+                    reasons.append(f"invalid_physical_energy_evidence:{field}")
         if record.get("replan_chain_continuous") is not True:
             reasons.append("replan_chain_not_continuous")
         if not isinstance(record.get("hard_constraint_feasible"), bool):

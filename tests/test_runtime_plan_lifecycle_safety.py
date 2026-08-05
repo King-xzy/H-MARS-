@@ -29,8 +29,9 @@ from hmars.core.models import (
 )
 from hmars.simulation.execution_engine import (
     ExecutionEngine,
-    _charging_action_id,
+    _charging_action_id as legacy_charging_action_id,
 )
+from hmars.simulation.charging_identity import charging_action_id
 from hmars.simulation.replan_service import (
     _merge_charging_actions,
     _merge_local_plan,
@@ -562,7 +563,13 @@ def test_same_physical_charge_has_one_identity_across_plan_versions() -> None:
         orders=[],
         robots=[_planning_robot("r1", battery=10)],
         shelves=[],
-        chargers=[Charger(charger_id="c1", position=Position(x=0, y=0))],
+        chargers=[
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            )
+        ],
         items=[],
     )
     store = RuntimeStateStore(
@@ -599,18 +606,19 @@ def test_charge_identity_is_legacy_stable_and_physical_charger_specific() -> Non
     )
     expected_legacy_id = "charge:r1:0-3:0,0:10.0000-40.0000"
 
-    assert _charging_action_id("r1", legacy) == expected_legacy_id
+    assert charging_action_id("r1", legacy) == expected_legacy_id
     assert (
-        _charging_action_id(
+        charging_action_id(
             "r1",
             legacy.model_copy(update={"charger_id": None}),
         )
         == expected_legacy_id
     )
-    assert _charging_action_id(
+    assert charging_action_id(
         "r1",
         legacy.model_copy(update={"charger_id": "c1"}),
     ) == f"{expected_legacy_id}:charger=c1"
+    assert legacy_charging_action_id is charging_action_id
 
 
 def test_runtime_charge_merge_keeps_distinct_physical_chargers() -> None:

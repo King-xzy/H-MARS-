@@ -1,5 +1,7 @@
 """Tests for physical, static-path-aware charger selection."""
 
+import pytest
+
 from hmars.algorithms.charger_selection import (
     STATIC_CHARGER_SELECTION_POLICY,
     rank_reachable_chargers,
@@ -130,12 +132,12 @@ def test_empty_or_all_unavailable_chargers_return_no_selection() -> None:
     )
 
 
-def test_equal_distance_candidates_use_stable_id_then_coordinate_order() -> None:
+def test_equal_distance_candidates_use_stable_unique_id_order() -> None:
     origin = Position(x=2, y=2)
     candidates = [
         _charger("charger_b", 2, 3),
         _charger("charger_a", 3, 2),
-        _charger("charger_a", 1, 2),
+        _charger("charger_c", 1, 2),
     ]
     warehouse_map = _warehouse_map(charging_zones=[charger.position for charger in candidates])
 
@@ -143,9 +145,51 @@ def test_equal_distance_candidates_use_stable_id_then_coordinate_order() -> None
     reversed_input = rank_reachable_chargers(origin, list(reversed(candidates)), warehouse_map)
 
     expected_keys = [
-        (1, "charger_a", 1, 2),
         (1, "charger_a", 3, 2),
         (1, "charger_b", 2, 3),
+        (1, "charger_c", 1, 2),
     ]
     assert [candidate.selection_key for candidate in forward] == expected_keys
     assert [candidate.selection_key for candidate in reversed_input] == expected_keys
+
+
+def test_duplicate_physical_charger_identity_is_fail_closed() -> None:
+    origin = Position(x=0, y=0)
+    duplicates = [
+        _charger("duplicate", 1, 0),
+        _charger("duplicate", 2, 0),
+    ]
+    warehouse_map = _warehouse_map(
+        charging_zones=[charger.position for charger in duplicates]
+    )
+
+    assert rank_reachable_chargers(origin, duplicates, warehouse_map) == ()
+    assert (
+        select_nearest_reachable_charger(
+            origin,
+            duplicates,
+            warehouse_map,
+        )
+        is None
+    )
+
+
+def test_charger_identity_is_trimmed_before_selection_and_duplicate_check() -> None:
+    origin = Position(x=0, y=0)
+    spaced = _charger(" c1 ", 1, 0)
+    assert spaced.charger_id == "c1"
+    duplicate = _charger("c1", 2, 0)
+    warehouse_map = _warehouse_map(
+        charging_zones=[spaced.position, duplicate.position]
+    )
+
+    assert rank_reachable_chargers(
+        origin,
+        [spaced, duplicate],
+        warehouse_map,
+    ) == ()
+
+
+def test_charger_identity_rejects_whitespace_only_values() -> None:
+    with pytest.raises(ValueError, match="charger_id"):
+        _charger("   ", 1, 0)

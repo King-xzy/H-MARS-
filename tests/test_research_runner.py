@@ -149,6 +149,38 @@ class FakeExecutor:
                 "energy_infeasible_assignment_count": 0,
                 "charging_decision_count": 0,
                 "queue_for_charging_count": 0,
+                "charging_physics_policy": (
+                    "physical_charger_rate_decimal_v1"
+                ),
+                "planning_energy_model": {
+                    "model_id": (
+                        "hmars.planning_energy."
+                        "conservative_task_estimator.v1"
+                    ),
+                    "scope": "planning",
+                    "parameters": {
+                        "base_consumption_rate": 0.35,
+                        "payload_consumption_rate": 0.03,
+                        "turn_consumption_rate": 0.05,
+                        "congestion_consumption_rate": 0.10,
+                        "low_battery_threshold": 30.0,
+                        "safe_battery_threshold": 45.0,
+                        "reserve_battery": 10.0,
+                    },
+                },
+                "charging_scheduler_parameters": {
+                    "low_battery_threshold": 30.0,
+                    "safe_battery_threshold": 45.0,
+                    "critical_battery_threshold": 15.0,
+                    "reserve_battery": 10.0,
+                    "enable_opportunity_charging": True,
+                    "opportunity_threshold": 55.0,
+                    "near_charger_distance": 6,
+                    "base_consumption_rate": 0.35,
+                    "payload_consumption_rate": 0.03,
+                    "turn_consumption_rate": 0.05,
+                    "congestion_consumption_rate": 0.10,
+                },
                 "traffic_conflict_count": 0,
                 "traffic_vertex_conflict_count": 0,
                 "traffic_edge_conflict_count": 0,
@@ -224,6 +256,29 @@ class FakeExecutor:
                     "energy_failure_count": 0,
                     "charging_action_count": 0,
                     "unserved_charging_request_count": 0,
+                    "execution_energy_model": {
+                        "model_id": (
+                            "hmars.simulation_energy.runtime_edge_meter.v1"
+                        ),
+                        "scope": "simulation_execution",
+                        "parameters": {
+                            "movement_energy_rate_per_edge": 0.2,
+                            "idle_energy_rate_per_step": 0.0,
+                        },
+                    },
+                    "charging_request_lifecycle_version": "1.0",
+                    "initial_planned_charging_request_count": 0,
+                    "adopted_replan_charging_request_count": 0,
+                    "effective_charging_request_count": 0,
+                    "executed_charging_action_count": 0,
+                    "cancelled_charging_request_count": 0,
+                    "charging_energy_shortfall_count": 0,
+                    "charging_energy_shortfall_total": 0.0,
+                    "orphan_charging_outcome_count": 0,
+                    "duplicate_charging_action_declaration_count": 0,
+                    "charging_request_conservation_ok": True,
+                    "charging_request_conservation_delta": 0,
+                    "charging_request_lifecycle": [],
                 },
                 "runtime_conflict_report": {
                     "runtime_collision_events": 0,
@@ -362,6 +417,18 @@ def test_campaign_preregisters_isolated_runtime_contract(tmp_path: Path) -> None
         config["research_runtime_contract"]["include_system_site_packages"]
         is False
     )
+    energy = config["expected_energy_contract"]
+    assert energy["physical_charging_policy"] == (
+        "physical_charger_rate_decimal_v1"
+    )
+    assert energy["planning_baseline"]["parameters"][
+        "base_consumption_rate"
+    ] == 0.35
+    assert energy["execution_baseline"]["parameters"] == {
+        "movement_energy_rate_per_edge": 0.2,
+        "idle_energy_rate_per_step": 0.0,
+    }
+    assert config["expected_energy_contract_hash"] == energy["contract_hash"]
 
 
 def test_campaign_resume_rejects_runtime_drift_before_case_claim(
@@ -2883,6 +2950,93 @@ def test_missing_required_runtime_metric_is_invalid_not_zero(
     ) in summary["integrity_failures"]
 
 
+def test_physical_energy_models_are_persisted_and_fail_closed_on_drift(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["treatment_integrity_valid"] is True
+    assert summary["planning_energy_model_hash"]
+    assert summary["planning_charging_scheduler_parameters_hash"]
+    assert summary["execution_energy_model_hash"]
+    assert summary["planning_charging_physics_policy"] == (
+        "physical_charger_rate_decimal_v1"
+    )
+    assert summary["execution_charging_request_conservation_ok"] is True
+
+    scheduling["best_plan"]["metrics"]["planning_energy_model"][
+        "parameters"
+    ]["base_consumption_rate"] = 0.99
+    drifted = _summarize(case, scheduling, simulation)
+
+    assert drifted["treatment_integrity_valid"] is False
+    assert any(
+        item.startswith(
+            "energy_model_parameter_drift:planning.energy_model."
+            "base_consumption_rate"
+        )
+        for item in drifted["integrity_failures"]
+    )
+
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    scheduling["best_plan"]["metrics"][
+        "charging_scheduler_parameters"
+    ]["critical_battery_threshold"] = 16.0
+    scheduler_drift = _summarize(case, scheduling, simulation)
+    assert scheduler_drift["treatment_integrity_valid"] is False
+    assert (
+        "charging_scheduler_parameter_drift:"
+        "critical_battery_threshold:15.0->16.0"
+    ) in scheduler_drift["integrity_failures"]
+
+
+def test_charging_request_lifecycle_is_fail_closed_on_bad_reconciliation(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    energy = simulation["result"]["energy_metrics"]
+    energy["charging_request_conservation_ok"] = False
+    energy["charging_request_conservation_delta"] = 1
+    energy["orphan_charging_outcome_count"] = 1
+    energy["duplicate_charging_action_declaration_count"] = 1
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["treatment_integrity_valid"] is False
+    assert "charging_request_lifecycle_not_conserved" in summary[
+        "integrity_failures"
+    ]
+    assert "charging_request_conservation_delta_nonzero:1.0" in summary[
+        "integrity_failures"
+    ]
+    assert "orphan_charging_outcomes_present:1" in summary[
+        "integrity_failures"
+    ]
+    assert "duplicate_charging_action_declarations_present:1" in summary[
+        "integrity_failures"
+    ]
+
+
+def test_missing_physical_energy_evidence_cannot_form_valid_case(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+    del scheduling["best_plan"]["metrics"]["planning_energy_model"]
+    del simulation["result"]["energy_metrics"]["execution_energy_model"]
+
+    summary = _summarize(case, scheduling, simulation)
+
+    assert summary["treatment_integrity_valid"] is False
+    assert "missing_runtime_metric:planning.energy_model" in summary[
+        "integrity_failures"
+    ]
+    assert "missing_runtime_metric:execution.energy_model" in summary[
+        "integrity_failures"
+    ]
+
+
 def test_terminal_contract_requires_execution_lifecycle_metrics(
     tmp_path: Path,
 ) -> None:
@@ -3802,6 +3956,12 @@ def test_real_execution_mode_label_is_not_rewritten(
     )
 
     assert calls[0]["llm_execution_mode"] == run_mode
+    assert calls[0]["experiment_treatment"][
+        "baseline_charging_parameters"
+    ]["base_consumption_rate"] == 0.35
+    assert calls[0]["experiment_treatment"][
+        "movement_energy_rate_per_edge"
+    ] == 0.2
     assert result["effective_llm_mode"] == run_mode
 
 
@@ -3850,6 +4010,15 @@ def test_algorithm_controls_explicitly_enable_strict_real_cp_sat(
     assert result["success"] is True
     assert observed_profiles[0]["enable_ortools"] is True
     assert observed_profiles[0]["strict_solver"] is True
+    assert observed_profiles[0]["charging_parameters"][
+        "base_consumption_rate"
+    ] == 0.35
+    assert observed_profiles[0]["charging_parameters"][
+        "enable_opportunity_charging"
+    ] is True
+    assert observed_profiles[0]["movement_energy_rate_per_edge"] == 0.2
+    assert observed_profiles[0]["low_battery_threshold"] == 30.0
+    assert observed_profiles[0]["research_energy_contract_hash"]
     if treatment_id == "A2":
         assert observed_profiles[0]["strategies"] == ["ortools_cp_sat"]
     else:

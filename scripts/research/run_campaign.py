@@ -43,7 +43,11 @@ for _import_root in (_REPO_ROOT, _REPO_ROOT / "src"):
     if str(_import_root) not in sys.path:
         sys.path.insert(0, str(_import_root))
 
+from hmars.algorithms.battery_model import BatteryModel
+from hmars.algorithms.charging_physics import PHYSICAL_CHARGING_POLICY
+from hmars.algorithms.charging_service import ChargingAnalysisConfig
 from hmars.algorithms.game_scoring import GameScoringConfig
+from hmars.core.config import load_yaml_file
 from hmars.core.enums import AgentRole
 from hmars.core.models import SchedulePlan
 from hmars.core.plan_fingerprints import (
@@ -87,7 +91,8 @@ from scripts.research.dataset_factory import (
 )
 
 
-CAMPAIGN_SCHEMA_VERSION = "2.2"
+CAMPAIGN_SCHEMA_VERSION = "2.3"
+ENERGY_EVIDENCE_SCHEMA_VERSION = "physical_energy_evidence_v1"
 REPLANNING_BASELINE_STORAGE_CONTRACT = "campaign_cas_v1"
 REPLANNING_BASELINE_PACKAGE_SCHEMA = "replanning_baseline_package_v1"
 REPLANNING_BASELINE_NAMESPACE = "replanning_baseline"
@@ -148,6 +153,72 @@ FORMAL_PHASES = {
     "llm_pilot",
     "llm_matrix",
 }
+
+
+def build_expected_energy_contract() -> dict[str, Any]:
+    """Return the preregistered planning/execution energy baseline.
+
+    The planning estimator and the execution meter intentionally have
+    different scopes.  Persisting both contracts prevents a campaign from
+    silently treating planning estimates as observed execution energy, while
+    the physical charger rate remains bound to each generated dataset.
+    """
+
+    config_path = _REPO_ROOT / "configs" / "algorithm_config.yaml"
+    algorithm = load_yaml_file(config_path)
+    raw_energy = algorithm.get("energy_charging", {})
+    raw_energy = dict(raw_energy) if isinstance(raw_energy, Mapping) else {}
+    allowed = ChargingAnalysisConfig.__dataclass_fields__
+    charging = ChargingAnalysisConfig(
+        **{key: value for key, value in raw_energy.items() if key in allowed}
+    )
+    battery = BatteryModel(
+        base_rate=charging.base_consumption_rate,
+        payload_rate=charging.payload_consumption_rate,
+        turn_rate=charging.turn_consumption_rate,
+        congestion_rate=charging.congestion_consumption_rate,
+        low_battery_threshold=charging.low_battery_threshold,
+        safe_battery_threshold=charging.safe_battery_threshold,
+        reserve_battery=charging.reserve_battery,
+    )
+    raw_simulation = algorithm.get("simulation", {})
+    raw_simulation = (
+        dict(raw_simulation)
+        if isinstance(raw_simulation, Mapping)
+        else {}
+    )
+    simulation = SimulationConfig(
+        battery_consumption_per_step=float(
+            raw_simulation.get("battery_consumption_per_step", 0.2)
+        ),
+        idle_battery_consumption_per_step=float(
+            raw_simulation.get("idle_battery_consumption_per_step", 0.0)
+        ),
+    )
+    payload: dict[str, Any] = {
+        "schema_version": ENERGY_EVIDENCE_SCHEMA_VERSION,
+        "physical_charging_policy": PHYSICAL_CHARGING_POLICY,
+        "charger_rate_source": "dataset_physical_charger_registry",
+        "algorithm_config_path": "configs/algorithm_config.yaml",
+        "algorithm_config_sha256": hash_file(config_path),
+        "planning_baseline": battery.planning_model_provenance(),
+        "charging_scheduler_baseline": asdict(charging),
+        "execution_baseline": {
+            "model_id": "hmars.simulation_energy.runtime_edge_meter.v1",
+            "scope": "simulation_execution",
+            "parameters": {
+                "movement_energy_rate_per_edge": float(
+                    simulation.battery_consumption_per_step
+                ),
+                "idle_energy_rate_per_step": float(
+                    simulation.idle_battery_consumption_per_step
+                ),
+            },
+            "charger_rate_source": "registered_physical_charger_rate",
+        },
+    }
+    payload["contract_hash"] = hash_json(payload)
+    return payload
 
 EVIDENCE_ALIASES = {
     "G5": {
@@ -757,6 +828,7 @@ def create_campaign(
     )
     evaluation_weights = asdict(GameScoringConfig())
     evaluation_weight_hash = hash_json(evaluation_weights)
+    energy_contract = build_expected_energy_contract()
     config = {
         "campaign_schema_version": CAMPAIGN_SCHEMA_VERSION,
         "phase": phase,
@@ -776,6 +848,8 @@ def create_campaign(
         "dynamic_event_regime": dynamic_event_regime,
         "evaluation_weights": evaluation_weights,
         "evaluation_weight_hash": evaluation_weight_hash,
+        "expected_energy_contract": energy_contract,
+        "expected_energy_contract_hash": energy_contract["contract_hash"],
         "formal_phase": phase in FORMAL_PHASES,
         "dataset_generator_version": GENERATOR_VERSION,
         "terminal_semantics_version": TERMINAL_PARKING_SEMANTICS_VERSION,
@@ -1027,6 +1101,51 @@ class CaseExecutor(Protocol):
         ...
 
 
+def _registered_energy_profile(
+    campaign: ResearchCampaign | None,
+) -> dict[str, Any]:
+    """Resolve the immutable campaign energy inputs used by every stage."""
+
+    contract: Mapping[str, Any] | None = None
+    if campaign is not None:
+        config = campaign.manifest.get("config", {})
+        if isinstance(config, Mapping) and isinstance(
+            config.get("expected_energy_contract"), Mapping
+        ):
+            contract = config["expected_energy_contract"]
+    registered = dict(contract or build_expected_energy_contract())
+    observed_hash = str(registered.get("contract_hash") or "")
+    payload = dict(registered)
+    payload.pop("contract_hash", None)
+    if not observed_hash or hash_json(payload) != observed_hash:
+        raise CampaignIntegrityError(
+            "The preregistered energy contract is missing or hash-invalid."
+        )
+    charging = registered.get("charging_scheduler_baseline", {})
+    execution = registered.get("execution_baseline", {})
+    execution_parameters = (
+        execution.get("parameters", {})
+        if isinstance(execution, Mapping)
+        else {}
+    )
+    if not isinstance(charging, Mapping) or not isinstance(
+        execution_parameters, Mapping
+    ):
+        raise CampaignIntegrityError(
+            "The preregistered energy contract has invalid parameter mappings."
+        )
+    return {
+        "charging_parameters": dict(charging),
+        "movement_energy_rate_per_edge": float(
+            execution_parameters["movement_energy_rate_per_edge"]
+        ),
+        "idle_energy_rate_per_step": float(
+            execution_parameters["idle_energy_rate_per_step"]
+        ),
+        "energy_contract_hash": observed_hash,
+    }
+
+
 class ProductionCaseExecutor:
     """Adapter over the real ToolChain, LangGraph, and Simulation services."""
 
@@ -1060,6 +1179,7 @@ class ProductionCaseExecutor:
         treatment_id = str(parameters["treatment_id"])
         family = str(parameters["treatment_family"])
         data_dir = str(parameters["dataset_path"])
+        energy_profile = _registered_energy_profile(self._campaign)
         with isolated_output_root(output_root):
             if family == "replanning":
                 return self._run_frozen_m4_replanning_baseline(
@@ -1095,6 +1215,18 @@ class ProductionCaseExecutor:
                     "strict_solver": True,
                     "freeze_evaluation_weights": True,
                     "scoring_weights": asdict(GameScoringConfig()),
+                    "charging_parameters": dict(
+                        energy_profile["charging_parameters"]
+                    ),
+                    "low_battery_threshold": energy_profile[
+                        "charging_parameters"
+                    ]["low_battery_threshold"],
+                    "movement_energy_rate_per_edge": energy_profile[
+                        "movement_energy_rate_per_edge"
+                    ],
+                    "research_energy_contract_hash": energy_profile[
+                        "energy_contract_hash"
+                    ],
                     "save_artifacts": True,
                 }
                 result = ToolChainRunner(
@@ -1125,6 +1257,16 @@ class ProductionCaseExecutor:
                         parameters.get("ablated_components")
                         or parameters.get("ablated_agent_roles", ())
                     ),
+                )
+                treatment = treatment.model_copy(
+                    update={
+                        "baseline_charging_parameters": dict(
+                            energy_profile["charging_parameters"]
+                        ),
+                        "movement_energy_rate_per_edge": energy_profile[
+                            "movement_energy_rate_per_edge"
+                        ],
+                    }
                 )
                 runner = HMARSLangGraphRunner(
                     data_dir=data_dir,
@@ -1269,23 +1411,36 @@ class ProductionCaseExecutor:
         plan = SchedulePlan(**plan_payload)
         family = str(parameters["treatment_family"])
         treatment_id = str(parameters["treatment_id"])
+        energy_profile = _registered_energy_profile(self._campaign)
+        execution_energy_kwargs = {
+            "battery_consumption_per_step": energy_profile[
+                "movement_energy_rate_per_edge"
+            ],
+            "idle_battery_consumption_per_step": energy_profile[
+                "idle_energy_rate_per_step"
+            ],
+        }
         if family == "replanning":
             simulation_config = {
                 "D0": SimulationConfig(
+                    **execution_energy_kwargs,
                     enable_event_injection=False,
                     enable_replanning=False,
                 ),
                 "D1": SimulationConfig(
+                    **execution_energy_kwargs,
                     enable_event_injection=True,
                     enable_replanning=False,
                 ),
                 "D2": SimulationConfig(
+                    **execution_energy_kwargs,
                     enable_event_injection=True,
                     enable_replanning=True,
                     replan_policy="global",
                     enable_global_fallback=False,
                 ),
                 "D4": SimulationConfig(
+                    **execution_energy_kwargs,
                     enable_event_injection=True,
                     enable_replanning=True,
                     replan_policy="local_safe",
@@ -1293,6 +1448,7 @@ class ProductionCaseExecutor:
                     enable_global_fallback=False,
                 ),
                 "D5": SimulationConfig(
+                    **execution_energy_kwargs,
                     enable_event_injection=True,
                     enable_replanning=True,
                     replan_policy="adaptive_safe",
@@ -1306,6 +1462,7 @@ class ProductionCaseExecutor:
                 )
         else:
             simulation_config = SimulationConfig(
+                **execution_energy_kwargs,
                 enable_event_injection=False,
                 enable_replanning=False,
             )
@@ -2436,6 +2593,13 @@ def execute_campaign(
                 evaluation_weight_hash=str(
                     config.get("evaluation_weight_hash", "")
                 ),
+                expected_energy_contract=(
+                    config.get("expected_energy_contract")
+                    if isinstance(
+                        config.get("expected_energy_contract"), Mapping
+                    )
+                    else None
+                ),
                 duration_seconds=time.perf_counter() - started,
                 scheduling_seconds=schedule_seconds,
                 simulation_seconds=simulation_seconds,
@@ -2601,6 +2765,7 @@ def build_result_summary(
     *,
     run_id: str,
     evaluation_weight_hash: str,
+    expected_energy_contract: Mapping[str, Any] | None = None,
     duration_seconds: float,
     scheduling_seconds: float,
     simulation_seconds: float,
@@ -2791,6 +2956,18 @@ def build_result_summary(
         )
     )
     integrity_failures: list[str] = []
+    registered_energy_contract = dict(
+        expected_energy_contract or build_expected_energy_contract()
+    )
+    registered_contract_hash = str(
+        registered_energy_contract.get("contract_hash") or ""
+    )
+    contract_payload = dict(registered_energy_contract)
+    contract_payload.pop("contract_hash", None)
+    if not registered_contract_hash:
+        integrity_failures.append("missing_expected_energy_contract_hash")
+    elif hash_json(contract_payload) != registered_contract_hash:
+        integrity_failures.append("expected_energy_contract_hash_mismatch")
     if parameters.get("support_status") != "supported":
         integrity_failures.append("preregistered_treatment_unsupported")
     if requested_strategy and fallback:
@@ -3120,6 +3297,100 @@ def build_result_summary(
             integrity_failures,
         ),
     }
+    planning_baseline = registered_energy_contract.get(
+        "planning_baseline", {}
+    )
+    planning_model_evidence = _required_energy_model_evidence(
+        plan_metrics.get("planning_energy_model"),
+        evidence_path="planning.energy_model",
+        expected=(
+            planning_baseline
+            if isinstance(planning_baseline, Mapping)
+            else {}
+        ),
+        immutable_parameter_names=(
+            "base_consumption_rate",
+            "payload_consumption_rate",
+            "turn_consumption_rate",
+            "congestion_consumption_rate",
+        ),
+        failures=integrity_failures,
+    )
+    expected_scheduler = registered_energy_contract.get(
+        "charging_scheduler_baseline", {}
+    )
+    expected_scheduler = (
+        dict(expected_scheduler)
+        if isinstance(expected_scheduler, Mapping)
+        else {}
+    )
+    observed_scheduler = plan_metrics.get("charging_scheduler_parameters")
+    observed_scheduler = (
+        dict(observed_scheduler)
+        if isinstance(observed_scheduler, Mapping)
+        else {}
+    )
+    if not observed_scheduler:
+        integrity_failures.append(
+            "missing_runtime_metric:planning.charging_scheduler_parameters"
+        )
+    immutable_scheduler_fields = {
+        "critical_battery_threshold",
+        "enable_opportunity_charging",
+        "opportunity_threshold",
+        "near_charger_distance",
+        "base_consumption_rate",
+        "payload_consumption_rate",
+        "turn_consumption_rate",
+        "congestion_consumption_rate",
+    }
+    for name, expected_value in expected_scheduler.items():
+        if name not in observed_scheduler:
+            integrity_failures.append(
+                "missing_runtime_metric:planning."
+                f"charging_scheduler_parameters.{name}"
+            )
+            continue
+        observed_value = observed_scheduler[name]
+        if isinstance(expected_value, bool):
+            if not isinstance(observed_value, bool):
+                integrity_failures.append(
+                    "invalid_runtime_metric:planning."
+                    f"charging_scheduler_parameters.{name}"
+                )
+                continue
+            matches = observed_value is expected_value
+        else:
+            expected_number = _number_or_none(expected_value)
+            observed_number = _number_or_none(observed_value)
+            if expected_number is None or observed_number is None:
+                integrity_failures.append(
+                    "invalid_runtime_metric:planning."
+                    f"charging_scheduler_parameters.{name}"
+                )
+                continue
+            matches = abs(observed_number - expected_number) <= 1e-12
+        if name in immutable_scheduler_fields and not matches:
+            integrity_failures.append(
+                "charging_scheduler_parameter_drift:"
+                f"{name}:{expected_value}->{observed_value}"
+            )
+    planning_charging_physics_policy = _required_text(
+        plan_metrics.get("charging_physics_policy"),
+        "planning.charging_physics_policy",
+        integrity_failures,
+    )
+    expected_physics_policy = str(
+        registered_energy_contract.get("physical_charging_policy") or ""
+    )
+    if (
+        planning_charging_physics_policy is not None
+        and planning_charging_physics_policy != expected_physics_policy
+    ):
+        integrity_failures.append(
+            "charging_physics_policy_mismatch:"
+            f"{expected_physics_policy}->{planning_charging_physics_policy}"
+        )
     if planning_energy_fields["planning_minimum_battery"] is None:
         integrity_failures.append("missing_metric:planning.energy.minimum_battery")
     planning_conflict_fields = {
@@ -3226,6 +3497,146 @@ def build_result_summary(
         )
         for name in required_energy_names
     }
+    execution_baseline = registered_energy_contract.get(
+        "execution_baseline", {}
+    )
+    execution_model_evidence = _required_energy_model_evidence(
+        energy_metrics.get("execution_energy_model"),
+        evidence_path="execution.energy_model",
+        expected=(
+            execution_baseline
+            if isinstance(execution_baseline, Mapping)
+            else {}
+        ),
+        immutable_parameter_names=(
+            "movement_energy_rate_per_edge",
+            "idle_energy_rate_per_step",
+        ),
+        failures=integrity_failures,
+    )
+    charging_lifecycle_version = _required_text(
+        energy_metrics.get("charging_request_lifecycle_version"),
+        "execution.energy_metrics.charging_request_lifecycle_version",
+        integrity_failures,
+    )
+    lifecycle_metric_sources = {
+        "execution_initial_planned_charging_request_count": (
+            "initial_planned_charging_request_count"
+        ),
+        "execution_adopted_replan_charging_request_count": (
+            "adopted_replan_charging_request_count"
+        ),
+        "execution_effective_charging_request_count": (
+            "effective_charging_request_count"
+        ),
+        "execution_executed_charging_request_count": (
+            "executed_charging_action_count"
+        ),
+        "execution_cancelled_charging_request_count": (
+            "cancelled_charging_request_count"
+        ),
+        "execution_charging_energy_shortfall_count": (
+            "charging_energy_shortfall_count"
+        ),
+        "execution_charging_energy_shortfall_total": (
+            "charging_energy_shortfall_total"
+        ),
+        "execution_orphan_charging_outcome_count": (
+            "orphan_charging_outcome_count"
+        ),
+        "execution_duplicate_charging_action_declaration_count": (
+            "duplicate_charging_action_declaration_count"
+        ),
+        "execution_charging_request_conservation_delta": (
+            "charging_request_conservation_delta"
+        ),
+    }
+    execution_charging_lifecycle_fields = {
+        output_name: _required_number(
+            energy_metrics,
+            source_name,
+            f"execution.energy_metrics.{source_name}",
+            integrity_failures,
+        )
+        for output_name, source_name in lifecycle_metric_sources.items()
+    }
+    conservation_ok = energy_metrics.get(
+        "charging_request_conservation_ok"
+    )
+    if not isinstance(conservation_ok, bool):
+        integrity_failures.append(
+            "missing_runtime_metric:execution.energy_metrics."
+            "charging_request_conservation_ok"
+        )
+        conservation_ok = None
+    elif conservation_ok is not True:
+        integrity_failures.append("charging_request_lifecycle_not_conserved")
+    lifecycle_records = energy_metrics.get("charging_request_lifecycle")
+    if not isinstance(lifecycle_records, list):
+        integrity_failures.append(
+            "missing_runtime_metric:execution.energy_metrics."
+            "charging_request_lifecycle"
+        )
+        lifecycle_records = []
+    lifecycle_record_count = len(lifecycle_records)
+    lifecycle_hash = hash_json(lifecycle_records)
+    lifecycle_delta = execution_charging_lifecycle_fields[
+        "execution_charging_request_conservation_delta"
+    ]
+    orphan_count = execution_charging_lifecycle_fields[
+        "execution_orphan_charging_outcome_count"
+    ]
+    duplicate_count = execution_charging_lifecycle_fields[
+        "execution_duplicate_charging_action_declaration_count"
+    ]
+    if lifecycle_delta is not None and abs(lifecycle_delta) > 1e-12:
+        integrity_failures.append(
+            f"charging_request_conservation_delta_nonzero:{lifecycle_delta}"
+        )
+    if orphan_count is not None and orphan_count > 0:
+        integrity_failures.append(
+            f"orphan_charging_outcomes_present:{int(orphan_count)}"
+        )
+    if duplicate_count is not None and duplicate_count > 0:
+        integrity_failures.append(
+            "duplicate_charging_action_declarations_present:"
+            f"{int(duplicate_count)}"
+        )
+    effective_requests = execution_charging_lifecycle_fields[
+        "execution_effective_charging_request_count"
+    ]
+    executed_requests = execution_charging_lifecycle_fields[
+        "execution_executed_charging_request_count"
+    ]
+    cancelled_requests = execution_charging_lifecycle_fields[
+        "execution_cancelled_charging_request_count"
+    ]
+    unserved_requests = execution_energy_fields[
+        "execution_unserved_charging_request_count"
+    ]
+    if (
+        effective_requests is not None
+        and lifecycle_record_count != int(effective_requests)
+    ):
+        integrity_failures.append(
+            "charging_request_lifecycle_record_count_mismatch:"
+            f"{int(effective_requests)}->{lifecycle_record_count}"
+        )
+    if all(
+        value is not None
+        for value in (
+            effective_requests,
+            executed_requests,
+            cancelled_requests,
+            unserved_requests,
+        )
+    ) and abs(
+        float(effective_requests)
+        - float(executed_requests)
+        - float(cancelled_requests)
+        - float(unserved_requests)
+    ) > 1e-12:
+        integrity_failures.append("charging_request_lifecycle_count_mismatch")
     execution_conflict_fields = {
         f"execution_{name}": _required_number(
             conflict_metrics,
@@ -3758,6 +4169,21 @@ def build_result_summary(
         "game_total_score": _number_or_none(
             plan_metrics.get("game_total_score")
         ),
+        "energy_evidence_schema_version": ENERGY_EVIDENCE_SCHEMA_VERSION,
+        "expected_energy_contract_hash": registered_contract_hash or None,
+        "planning_charging_physics_policy": (
+            planning_charging_physics_policy
+        ),
+        "planning_energy_model_id": planning_model_evidence["model_id"],
+        "planning_energy_model_scope": planning_model_evidence["scope"],
+        "planning_energy_model_parameters": planning_model_evidence[
+            "parameters"
+        ],
+        "planning_energy_model_hash": planning_model_evidence["model_hash"],
+        "planning_charging_scheduler_parameters": observed_scheduler,
+        "planning_charging_scheduler_parameters_hash": (
+            hash_json(observed_scheduler) if observed_scheduler else None
+        ),
         **planning_task_fields,
         **planning_deadline_fields,
         **planning_energy_fields,
@@ -3777,6 +4203,23 @@ def build_result_summary(
         **execution_task_fields,
         **execution_deadline_fields,
         **execution_energy_fields,
+        "execution_energy_model_id": execution_model_evidence["model_id"],
+        "execution_energy_model_scope": execution_model_evidence["scope"],
+        "execution_energy_model_parameters": execution_model_evidence[
+            "parameters"
+        ],
+        "execution_energy_model_hash": execution_model_evidence[
+            "model_hash"
+        ],
+        "execution_charging_request_lifecycle_version": (
+            charging_lifecycle_version
+        ),
+        **execution_charging_lifecycle_fields,
+        "execution_charging_request_conservation_ok": conservation_ok,
+        "execution_charging_request_lifecycle_record_count": (
+            lifecycle_record_count
+        ),
+        "execution_charging_request_lifecycle_hash": lifecycle_hash,
         **execution_conflict_fields,
         **execution_terminal_fields,
         **execution_runtime_fields,
@@ -4632,6 +5075,80 @@ def _required_text(
         failures.append(f"missing_runtime_metric:{evidence_path}")
         return None
     return str(value)
+
+
+def _required_energy_model_evidence(
+    value: Any,
+    *,
+    evidence_path: str,
+    expected: Mapping[str, Any],
+    immutable_parameter_names: Sequence[str],
+    failures: list[str],
+) -> dict[str, Any]:
+    """Validate one persisted model contract and return flat evidence fields."""
+
+    model = dict(value) if isinstance(value, Mapping) else {}
+    if not model:
+        failures.append(f"missing_runtime_metric:{evidence_path}")
+    model_id = _required_text(
+        model.get("model_id"),
+        f"{evidence_path}.model_id",
+        failures,
+    )
+    scope = _required_text(
+        model.get("scope"),
+        f"{evidence_path}.scope",
+        failures,
+    )
+    parameters = model.get("parameters")
+    if not isinstance(parameters, Mapping):
+        failures.append(f"missing_runtime_metric:{evidence_path}.parameters")
+        parameters = {}
+    normalized_parameters: dict[str, float] = {}
+    for name in immutable_parameter_names:
+        observed = _required_number(
+            parameters,
+            name,
+            f"{evidence_path}.parameters.{name}",
+            failures,
+        )
+        if observed is not None:
+            normalized_parameters[name] = observed
+        expected_parameters = expected.get("parameters", {})
+        expected_value = (
+            _number_or_none(expected_parameters.get(name))
+            if isinstance(expected_parameters, Mapping)
+            else None
+        )
+        if expected_value is None:
+            failures.append(
+                f"expected_energy_contract_missing_parameter:{evidence_path}.{name}"
+            )
+        elif observed is not None and abs(observed - expected_value) > 1e-12:
+            failures.append(
+                f"energy_model_parameter_drift:{evidence_path}.{name}:"
+                f"{expected_value}->{observed}"
+            )
+    expected_model_id = str(expected.get("model_id") or "")
+    expected_scope = str(expected.get("scope") or "")
+    if model_id is not None and model_id != expected_model_id:
+        failures.append(
+            f"energy_model_id_mismatch:{evidence_path}:"
+            f"{expected_model_id}->{model_id}"
+        )
+    if scope is not None and scope != expected_scope:
+        failures.append(
+            f"energy_model_scope_mismatch:{evidence_path}:"
+            f"{expected_scope}->{scope}"
+        )
+    return {
+        "model": model,
+        "model_id": model_id,
+        "scope": scope,
+        "parameters": dict(parameters),
+        "model_hash": hash_json(model) if model else None,
+        "immutable_parameters": normalized_parameters,
+    }
 
 
 _NATIVE_ROUND2_PROPOSAL_ORIGINS = {

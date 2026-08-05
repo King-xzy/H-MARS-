@@ -121,6 +121,16 @@ def test_energy_risk_analyzer_identifies_low_and_infeasible_assignments() -> Non
     assert summary["low_battery_robot_count"] > 0
     assert summary["infeasible_assignment_count"] > 0
     assert summary["risk_score"] >= 0
+    planning_model = summary["planning_energy_model"]
+    assert planning_model["scope"] == "planning"
+    assert planning_model["semantics"] == "conservative_task_estimator"
+    assert planning_model["is_simulation_execution_model"] is False
+    assert set(planning_model["components"]) == {
+        "distance",
+        "payload",
+        "turn",
+        "congestion",
+    }
 
 
 @pytest.mark.parametrize("charge_end", [45, 46])
@@ -439,6 +449,277 @@ def test_missing_task_does_not_consume_legacy_charge() -> None:
     ] == 1
     assert summary["task_energy_details"][0]["battery_before"] == 90
     assert "missing_task:missing" in summary["warnings"]
+
+
+def _physical_charge_fixture(
+    *,
+    duration: int,
+    charger_id: str | None = "c1",
+) -> tuple[SchedulePlan, Robot, Task]:
+    robot = Robot(
+        robot_id="r-physics",
+        position=Position(x=0, y=0),
+        battery=20,
+        max_payload=10,
+    )
+    task = Task(
+        task_id="t-physics",
+        order_id="o-physics",
+        pickup_location=Position(x=0, y=0),
+        delivery_location=Position(x=0, y=0),
+        required_payload=0,
+        priority=1,
+        deadline=100,
+    )
+    plan = SchedulePlan(
+        plan_id="physical-energy",
+        strategy_name="test",
+        assignments=[
+            ScheduleAssignment(
+                task_id=task.task_id,
+                order_id=task.order_id,
+                robot_id=robot.robot_id,
+                planned_start_time=duration,
+                planned_end_time=duration + 1,
+            )
+        ],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id=robot.robot_id,
+                task_sequence=[task.task_id],
+                charging_actions=[
+                    ChargingAction(
+                        planned_start_time=0,
+                        planned_end_time=duration,
+                        battery_before=20,
+                        battery_after=40,
+                        charging_position=Position(x=0, y=0),
+                        charger_id=charger_id,
+                        anchor_task_id=task.task_id,
+                    )
+                ],
+            )
+        ],
+        metrics={"task_service_start_times": {task.task_id: duration}},
+    )
+    return plan, robot, task
+
+
+def test_authoritative_energy_credit_is_capped_by_rate_and_steps() -> None:
+    plan, robot, task = _physical_charge_fixture(duration=2)
+
+    summary = EnergyRiskAnalyzer().analyze_plan(
+        plan,
+        [robot],
+        [task],
+        [
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=6,
+            )
+        ],
+    )
+
+    detail = summary["task_energy_details"][0]
+    evidence = detail["charging_physics_evidence"][0]
+    assert detail["battery_before"] == 32
+    assert evidence["duration_class"] == "insufficient"
+    assert evidence["credited_target_reached"] is False
+    assert evidence["target_shortfall"] == 8
+    assert evidence["physically_verified"] is True
+
+
+def test_authoritative_energy_credit_never_reduces_observed_battery() -> None:
+    plan, robot, task = _physical_charge_fixture(duration=2)
+    robot.battery = 80
+
+    summary = EnergyRiskAnalyzer().analyze_plan(
+        plan,
+        [robot],
+        [task],
+        [
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            )
+        ],
+    )
+
+    detail = summary["task_energy_details"][0]
+    evidence = detail["charging_physics_evidence"][0]
+    assert detail["battery_before"] == 80
+    assert evidence["observed_analysis_battery_before"] == 80
+    assert evidence["effective_battery_before"] == 20
+    assert evidence["credited_battery_after"] == 80
+    assert evidence["credited_energy"] == 0
+
+
+def test_authoritative_energy_credit_starts_from_observed_battery() -> None:
+    plan, robot, task = _physical_charge_fixture(duration=2)
+    robot.battery = 50
+    plan.robot_schedules[0].charging_actions[0] = (
+        plan.robot_schedules[0].charging_actions[0].model_copy(
+            update={"battery_after": 90}
+        )
+    )
+
+    summary = EnergyRiskAnalyzer().analyze_plan(
+        plan,
+        [robot],
+        [task],
+        [
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            )
+        ],
+    )
+
+    detail = summary["task_energy_details"][0]
+    evidence = detail["charging_physics_evidence"][0]
+    assert detail["battery_before"] == 70
+    assert evidence["credited_battery_after"] == 70
+    assert evidence["credited_energy"] == 20
+    assert evidence["target_shortfall"] == 20
+
+
+def test_explicit_charger_id_selects_heterogeneous_rate_at_shared_position() -> None:
+    plan, robot, task = _physical_charge_fixture(duration=2)
+
+    summary = EnergyRiskAnalyzer().analyze_plan(
+        plan,
+        [robot],
+        [task],
+        [
+            Charger(
+                charger_id="c-slow",
+                position=Position(x=0, y=0),
+                charging_rate=1,
+            ),
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            ),
+        ],
+    )
+
+    evidence = summary["task_energy_details"][0][
+        "charging_physics_evidence"
+    ][0]
+    assert evidence["resolved_charger_id"] == "c1"
+    assert evidence["charging_rate"] == 10
+    assert evidence["credited_target_reached"] is True
+    assert summary["task_energy_details"][0]["battery_before"] == 40
+
+
+def test_legacy_position_is_fail_closed_when_physical_identity_is_ambiguous() -> None:
+    plan, robot, task = _physical_charge_fixture(
+        duration=2,
+        charger_id=None,
+    )
+    chargers = [
+        Charger(
+            charger_id=charger_id,
+            position=Position(x=0, y=0),
+            charging_rate=10,
+        )
+        for charger_id in ("c1", "c2")
+    ]
+
+    summary = EnergyRiskAnalyzer().analyze_plan(
+        plan,
+        [robot],
+        [task],
+        chargers,
+    )
+
+    detail = summary["task_energy_details"][0]
+    evidence = detail["charging_physics_evidence"][0]
+    assert detail["applied_planned_charging_actions"] == 0
+    assert detail["battery_before"] == 20
+    assert evidence["error_code"] == "charging_resource_identity_ambiguous"
+
+
+def test_missing_registry_preserves_legacy_value_but_marks_it_unverified() -> None:
+    plan, robot, task = _physical_charge_fixture(duration=2)
+
+    summary = EnergyRiskAnalyzer().analyze_plan(plan, [robot], [task])
+
+    evidence = summary["task_energy_details"][0][
+        "charging_physics_evidence"
+    ][0]
+    assert summary["task_energy_details"][0]["battery_before"] == 40
+    assert evidence["physically_verified"] is False
+    assert any(
+        "charging_registry_not_provided" in item
+        for item in summary["warnings"]
+    )
+
+
+def test_negative_charging_arrival_is_fail_closed_without_breaking_scoring() -> None:
+    plan, robot, task = _physical_charge_fixture(duration=2)
+    plan.robot_schedules[0].charging_actions[0] = (
+        plan.robot_schedules[0].charging_actions[0].model_copy(
+            update={"battery_before": -1.0}
+        )
+    )
+
+    summary = EnergyRiskAnalyzer().analyze_plan(
+        plan,
+        [robot],
+        [task],
+        [
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            )
+        ],
+    )
+
+    detail = summary["task_energy_details"][0]
+    evidence = detail["charging_physics_evidence"][0]
+    assert detail["applied_planned_charging_actions"] == 0
+    assert evidence["credited"] is False
+    assert evidence["error_code"] == "charging_approach_energy_infeasible"
+    assert evidence["validation_error"] == "charging_before_out_of_range"
+    assert summary["charging_approach_infeasible_actions"][0][
+        "arrival_battery_before"
+    ] == -1.0
+    assert any(
+        item.startswith("energy_charging_approach_infeasible:r-physics:")
+        for item in summary["warnings"]
+    )
+
+
+def test_out_of_range_observed_battery_fails_closed_without_exception() -> None:
+    plan, robot, task = _physical_charge_fixture(duration=2)
+    invalid_robot = robot.model_copy(update={"battery": 110.0})
+
+    summary = EnergyRiskAnalyzer().analyze_plan(
+        plan,
+        [invalid_robot],
+        [task],
+        [
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            )
+        ],
+    )
+
+    evidence = summary["task_energy_details"][0][
+        "charging_physics_evidence"
+    ][0]
+    assert evidence["credited"] is False
+    assert evidence["validation_error"] == "charging_before_out_of_range"
+    assert evidence["observed_analysis_battery_before"] == 110.0
+    assert summary["charging_approach_infeasible_actions"]
 
 
 def test_invalid_modern_boundary_reaches_hard_constraint_evidence() -> None:

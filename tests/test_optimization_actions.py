@@ -73,6 +73,7 @@ def _strict_charging_context() -> dict:
         Charger(
             charger_id="charger-near",
             position=Position(x=0, y=1),
+            charging_rate=2.0,
         )
     ]
     return context
@@ -650,6 +651,48 @@ def test_strict_charge_contract_persists_physical_charger_id() -> None:
     action = result.plan.robot_schedules[0].charging_actions[0]
     assert action.charger_id == "charger-near"
     assert action.anchor_task_id == "t1"
+    assert action.planned_end_time - action.planned_start_time == 8
+    assert result.accepted[0]["charging_physics_policy"] == (
+        "physical_charger_rate_decimal_v1"
+    )
+    assert result.accepted[0]["charging_rate"] == 2.0
+    assert result.accepted[0]["charging_rate_source"] == (
+        "registered_physical_charger"
+    )
+    assert result.accepted[0]["required_charging_steps"] == 8
+    assert result.accepted[0]["charging_duration_stage"] == (
+        "pre_mapf_schedule_estimate"
+    )
+    assert result.accepted[0]["final_duration_authority"] == (
+        "mapf_post_approach_battery_recalculation"
+    )
+
+
+def test_insert_charge_rejects_zero_physical_gain() -> None:
+    result = OptimizationActionExecutor().apply(
+        _plan(),
+        [
+            {
+                "agent": "ChargingResourceAgent",
+                "action_type": "INSERT_CHARGE",
+                "target_plan_id": "p1",
+                "task_id": "t1",
+                "robot_id": "r1",
+                "charger_id": "charger-near",
+                "charging_position": {"x": 0, "y": 1},
+                "target_battery": 80,
+                "reason": "A no-op must not reserve a charger.",
+            }
+        ],
+        _strict_charging_context(),
+        validate_hard_constraints=False,
+    )
+
+    assert result.accepted == ()
+    assert result.changed is False
+    assert result.rejected[0]["rejected_reason"] == (
+        "charging_target_not_above_current_battery"
+    )
 
 
 def test_explicit_empty_charger_registry_fails_closed() -> None:

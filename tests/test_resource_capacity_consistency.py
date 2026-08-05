@@ -21,6 +21,7 @@ from hmars.core.models import (
 from hmars.core.resource_capacity import (
     capacity_for,
     normalized_capacity_schema,
+    physical_charger_capacity_for,
     resource_capacity_map,
 )
 from hmars.simulation.resource_capacity import capacity_for as legacy_capacity_for
@@ -56,9 +57,10 @@ def _planning_result(
     robot_count: int,
     *,
     resource_type: str = "workstation",
+    chargers_override: list[Charger] | None = None,
 ):
     warehouse_map = _map(metadata, resource_type=resource_type)
-    chargers = (
+    chargers = chargers_override if chargers_override is not None else (
         [Charger(charger_id="charger-1", position=LOCATION)]
         if resource_type == "charger"
         else []
@@ -120,9 +122,10 @@ def _runtime_report(
     robot_count: int,
     *,
     resource_type: str = "workstation",
+    chargers_override: list[Charger] | None = None,
 ):
     warehouse_map = _map(metadata, resource_type=resource_type)
-    chargers = (
+    chargers = chargers_override if chargers_override is not None else (
         [Charger(charger_id="charger-1", position=LOCATION)]
         if resource_type == "charger"
         else []
@@ -192,7 +195,7 @@ def test_planning_and_runtime_apply_the_same_workstation_capacity(
     assert overflow_runtime.shared_resource_capacity_overflow_samples == 1
 
 
-def test_charger_inherits_charging_zone_alias_everywhere() -> None:
+def test_charger_zone_capacity_is_spatial_not_implicit_per_id_capacity() -> None:
     metadata = {
         "facility_capacities": {
             "charging_zones": {"2,2": 3},
@@ -217,9 +220,10 @@ def test_charger_inherits_charging_zone_alias_everywhere() -> None:
 
     assert capacity_for(metadata, "charger", (2, 2), 1) == 3
     assert legacy_capacity_for(metadata, "charger", (2, 2), 1) == 3
+    assert physical_charger_capacity_for(metadata, (2, 2), 1) == 1
     assert capacities[(2, 2)] == reservation_capacities[(2, 2)] == 3
     assert types[(2, 2)] == reservation_types[(2, 2)] == "charger"
-    assert store.charger_state["charger-1"]["capacity"] == 3
+    assert store.charger_state["charger-1"]["capacity"] == 1
     assert _planning_result(metadata, 3, resource_type="charger").feasible is True
     assert "resource_capacity_conflict" in {
         item.code
@@ -239,6 +243,102 @@ def test_charger_inherits_charging_zone_alias_everywhere() -> None:
         4,
         resource_type="charger",
     ).shared_resource_waits == 1
+
+
+def test_colocated_physical_chargers_have_one_canonical_summed_capacity() -> None:
+    warehouse_map = _map({}, resource_type="charger")
+    chargers = [
+        Charger(charger_id=charger_id, position=LOCATION)
+        for charger_id in ("charger-1", "charger-2")
+    ]
+
+    capacities, resource_types = resource_capacity_map(
+        warehouse_map,
+        chargers,
+    )
+    reservation_capacities, reservation_types = _resource_capacity_map(
+        warehouse_map,
+        chargers,
+    )
+    two_robot_planning = _planning_result(
+        {},
+        2,
+        resource_type="charger",
+        chargers_override=chargers,
+    )
+    one_charger_planning = _planning_result(
+        {},
+        2,
+        resource_type="charger",
+        chargers_override=chargers[:1],
+    )
+    two_robot_runtime = _runtime_report(
+        {},
+        2,
+        resource_type="charger",
+        chargers_override=chargers,
+    )
+    one_charger_runtime = _runtime_report(
+        {},
+        2,
+        resource_type="charger",
+        chargers_override=chargers[:1],
+    )
+
+    assert capacities[LOCATION.x, LOCATION.y] == 2
+    assert reservation_capacities[LOCATION.x, LOCATION.y] == 2
+    assert resource_types[LOCATION.x, LOCATION.y] == "charger"
+    assert reservation_types[LOCATION.x, LOCATION.y] == "charger"
+    assert two_robot_planning.feasible is True
+    assert one_charger_planning.feasible is True
+    assert two_robot_runtime.shared_resource_waits == 0
+    assert one_charger_runtime.shared_resource_waits == 0
+
+
+def test_runtime_store_enforces_each_physical_charger_identity_capacity() -> None:
+    warehouse_map = _map(
+        {
+            "facility_capacities": {
+                "charging_zones": {"2,2": 2},
+            }
+        },
+        resource_type="charger",
+    )
+    chargers = [
+        Charger(charger_id=charger_id, position=LOCATION)
+        for charger_id in ("charger-1", "charger-2")
+    ]
+    store = RuntimeStateStore(
+        [],
+        [],
+        warehouse_state=WarehouseState(
+            warehouse_map=warehouse_map,
+            orders=[],
+            robots=[],
+            shelves=[],
+            chargers=chargers,
+            items=[],
+        ),
+    )
+
+    assert store.charger_state["charger-1"]["capacity"] == 1
+    assert store.charger_state["charger-2"]["capacity"] == 1
+    assert store.occupy_charger("charger-1", "r1") is True
+    assert store.occupy_charger("charger-1", "r2") is False
+    assert store.occupy_charger("charger-2", "r2") is True
+
+
+def test_explicit_charger_schema_can_raise_per_identity_capacity() -> None:
+    metadata = {
+        "facility_capacities": {
+            "charging_zones": {"2,2": 5},
+        },
+        "resource_capacities": {
+            "chargers": {"2,2": 2},
+        },
+    }
+
+    assert physical_charger_capacity_for(metadata, (2, 2), 1) == 2
 
 
 def test_normalized_schema_does_not_relabel_charging_zones_as_chargers() -> None:

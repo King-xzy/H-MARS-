@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Literal
 
@@ -54,8 +55,13 @@ def rank_reachable_chargers(
     registered_zones = {(position.x, position.y) for position in warehouse_map.charging_zones}
     planner = AStarPathPlanner(warehouse_map)
     ranked: list[ReachableCharger] = []
+    charger_id_counts = Counter(charger.charger_id for charger in chargers)
 
     for charger in chargers:
+        if charger_id_counts[charger.charger_id] != 1:
+            # An identity used by more than one physical record cannot be
+            # bound deterministically and is therefore not eligible.
+            continue
         charger_position = (charger.position.x, charger.position.y)
         if ChargerStatus(charger.status) != ChargerStatus.AVAILABLE:
             continue

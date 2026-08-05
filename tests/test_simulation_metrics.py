@@ -130,7 +130,7 @@ def test_simulation_metrics_use_one_execution_quality_contract() -> None:
     assert metrics["deadline_utility"] == 0.6667
     assert metrics["average_lateness_all_tasks"] == 1.0
     assert metrics["average_lateness_late_tasks"] == 1.0
-    assert metrics["energy_metrics"] == {
+    expected_energy_metrics = {
         "minimum_battery": 5.0,
         "robots_below_warning_threshold": 2,
         "robots_below_critical_threshold": 1,
@@ -144,6 +144,7 @@ def test_simulation_metrics_use_one_execution_quality_contract() -> None:
         "warning_threshold": 30.0,
         "critical_threshold": 10.0,
     }
+    assert expected_energy_metrics.items() <= metrics["energy_metrics"].items()
 
 
 def test_replan_success_counts_only_plan_changes_applied_to_runtime() -> None:

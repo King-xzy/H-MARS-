@@ -436,6 +436,37 @@ class SimulationService:
                 early_stop_reason = "all_tasks_completed"
                 break
         metrics = SimulationMetricsCalculator().calculate(frames, plan, replans)
+        execution_energy_model = {
+            "model_id": "hmars.simulation_energy.runtime_edge_meter.v1",
+            "scope": "simulation_execution",
+            "semantics": "stepwise_observed_motion_and_physical_charging",
+            "is_planning_estimator": False,
+            "parameters": {
+                "movement_energy_rate_per_edge": float(
+                    self.config.battery_consumption_per_step
+                ),
+                "idle_energy_rate_per_step": float(
+                    self.config.idle_battery_consumption_per_step
+                ),
+            },
+            "components": {
+                "movement": "observed_grid_edges",
+                "idle": "non_moving_non_charging_execution_ticks",
+                "charging": "registered_physical_charger_rate",
+                "payload": "not_modeled_in_execution_meter",
+                "turn": "not_modeled_in_execution_meter",
+                "congestion": "reported_separately_not_energy_charged",
+            },
+            "units": {
+                "battery": "percentage_points",
+                "movement": "grid_edges",
+                "idle": "simulation_time_steps",
+            },
+        }
+        metrics["execution_energy_model"] = execution_energy_model
+        metrics.setdefault("energy_metrics", {})[
+            "execution_energy_model"
+        ] = execution_energy_model
         metrics.update(
             {
                 "effective_end_time": effective_end_time,
@@ -665,9 +696,19 @@ class SimulationService:
 
 
 def _post_service_motion_pending(plan: SchedulePlan, current_time: int) -> bool:
-    """Return whether a typed terminal egress has not reached parking yet."""
+    """Return whether typed post-task execution is still scheduled.
+
+    Task completion alone cannot terminate simulation while a charging window
+    or terminal egress remains active/future.  Both produce execution-quality
+    evidence and must reach their declared end before outcomes become final.
+    """
 
     for schedule in plan.robot_schedules:
+        if any(
+            int(current_time) < int(action.planned_end_time)
+            for action in schedule.charging_actions
+        ):
+            return True
         egress = schedule.terminal_egress
         if egress is not None and int(current_time) < int(
             egress.planned_end_time

@@ -341,7 +341,11 @@ class ReplanService:
             current_state.chargers,
             affected_task_ids=set(),
             affected_egress_robot_ids=robot_ids,
-            current_time=execution_start_time,
+            # RuntimeReservationContext.current_time is the last consumed
+            # tick, while execution_start_time is the first tick that the
+            # replacement may execute.  Passing the latter directly would
+            # discard that first future sample from the retained suffix.
+            current_time=_reservation_observed_time(execution_start_time),
             blocked_cells=blocked_cells,
             terminal_dwell_steps=self.config.terminal_dwell_steps,
             horizon_padding=self.config.reservation_horizon_padding,
@@ -460,7 +464,7 @@ class ReplanService:
             runtime_store,
             updated_map,
             current_state.chargers,
-            current_time=execution_start_time - 1,
+            current_time=_reservation_observed_time(execution_start_time),
             blocked_cells=blocked_cells,
             terminal_dwell_steps=self.config.terminal_dwell_steps,
             movement_energy_rate_per_edge=self.config.movement_energy_rate_per_edge,
@@ -671,7 +675,10 @@ class ReplanService:
             # egress is a replaceable suffix, not an intermediate transfer to
             # be consumed and then silently dropped during merge.
             affected_egress_robot_ids=robot_ids,
-            current_time=execution_start_time,
+            # The reservation context owns an inclusive observed tick and
+            # retains samples strictly after it.  The runtime replanner owns
+            # the half-open future beginning at execution_start_time.
+            current_time=_reservation_observed_time(execution_start_time),
             blocked_cells=blocked_cells,
             terminal_dwell_steps=self.config.terminal_dwell_steps,
             horizon_padding=self.config.reservation_horizon_padding,
@@ -737,7 +744,10 @@ class ReplanService:
             affected_egress_robot_ids=(
                 terminal_egress_replacement_robot_ids
             ),
-            current_time=execution_start_time,
+            replanned_robot_ids={
+                assignment.robot_id for assignment in local_plan.assignments
+            },
+            current_time=_reservation_observed_time(execution_start_time),
             blocked_cells=blocked_cells,
             terminal_dwell_steps=self.config.terminal_dwell_steps,
             horizon_padding=self.config.reservation_horizon_padding,
@@ -756,6 +766,7 @@ class ReplanService:
             max_time=self.config.mapf_max_time,
             allow_wait=True,
             reservation_table=context.reservation_table,
+            charger_id_reservations=context.charger_id_reservations,
             robot_available_time=context.robot_available_time,
             start_time_floor=execution_start_time,
             movement_energy_rate_per_edge=(
@@ -792,7 +803,7 @@ class ReplanService:
             runtime_store,
             updated_state.warehouse_map,
             updated_state.chargers,
-            current_time=execution_start_time - 1,
+            current_time=_reservation_observed_time(execution_start_time),
             blocked_cells=blocked_cells,
             terminal_dwell_steps=self.config.terminal_dwell_steps,
             movement_energy_rate_per_edge=(
@@ -1106,6 +1117,12 @@ def _execution_start_time(trigger: ReplanTrigger) -> int:
     except (TypeError, ValueError):
         value = int(trigger.time_step)
     return max(int(trigger.time_step), value)
+
+
+def _reservation_observed_time(execution_start_time: int) -> int:
+    """Translate the first future tick to the last consumed reservation tick."""
+
+    return int(execution_start_time) - 1
 
 
 def _persistent_blocked_cells(

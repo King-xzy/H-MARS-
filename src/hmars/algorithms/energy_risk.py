@@ -4,11 +4,27 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+import math
 from statistics import mean
-from typing import Any
+from typing import Any, Iterable
 
 from hmars.algorithms.battery_model import BatteryModel
-from hmars.core.models import Robot, RobotPath, ScheduleAssignment, SchedulePlan, Task
+from hmars.algorithms.charging_physics import (
+    PHYSICAL_CHARGING_POLICY,
+    physically_achievable_battery,
+    required_charging_steps,
+)
+from hmars.core.enums import ChargerStatus
+from hmars.core.models import (
+    Charger,
+    ChargingAction,
+    Robot,
+    RobotPath,
+    ScheduleAssignment,
+    SchedulePlan,
+    Task,
+    WarehouseMap,
+)
 
 
 @dataclass(frozen=True)
@@ -41,9 +57,19 @@ class EnergyRiskAnalyzer:
 
         self.battery_model = battery_model or BatteryModel()
 
-    def analyze_plan(self, plan: SchedulePlan, robots: list[Robot], tasks: list[Task]) -> dict[str, Any]:
+    def analyze_plan(
+        self,
+        plan: SchedulePlan,
+        robots: list[Robot],
+        tasks: list[Task],
+        chargers: Iterable[Charger] | None = None,
+        warehouse_map: WarehouseMap | None = None,
+    ) -> dict[str, Any]:
         """Analyze all assignments in a plan and return a structured summary."""
 
+        authoritative_chargers = (
+            tuple(chargers) if chargers is not None else None
+        )
         robots_by_id = {robot.robot_id: robot for robot in robots}
         tasks_by_id = {task.task_id: task for task in tasks}
         details: list[dict[str, Any]] = []
@@ -100,6 +126,7 @@ class EnergyRiskAnalyzer:
                         f"{assignment.task_id}:{boundary_error}"
                     )
                 applied_actions = []
+                applied_action_evidence: list[dict[str, Any]] = []
                 blocked_anchored_actions = []
                 remaining_actions = []
                 for action in pending_charging_actions:
@@ -128,14 +155,162 @@ class EnergyRiskAnalyzer:
                                 f"{task_service_start}"
                             )
                         continue
-                    # A robot that depletes before reaching the charger cannot
-                    # receive the paper charge.  Keep the invalid action in
-                    # evidence and continue from the physical pre-charge state.
-                    if float(action.battery_before) >= 0.0:
-                        robot.battery = action.battery_after
-                        if action.charging_position is not None:
-                            robot.position = deepcopy(action.charging_position)
+                    physics = _charging_physics_evidence(
+                        action,
+                        authoritative_chargers,
+                        warehouse_map,
+                    )
+                    physics["observed_analysis_battery_before"] = round(
+                        float(robot.battery),
+                        4,
+                    )
+                    observed_before = float(robot.battery)
+                    effective_before = min(
+                        observed_before,
+                        float(action.battery_before),
+                    )
+                    if (
+                        not math.isfinite(observed_before)
+                        or not 0.0 <= observed_before <= 100.0
+                        or not math.isfinite(effective_before)
+                        or not 0.0 <= effective_before <= 100.0
+                    ):
+                        # Reaching a charger with an invalid (most commonly
+                        # negative) battery is an approach-energy failure, not
+                        # permission to manufacture the declared target
+                        # battery.  Keep the analyzer total and surface the
+                        # failure to HardConstraintValidator instead of
+                        # allowing the physical helper to raise through the
+                        # scoring tool chain.
+                        physics.update(
+                            valid_for_energy_credit=False,
+                            credited=False,
+                            credited_target_reached=False,
+                            effective_battery_before=round(
+                                effective_before,
+                                4,
+                            ),
+                            error_code="charging_approach_energy_infeasible",
+                            validation_error="charging_before_out_of_range",
+                            credit_source="none_fail_closed",
+                        )
+                        warning = (
+                            "energy_charging_approach_infeasible:"
+                            f"{robot_id}:{effective_before:.4f}"
+                        )
+                        warnings.append(warning)
+                        approach_evidence = {
+                            "robot_id": robot_id,
+                            "action_index": next(
+                                (
+                                    index
+                                    for index, candidate in enumerate(
+                                        schedule.charging_actions
+                                        if schedule is not None
+                                        else []
+                                    )
+                                    if candidate is action
+                                ),
+                                None,
+                            ),
+                            "planned_start_time": int(
+                                action.planned_start_time
+                            ),
+                            "planned_end_time": int(action.planned_end_time),
+                            "arrival_battery_before": round(
+                                effective_before,
+                                4,
+                            ),
+                            "declared_battery_before": round(
+                                float(action.battery_before),
+                                4,
+                            ),
+                            "charging_position": (
+                                action.charging_position.model_dump(mode="json")
+                                if action.charging_position is not None
+                                else None
+                            ),
+                            "reason": "charging_before_out_of_range",
+                        }
+                        if not any(
+                            item.get("robot_id") == robot_id
+                            and item.get("planned_start_time")
+                            == approach_evidence["planned_start_time"]
+                            and item.get("planned_end_time")
+                            == approach_evidence["planned_end_time"]
+                            for item in charging_approach_infeasible_actions
+                        ):
+                            charging_approach_infeasible_actions.append(
+                                approach_evidence
+                            )
+                    elif physics["resolution_mode"] == "legacy_unverified":
+                        # Compatibility only for direct callers that predate
+                        # authoritative charger context.  Formal validation
+                        # always supplies a registry and never relies on this
+                        # unverified branch.
+                        if float(action.battery_before) >= 0.0:
+                            robot.battery = float(action.battery_after)
+                            physics.update(
+                                credited=True,
+                                credited_target_reached=True,
+                                credited_battery_after=round(
+                                    float(robot.battery),
+                                    4,
+                                ),
+                                credit_source=(
+                                    "legacy_declared_target_unverified"
+                                ),
+                            )
+                            applied_actions.append(action)
+                        warnings.append(
+                            "energy_charging_physics_unverified:"
+                            f"{robot_id}:charging_registry_not_provided"
+                        )
+                    elif physics.get("valid_for_energy_credit"):
+                        attainable = physically_achievable_battery(
+                            observed_before,
+                            action.battery_after,
+                            physics["charging_rate"],
+                            physics["planned_steps"],
+                        )
+                        robot.battery = attainable
+                        physics.update(
+                            credited=True,
+                            credited_target_reached=(
+                                attainable
+                                >= float(action.battery_after) - 1e-6
+                            ),
+                            effective_battery_before=round(
+                                effective_before,
+                                4,
+                            ),
+                            credited_battery_after=round(attainable, 4),
+                            credited_energy=round(
+                                max(0.0, attainable - observed_before),
+                                4,
+                            ),
+                            credit_source=PHYSICAL_CHARGING_POLICY,
+                            target_shortfall=round(
+                                max(
+                                    0.0,
+                                    float(action.battery_after) - attainable,
+                                ),
+                                4,
+                            ),
+                        )
                         applied_actions.append(action)
+                    else:
+                        warnings.append(
+                            "energy_charging_physics_unverified:"
+                            f"{robot_id}:"
+                            f"{physics.get('error_code') or 'unknown'}"
+                        )
+                    if physics.get("credited"):
+                        if action.charging_position is not None:
+                            robot.position = deepcopy(
+                                action.charging_position
+                            )
+                    applied_action_evidence.append(physics)
                 pending_charging_actions = remaining_actions
                 analysis_assignment = assignment
                 if applied_actions:
@@ -161,6 +336,9 @@ class EnergyRiskAnalyzer:
                 )
                 detail["blocked_anchored_charging_actions"] = len(
                     blocked_anchored_actions
+                )
+                detail["charging_physics_evidence"] = (
+                    applied_action_evidence
                 )
                 detail["sequence_index"] = len(details)
                 detail["segment_type"] = "task_assignment"
@@ -249,7 +427,165 @@ class EnergyRiskAnalyzer:
         data["charging_approach_infeasible_actions"] = (
             charging_approach_infeasible_actions
         )
+        data["charging_physics_policy"] = PHYSICAL_CHARGING_POLICY
+        data["charging_physics_registry_authoritative"] = (
+            authoritative_chargers is not None
+        )
+        data["planning_energy_model"] = (
+            self.battery_model.planning_model_provenance()
+        )
         return data
+
+
+def _charging_physics_evidence(
+    action: ChargingAction,
+    chargers: tuple[Charger, ...] | None,
+    warehouse_map: WarehouseMap | None = None,
+) -> dict[str, Any]:
+    """Resolve one action to a physical charger and derive its contract."""
+
+    location = (
+        (
+            int(action.charging_position.x),
+            int(action.charging_position.y),
+        )
+        if action.charging_position is not None
+        else None
+    )
+    evidence: dict[str, Any] = {
+        "physics_policy": PHYSICAL_CHARGING_POLICY,
+        "charger_id": action.charger_id,
+        "charging_position": (
+            {"x": location[0], "y": location[1]}
+            if location is not None
+            else None
+        ),
+        "declared_battery_before": float(action.battery_before),
+        "declared_battery_after": float(action.battery_after),
+        "planned_start_time": int(action.planned_start_time),
+        "planned_end_time": int(action.planned_end_time),
+        "planned_steps": max(
+            0,
+            int(action.planned_end_time)
+            - int(action.planned_start_time),
+        ),
+        "credited": False,
+        "valid_for_energy_credit": False,
+    }
+    if chargers is None:
+        evidence.update(
+            resolution_mode="legacy_unverified",
+            physically_verified=False,
+            error_code="charging_registry_not_provided",
+        )
+        return evidence
+    if location is None:
+        evidence.update(
+            resolution_mode="unresolved",
+            physically_verified=False,
+            error_code="charging_position_missing",
+        )
+        return evidence
+
+    if action.charger_id is not None:
+        matches = [
+            charger
+            for charger in chargers
+            if str(charger.charger_id) == str(action.charger_id)
+        ]
+        mode = "explicit_id"
+        if not matches:
+            error = "charging_resource_id_missing"
+        elif len(matches) > 1:
+            error = "charging_resource_duplicate_id"
+        else:
+            error = None
+    else:
+        matches = [
+            charger
+            for charger in chargers
+            if (
+                int(charger.position.x),
+                int(charger.position.y),
+            )
+            == location
+        ]
+        mode = "legacy_unique_position"
+        if not matches:
+            error = "charging_resource_missing"
+        elif len(matches) > 1:
+            error = "charging_resource_identity_ambiguous"
+        else:
+            error = None
+    evidence["resolution_mode"] = mode
+    if error is not None:
+        evidence.update(physically_verified=False, error_code=error)
+        return evidence
+
+    charger = matches[0]
+    physical_location = (
+        int(charger.position.x),
+        int(charger.position.y),
+    )
+    evidence.update(
+        resolved_charger_id=str(charger.charger_id),
+        charger_status=str(charger.status),
+        charging_rate=float(charger.charging_rate),
+    )
+    if physical_location != location:
+        evidence.update(
+            physically_verified=False,
+            error_code="charging_resource_identity_mismatch",
+        )
+        return evidence
+    if warehouse_map is not None and charger.position not in (
+        warehouse_map.charging_zones
+    ):
+        evidence.update(
+            physically_verified=False,
+            error_code="charging_resource_not_registered_on_map",
+        )
+        return evidence
+    if ChargerStatus(charger.status) != ChargerStatus.AVAILABLE:
+        evidence.update(
+            physically_verified=False,
+            error_code="charging_resource_status_unavailable",
+        )
+        return evidence
+    try:
+        required_steps = required_charging_steps(
+            action.battery_before,
+            action.battery_after,
+            charger.charging_rate,
+        )
+    except ValueError as exc:
+        evidence.update(
+            physically_verified=False,
+            error_code=str(exc),
+        )
+        return evidence
+    planned_steps = int(evidence["planned_steps"])
+    if required_steps == 0:
+        evidence.update(
+            physically_verified=False,
+            required_steps=0,
+            error_code="charging_zero_gain",
+        )
+        return evidence
+    evidence.update(
+        physically_verified=True,
+        valid_for_energy_credit=True,
+        required_steps=required_steps,
+        slack_steps=planned_steps - required_steps,
+        duration_class=(
+            "insufficient"
+            if planned_steps < required_steps
+            else "exact"
+            if planned_steps == required_steps
+            else "conservative_slack"
+        ),
+    )
+    return evidence
 
 
 def _resolve_task_service_start(

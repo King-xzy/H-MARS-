@@ -13,6 +13,7 @@ from hmars.algorithms.path_planning_service import (
 )
 from hmars.algorithms.reservation_table import ReservationTable
 from hmars.algorithms.rhcr_planner import RHCRPlanner
+from hmars.core.enums import ChargerStatus
 from hmars.core.exceptions import PathPlanningError
 from hmars.core.models import (
     Charger,
@@ -209,6 +210,175 @@ def test_mapf_capacity_counts_co_located_available_physical_chargers() -> None:
     assert planner._planning_resource_capacities()[(0, 0)] == 2
 
 
+def test_mapf_reserves_colocated_physical_charger_ids_independently() -> None:
+    chargers = [
+        _charger(2),
+        Charger(
+            charger_id="c2",
+            position=Position(x=0, y=0),
+            charging_rate=2,
+        ),
+    ]
+
+    def make_case(charger_ids: tuple[str, str]):
+        tasks = [
+            Task(
+                task_id=f"t{index}",
+                order_id=f"o{index}",
+                pickup_location=Position(x=2, y=index - 1),
+                delivery_location=Position(x=3, y=index - 1),
+                required_payload=1,
+                priority=10,
+                deadline=200,
+            )
+            for index in (1, 2)
+        ]
+        robots = [
+            Robot(
+                robot_id=f"r{index}",
+                position=Position(x=0, y=0),
+                battery=20,
+                max_payload=10,
+            )
+            for index in (1, 2)
+        ]
+        plan = SchedulePlan(
+            plan_id="two-robot-physical-rate-plan",
+            strategy_name="test",
+            assignments=[
+                ScheduleAssignment(
+                    task_id=task.task_id,
+                    order_id=task.order_id,
+                    robot_id=robot.robot_id,
+                    planned_start_time=60,
+                    planned_end_time=65,
+                )
+                for task, robot in zip(tasks, robots)
+            ],
+            robot_schedules=[
+                RobotTaskSequence(
+                    robot_id=robot.robot_id,
+                    task_sequence=[task.task_id],
+                    charging_actions=[
+                        ChargingAction(
+                            planned_start_time=0,
+                            planned_end_time=10,
+                            battery_before=20,
+                            battery_after=40,
+                            charging_position=Position(x=0, y=0),
+                            charger_id=charger_id,
+                            anchor_task_id=task.task_id,
+                        )
+                    ],
+                )
+                for task, robot, charger_id in zip(
+                    tasks,
+                    robots,
+                    charger_ids,
+                )
+            ],
+        )
+        return PrioritizedMAPFPlanner(
+            _warehouse_map(),
+            max_time=160,
+            chargers=chargers,
+        ).plan_for_assignments(plan, robots, tasks)
+
+    distinct = make_case(("c1", "c2"))
+    repeated = make_case(("c1", "c1"))
+    distinct_windows = [
+        (
+            schedule.charging_actions[0].planned_start_time,
+            schedule.charging_actions[0].planned_end_time,
+        )
+        for schedule in distinct.robot_schedules
+    ]
+    repeated_windows = [
+        (
+            schedule.charging_actions[0].planned_start_time,
+            schedule.charging_actions[0].planned_end_time,
+        )
+        for schedule in repeated.robot_schedules
+    ]
+
+    assert distinct.metrics["path_failed_count"] == 0
+    assert distinct_windows == [(0, 10), (0, 10)]
+    assert repeated.metrics["path_failed_count"] == 0
+    assert repeated_windows[0] == (0, 10)
+    assert repeated_windows[1][0] >= repeated_windows[0][1]
+
+
+def test_mapf_copies_retained_charger_id_reservations_without_reducing_cell_capacity() -> None:
+    chargers = [
+        _charger(2),
+        Charger(
+            charger_id="c2",
+            position=Position(x=0, y=0),
+            charging_rate=2,
+        ),
+    ]
+    retained = {
+        ("c1", time_step): {"retained-robot"}
+        for time_step in range(0, 10)
+    }
+    c1_planner = PrioritizedMAPFPlanner(
+        _warehouse_map(),
+        max_time=160,
+        chargers=chargers,
+        charger_id_reservations=retained,
+    )
+    # Initial service reservations are caller-owned evidence.  Mutating them
+    # after construction must not alter the planner's authoritative snapshot.
+    retained[("c1", 0)].clear()
+    same_id = c1_planner.plan_for_assignments(
+        _plan(
+            before=20,
+            after=40,
+            declared_start=0,
+            declared_end=10,
+            charger_id="c1",
+        ),
+        [_robot(20)],
+        [_task()],
+    )
+    distinct_id = PrioritizedMAPFPlanner(
+        _warehouse_map(),
+        max_time=160,
+        chargers=chargers,
+        charger_id_reservations={
+            ("c1", time_step): {"retained-robot"}
+            for time_step in range(0, 10)
+        },
+    ).plan_for_assignments(
+        _plan(
+            before=20,
+            after=40,
+            declared_start=0,
+            declared_end=10,
+            charger_id="c2",
+        ),
+        [_robot(20)],
+        [_task()],
+    )
+
+    same_action = _planned_action(same_id)
+    distinct_action = _planned_action(distinct_id)
+    assert (same_action.planned_start_time, same_action.planned_end_time) == (
+        10,
+        20,
+    )
+    assert (
+        distinct_action.planned_start_time,
+        distinct_action.planned_end_time,
+    ) == (0, 10)
+    assert same_id.metrics[
+        "initial_physical_charger_reservation_slot_count"
+    ] == 10
+    assert distinct_id.metrics[
+        "initial_physical_charger_reservation_slot_count"
+    ] == 10
+
+
 def test_authoritative_empty_registry_fails_closed_but_none_is_legacy() -> None:
     modern = PrioritizedMAPFPlanner(
         _warehouse_map(),
@@ -273,6 +443,29 @@ def test_legacy_position_uses_unique_physical_rate_but_ambiguity_fails() -> None
     assert any(
         "exactly one" in item
         for item in ambiguous.violations
+    )
+
+    mixed_status_ambiguous = PrioritizedMAPFPlanner(
+        _warehouse_map(),
+        max_time=120,
+        chargers=[
+            _charger(1.5),
+            Charger(
+                charger_id="c-fault",
+                position=Position(x=0, y=0),
+                charging_rate=9,
+                status=ChargerStatus.FAULT,
+            ),
+        ],
+    ).plan_for_assignments(
+        _plan(charger_id=None),
+        [_robot()],
+        [_task()],
+    )
+    assert mixed_status_ambiguous.metrics["path_failed_count"] == 1
+    assert any(
+        "exactly one" in item
+        for item in mixed_status_ambiguous.violations
     )
 
 

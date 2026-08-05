@@ -189,8 +189,8 @@ def test_adjacent_charging_intervals_are_half_open() -> None:
     adjacent_codes = {item.code for item in validate(20).hard_violations}
     overlap_codes = {item.code for item in validate(19).hard_violations}
 
-    assert "resource_capacity_conflict" not in adjacent_codes
-    assert "resource_capacity_conflict" in overlap_codes
+    assert "charging_resource_id_capacity_conflict" not in adjacent_codes
+    assert "charging_resource_id_capacity_conflict" in overlap_codes
 
 
 def test_mapf_loads_shared_facility_capacity() -> None:
@@ -319,7 +319,13 @@ def test_mapf_embeds_charger_approach_and_execution_serves_the_action() -> None:
         orders=[],
         robots=[robot],
         shelves=[],
-        chargers=[Charger(charger_id="c1", position=charger_position)],
+        chargers=[
+            Charger(
+                charger_id="c1",
+                position=charger_position,
+                charging_rate=10.2,
+            )
+        ],
         items=[],
     )
     builder = RuntimeStateBuilder()
@@ -699,7 +705,13 @@ def test_charging_episode_identity_survives_plan_version_change() -> None:
         orders=[],
         robots=[robot],
         shelves=[],
-        chargers=[Charger(charger_id="c1", position=charger_position)],
+        chargers=[
+            Charger(
+                charger_id="c1",
+                position=charger_position,
+                charging_rate=10,
+            )
+        ],
         items=[],
     )
     builder = RuntimeStateBuilder()

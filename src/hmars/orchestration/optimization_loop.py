@@ -1987,10 +1987,20 @@ def _optimization_profile(
             "manual_review_severity_threshold": float(patched["traffic.manual_review_severity_threshold"]),
         },
         "charging_parameters": {
+            **(
+                dict(treatment.baseline_charging_parameters)
+                if treatment is not None
+                else {}
+            ),
             "low_battery_threshold": float(patched["charging.low_battery_threshold"]),
             "safe_battery_threshold": float(patched["charging.safe_battery_threshold"]),
             "reserve_battery": float(patched["charging.reserve_battery"]),
         },
+        "movement_energy_rate_per_edge": (
+            float(treatment.movement_energy_rate_per_edge)
+            if treatment is not None
+            else 0.2
+        ),
         "scoring_weights": weights,
         "evaluation_weights_frozen": freeze_evaluation_weights,
         "formal_parameter_baseline_policy": (

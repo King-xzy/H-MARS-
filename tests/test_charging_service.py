@@ -8,11 +8,16 @@ from hmars.agents.candidate_evaluation import (
     default_guidance,
     evaluate_candidate_plans,
 )
-from hmars.algorithms.charging_service import ChargingService, save_charging_analysis_result
+from hmars.algorithms.charging_service import (
+    ChargingAnalysisConfig,
+    ChargingService,
+    save_charging_analysis_result,
+)
 from hmars.algorithms.path_planning_service import PathPlanningService
 from hmars.algorithms.task_allocator import TaskAllocator
 from hmars.core.models import (
     Charger,
+    ChargingAction,
     GlobalSchedulePlan,
     PathStep,
     Position,
@@ -25,6 +30,7 @@ from hmars.core.models import (
     WarehouseState,
 )
 from hmars.data.repository import WarehouseRepository
+from hmars.mcp_tools.charging_scheduler_tool import ChargingSchedulerTool
 from hmars.wes.wave_service import WESService
 
 
@@ -46,8 +52,282 @@ def test_charging_service_updates_plan_and_saves_json(tmp_path) -> None:
 
     assert "energy_risk_score" in charging_plan.metrics
     assert "charging_decision_count" in charging_plan.metrics
+    assert charging_plan.metrics["charging_physics_policy"] == (
+        "physical_charger_rate_decimal_v1"
+    )
     assert "Energy analysis" in charging_plan.explanation
     assert saved["charging_summary"]["plan_count"] == 1
+
+
+def test_charging_analysis_config_preserves_legacy_positional_contract() -> None:
+    """The original seven positional arguments must keep their meanings."""
+
+    config = ChargingAnalysisConfig(30, 45, 15, 10, False, 55, 6)
+
+    assert config.low_battery_threshold == 30
+    assert config.safe_battery_threshold == 45
+    assert config.critical_battery_threshold == 15
+    assert config.reserve_battery == 10
+    assert config.enable_opportunity_charging is False
+    assert config.opportunity_threshold == 55
+    assert config.near_charger_distance == 6
+    assert config.base_consumption_rate == 0.35
+    assert config.payload_consumption_rate == 0.03
+    assert config.turn_consumption_rate == 0.05
+    assert config.congestion_consumption_rate == 0.10
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_name"),
+    [
+        ({"base_consumption_rate": True}, "base_consumption_rate"),
+        ({"payload_consumption_rate": "0.03"}, "payload_consumption_rate"),
+        ({"turn_consumption_rate": float("nan")}, "turn_consumption_rate"),
+        ({"congestion_consumption_rate": float("inf")}, "congestion_consumption_rate"),
+        ({"base_consumption_rate": 0}, "base_consumption_rate"),
+        ({"payload_consumption_rate": -0.01}, "payload_consumption_rate"),
+        ({"turn_consumption_rate": -0.01}, "turn_consumption_rate"),
+        ({"congestion_consumption_rate": -0.01}, "congestion_consumption_rate"),
+        ({"low_battery_threshold": float("nan")}, "low_battery_threshold"),
+        ({"safe_battery_threshold": 101}, "safe_battery_threshold"),
+        ({"critical_battery_threshold": -1}, "critical_battery_threshold"),
+        ({"reserve_battery": True}, "reserve_battery"),
+        ({"opportunity_threshold": 101}, "opportunity_threshold"),
+        ({"near_charger_distance": -1}, "near_charger_distance"),
+        ({"near_charger_distance": 1.5}, "near_charger_distance"),
+    ],
+)
+def test_charging_analysis_config_rejects_invalid_values(
+    overrides: dict,
+    expected_name: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_name):
+        ChargingAnalysisConfig(**overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"critical_battery_threshold": 31},
+        {"low_battery_threshold": 46},
+    ],
+)
+def test_charging_analysis_config_rejects_inverted_thresholds(
+    overrides: dict,
+) -> None:
+    with pytest.raises(ValueError, match="critical_battery_threshold"):
+        ChargingAnalysisConfig(**overrides)
+
+
+def test_charging_scheduler_tool_fails_closed_on_invalid_energy_config() -> None:
+    state = WarehouseRepository("data/sample").load_state()
+
+    output = ChargingSchedulerTool().run(
+        {
+            "plans": [],
+            "state": state.model_dump(mode="json"),
+            "tasks": [],
+            "parameters": {"base_consumption_rate": -1},
+        }
+    )
+
+    assert output.success is False
+    assert output.result is None
+    assert "base_consumption_rate" in str(output.error)
+
+
+def test_opportunity_charging_flag_must_be_boolean() -> None:
+    with pytest.raises(ValueError, match="must be a boolean"):
+        ChargingAnalysisConfig(enable_opportunity_charging="false")  # type: ignore[arg-type]
+
+
+def test_charging_analysis_persistence_rejects_nonfinite_json(
+    tmp_path,
+) -> None:
+    with pytest.raises(ValueError, match="Out of range float values"):
+        save_charging_analysis_result(
+            {"invalid_metric": float("nan")},
+            output_dir=str(tmp_path),
+        )
+    assert list(tmp_path.glob("charging_analysis_result_*.json")) == []
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_non_default_planning_energy_rates_change_consumption_and_evidence() -> None:
+    """Algorithm energy parameters must survive config filtering and be used."""
+
+    robot = Robot(
+        robot_id="r-energy-config",
+        position=Position(x=0, y=0),
+        battery=80,
+        max_payload=10,
+    )
+    task = Task(
+        task_id="t-energy-config",
+        order_id="o-energy-config",
+        pickup_location=Position(x=1, y=0),
+        delivery_location=Position(x=1, y=1),
+        required_payload=2,
+        priority=1,
+        deadline=100,
+    )
+    path = RobotPath(
+        robot_id=robot.robot_id,
+        path=[
+            PathStep(t=0, position=Position(x=0, y=0)),
+            PathStep(t=1, position=Position(x=1, y=0)),
+            PathStep(t=2, position=Position(x=1, y=1)),
+        ],
+        distance=2,
+        estimated_time=2,
+        congestion_risk=0.5,
+    )
+    plan = GlobalSchedulePlan(
+        plan_id="configured-planning-energy",
+        strategy_name="test",
+        assignments=[
+            ScheduleAssignment(
+                task_id=task.task_id,
+                order_id=task.order_id,
+                robot_id=robot.robot_id,
+                planned_start_time=0,
+                planned_end_time=2,
+                path=path,
+            )
+        ],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id=robot.robot_id,
+                task_sequence=[task.task_id],
+            )
+        ],
+    )
+    state = WarehouseState(
+        warehouse_map=WarehouseMap(
+            width=3,
+            height=3,
+            obstacles=[],
+            narrow_aisles=[],
+            workstations=[],
+            delivery_points=[task.delivery_location],
+            charging_zones=[],
+            congestion_zones=[],
+        ),
+        orders=[],
+        robots=[robot],
+        shelves=[],
+        chargers=[],
+        items=[],
+    )
+    default_plan = ChargingService().analyze_plan(plan, state, [task])
+    configured_plan = ChargingService(
+        ChargingAnalysisConfig(
+            base_consumption_rate=1.0,
+            payload_consumption_rate=0.10,
+            turn_consumption_rate=0.20,
+            congestion_consumption_rate=0.40,
+        )
+    ).analyze_plan(plan, state, [task])
+
+    assert configured_plan.metrics["energy_total_consumption"] == 3.0
+    assert (
+        configured_plan.metrics["energy_total_consumption"]
+        > default_plan.metrics["energy_total_consumption"]
+    )
+    evidence = configured_plan.metrics["planning_energy_model"]
+    assert evidence["semantics"] == "conservative_task_estimator"
+    assert evidence["is_simulation_execution_model"] is False
+    assert evidence["parameters"]["base_consumption_rate"] == 1.0
+    assert evidence["parameters"]["payload_consumption_rate"] == 0.10
+    assert evidence["parameters"]["turn_consumption_rate"] == 0.20
+    assert evidence["parameters"]["congestion_consumption_rate"] == 0.40
+    assert configured_plan.metrics["charging_scheduler_parameters"][
+        "base_consumption_rate"
+    ] == 1.0
+
+
+def test_charging_service_uses_authoritative_physical_charger_rate() -> None:
+    position = Position(x=0, y=0)
+    robot = Robot(
+        robot_id="r-physical",
+        position=position,
+        battery=20,
+        max_payload=10,
+    )
+    task = Task(
+        task_id="t-physical",
+        order_id="o-physical",
+        pickup_location=position,
+        delivery_location=position,
+        required_payload=0,
+        priority=1,
+        deadline=100,
+    )
+    warehouse_map = WarehouseMap(
+        width=2,
+        height=2,
+        obstacles=[],
+        narrow_aisles=[],
+        workstations=[],
+        delivery_points=[position],
+        charging_zones=[position],
+        congestion_zones=[],
+    )
+    state = WarehouseState(
+        warehouse_map=warehouse_map,
+        orders=[],
+        robots=[robot],
+        shelves=[],
+        chargers=[
+            Charger(
+                charger_id="c-physical",
+                position=position,
+                charging_rate=1,
+            )
+        ],
+        items=[],
+    )
+    plan = GlobalSchedulePlan(
+        plan_id="physical-service",
+        strategy_name="test",
+        assignments=[
+            ScheduleAssignment(
+                task_id=task.task_id,
+                order_id=task.order_id,
+                robot_id=robot.robot_id,
+                planned_start_time=2,
+                planned_end_time=3,
+            )
+        ],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id=robot.robot_id,
+                task_sequence=[task.task_id],
+                charging_actions=[
+                    ChargingAction(
+                        planned_start_time=0,
+                        planned_end_time=2,
+                        battery_before=20,
+                        battery_after=40,
+                        charging_position=position,
+                        charger_id="c-physical",
+                        anchor_task_id=task.task_id,
+                    )
+                ],
+            )
+        ],
+        metrics={"task_service_start_times": {task.task_id: 2}},
+    )
+
+    analyzed = ChargingService().analyze_plan(plan, state, [task])
+
+    detail = analyzed.metrics["energy_robot_details"][0]
+    evidence = detail["charging_physics_evidence"][0]
+    assert detail["battery_before"] == 22
+    assert evidence["physically_verified"] is True
+    assert evidence["charging_rate"] == 1
+    assert evidence["credited_battery_after"] == 22
+    assert evidence["target_shortfall"] == 18
 
 
 def test_energy_agent_candidate_uses_registered_reachable_astar_charger() -> None:
@@ -84,10 +364,12 @@ def test_energy_agent_candidate_uses_registered_reachable_astar_charger() -> Non
         ],
         congestion_zones=[],
     )
+    charger_rates = [1.5, 1.3, 1.3, 1.5]
     chargers = [
         Charger(
             charger_id=f"charger_{index:03d}",
             position=position,
+            charging_rate=charger_rates[index - 1],
         )
         for index, position in enumerate(
             warehouse_map.charging_zones,
@@ -145,6 +427,13 @@ def test_energy_agent_candidate_uses_registered_reachable_astar_charger() -> Non
     assert candidate["charging_position"] == {"x": 36, "y": 1}
     assert candidate["charge_origin"] == {"x": 35, "y": 26}
     assert candidate["static_path_distance"] == 26
+    assert candidate["charging_physics_policy"] == (
+        "physical_charger_rate_decimal_v1"
+    )
+    assert candidate["charging_rate"] == 1.5
+    assert candidate["charging_rate_source"] == (
+        "registered_physical_charger"
+    )
     assert candidate["registered"] is True
     assert candidate["reachable"] is True
 

@@ -96,11 +96,21 @@ class Shelf(HmarsBaseModel):
 class Charger(HmarsBaseModel):
     """Charging pile or charging zone resource."""
 
-    charger_id: str
+    charger_id: str = Field(min_length=1)
     position: Position
     status: ChargerStatus = ChargerStatus.AVAILABLE
     occupied_by: str | None = None
     charging_rate: float = 1.0
+
+    @field_validator("charger_id")
+    @classmethod
+    def normalize_charger_id(cls, value: str) -> str:
+        """Canonicalize the physical identity used by every reservation layer."""
+
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("charger_id must contain non-whitespace text")
+        return normalized
 
     @field_validator("charging_rate")
     @classmethod

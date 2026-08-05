@@ -2,12 +2,15 @@
 
 from hmars.core.enums import EventType, RobotStatus, TaskStatus
 from hmars.core.models import (
+    Charger,
     PathStep,
     Position,
     RobotPath,
     ScheduleAssignment,
     SchedulePlan,
     SimulationEvent,
+    WarehouseMap,
+    WarehouseState,
 )
 from hmars.simulation.event_handlers import EventHandler
 from hmars.simulation.execution_engine import ExecutionEngine
@@ -82,14 +85,68 @@ def test_blocked_aisle_ignores_path_segment_that_is_already_in_the_past() -> Non
         description="future cell",
         payload={"blocked_position": {"x": 3, "y": 0}},
     )
+    current = SimulationEvent(
+        event_id="current",
+        event_type=EventType.AISLE_BLOCKED,
+        trigger_time=2,
+        description="already executed current cell",
+        payload={"blocked_position": {"x": 2, "y": 0}},
+    )
 
     past_result = handler.handle_event(past, _store(), plan)
     future_result = handler.handle_event(future, _store(), plan)
+    current_result = handler.handle_event(current, _store(), plan)
 
     assert past_result.metadata["paths_affected"] == []
     assert handler.should_trigger_replan(past, past_result) is None
     assert future_result.metadata["paths_affected"] == ["r1"]
     assert handler.should_trigger_replan(future, future_result) is not None
+    assert current_result.metadata["paths_affected"] == []
+    assert handler.should_trigger_replan(current, current_result) is None
+
+
+def test_charger_occupied_duration_covers_post_event_execution_ticks() -> None:
+    position = Position(x=0, y=0)
+    warehouse_map = WarehouseMap(
+        width=2,
+        height=2,
+        obstacles=[],
+        narrow_aisles=[],
+        workstations=[],
+        delivery_points=[],
+        charging_zones=[position],
+        congestion_zones=[],
+    )
+    store = RuntimeStateStore(
+        [],
+        [],
+        warehouse_state=WarehouseState(
+            warehouse_map=warehouse_map,
+            orders=[],
+            robots=[],
+            shelves=[],
+            chargers=[Charger(charger_id="c1", position=position)],
+            items=[],
+        ),
+    )
+    event = SimulationEvent(
+        event_id="occupied",
+        event_type=EventType.CHARGER_OCCUPIED,
+        trigger_time=0,
+        target_id="c1",
+        description="one post-event tick",
+        payload={"duration": 1},
+    )
+
+    result = EventHandler().handle_event(
+        event,
+        store,
+        SchedulePlan(plan_id="p", strategy_name="s", assignments=[]),
+    )
+
+    assert result.metadata["occupied_until"] == 2
+    assert store.charging_resources_at((0, 0), 1) == []
+    assert len(store.charging_resources_at((0, 0), 2)) == 1
 
 
 def test_blocked_aisle_is_persisted_and_execution_waits_instead_of_crossing() -> None:

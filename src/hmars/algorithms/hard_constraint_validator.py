@@ -7,14 +7,23 @@ never enough to mark a plan feasible.
 
 from __future__ import annotations
 
+import math
 from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from typing import Any, Iterable, Mapping
 
 from hmars.algorithms.battery_model import BatteryModel
+from hmars.algorithms.charging_physics import (
+    PHYSICAL_CHARGING_POLICY,
+    required_charging_steps,
+)
 from hmars.algorithms.energy_risk import EnergyRiskAnalyzer
-from hmars.core.resource_capacity import resource_capacity_map
+from hmars.core.enums import ChargerStatus
+from hmars.core.resource_capacity import (
+    physical_charger_capacity_for,
+    resource_capacity_map,
+)
 from hmars.core.models import (
     Charger,
     Robot,
@@ -45,6 +54,7 @@ class HardConstraintResult:
     feasible: bool
     hard_violations: tuple[HardViolation, ...]
     checked_constraints: tuple[str, ...]
+    charging_physics_evidence: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -54,7 +64,8 @@ class _ValidationContext:
     warehouse_map: WarehouseMap | None
     chargers: tuple[Charger, ...]
     missing_fields: tuple[str, ...]
-    energy_parameters: dict[str, float]
+    energy_parameters: dict[str, Any]
+    energy_parameter_error: str | None = None
 
 
 class HardConstraintValidator:
@@ -62,6 +73,8 @@ class HardConstraintValidator:
 
     checked_constraints = (
         "validation_context_complete",
+        "unique_context_robot_identity",
+        "valid_initial_robot_battery_state",
         "complete_task_coverage",
         "unique_task_assignment",
         "robot_calendar_nonoverlap",
@@ -72,6 +85,7 @@ class HardConstraintValidator:
         "edge_swap_free",
         "narrow_aisle_group_capacity_feasible",
         "all_tasks_reachable",
+        "valid_energy_parameters",
         "energy_feasible",
         "no_severe_rule_violation",
         "physical_charging_resource_feasible",
@@ -116,6 +130,32 @@ class HardConstraintValidator:
             or has_terminal_egress
         )
 
+        duplicate_schedule_robot_ids = sorted(
+            robot_id
+            for robot_id, count in Counter(
+                schedule.robot_id for schedule in plan.robot_schedules
+            ).items()
+            if count > 1
+        )
+        for robot_id in duplicate_schedule_robot_ids:
+            violations.append(
+                HardViolation(
+                    code="duplicate_robot_schedule",
+                    robot_ids=(robot_id,),
+                    message=(
+                        "A plan must contain at most one RobotTaskSequence "
+                        "for each robot."
+                    ),
+                    evidence={
+                        "robot_id": robot_id,
+                        "schedule_count": sum(
+                            schedule.robot_id == robot_id
+                            for schedule in plan.robot_schedules
+                        ),
+                    },
+                )
+            )
+
         duplicate_context_tasks = sorted(
             task_id
             for task_id, count in Counter(
@@ -129,6 +169,46 @@ class HardConstraintValidator:
                     code="duplicate_context_task",
                     message="The authoritative task context contains duplicate task IDs.",
                     evidence={"task_ids": duplicate_context_tasks},
+                )
+            )
+        duplicate_context_robots = sorted(
+            robot_id
+            for robot_id, count in Counter(
+                item.robot_id for item in resolved.robots
+            ).items()
+            if count > 1
+        )
+        if duplicate_context_robots:
+            violations.append(
+                HardViolation(
+                    code="duplicate_context_robot",
+                    message=(
+                        "The authoritative robot context contains duplicate "
+                        "robot IDs."
+                    ),
+                    robot_ids=tuple(duplicate_context_robots),
+                    evidence={"robot_ids": duplicate_context_robots},
+                )
+            )
+        for robot in resolved.robots:
+            battery = float(robot.battery)
+            if math.isfinite(battery) and 0.0 <= battery <= 100.0:
+                continue
+            violations.append(
+                HardViolation(
+                    code="robot_battery_state_invalid",
+                    robot_ids=(robot.robot_id,),
+                    message=(
+                        "Initial robot battery must be finite and within "
+                        "the physical range [0, 100]."
+                    ),
+                    evidence={
+                        "robot_id": robot.robot_id,
+                        "observed_battery": battery if math.isfinite(battery) else None,
+                        "observed_battery_repr": repr(battery),
+                        "minimum_battery": 0.0,
+                        "maximum_battery": 100.0,
+                    },
                 )
             )
         for task_id in sorted(expected_task_ids - assigned_task_ids):
@@ -181,10 +261,11 @@ class HardConstraintValidator:
             violations,
             required=terminal_egress_contract_required,
         )
-        self._validate_charging_contracts(
+        charging_physics_evidence = self._validate_charging_contracts(
             plan,
             resolved.chargers,
             violations,
+            resolved.warehouse_map,
         )
         self._validate_time_space_and_capacity(
             plan,
@@ -205,6 +286,7 @@ class HardConstraintValidator:
             feasible=not violations,
             hard_violations=tuple(violations),
             checked_constraints=self.checked_constraints,
+            charging_physics_evidence=tuple(charging_physics_evidence),
         )
 
     @staticmethod
@@ -818,10 +900,39 @@ class HardConstraintValidator:
         plan: SchedulePlan,
         chargers: Iterable[Charger],
         violations: list[HardViolation],
-    ) -> None:
+        warehouse_map: WarehouseMap | None = None,
+    ) -> list[dict[str, Any]]:
         """Require every declared charge to occur on a physical charger."""
 
         physical_chargers = tuple(chargers)
+        registered_map_zones = (
+            {
+                (int(position.x), int(position.y))
+                for position in warehouse_map.charging_zones
+            }
+            if warehouse_map is not None
+            else None
+        )
+        physics_evidence: list[dict[str, Any]] = []
+        duplicate_charger_ids = sorted(
+            charger_id
+            for charger_id, count in Counter(
+                str(charger.charger_id)
+                for charger in physical_chargers
+            ).items()
+            if count > 1
+        )
+        for charger_id in duplicate_charger_ids:
+            violations.append(
+                HardViolation(
+                    code="charging_resource_duplicate_id",
+                    message=(
+                        "The authoritative physical charger registry contains "
+                        "a duplicate charger ID."
+                    ),
+                    evidence={"charger_id": charger_id},
+                )
+            )
         chargers_by_id = {
             str(charger.charger_id): charger
             for charger in physical_chargers
@@ -833,6 +944,11 @@ class HardConstraintValidator:
         path_positions: dict[str, dict[int, set[tuple[int, int]]]] = (
             defaultdict(lambda: defaultdict(set))
         )
+        charger_id_occupancy: dict[
+            tuple[str, int],
+            list[tuple[str, int]],
+        ] = defaultdict(list)
+        charger_id_capacities: dict[str, int] = {}
         for assignment in plan.assignments:
             if assignment.path is None:
                 continue
@@ -842,7 +958,42 @@ class HardConstraintValidator:
                 )
 
         for schedule in plan.robot_schedules:
-            for action in schedule.charging_actions:
+            ordered_actions = sorted(
+                schedule.charging_actions,
+                key=lambda item: (
+                    int(item.planned_start_time),
+                    int(item.planned_end_time),
+                    str(item.charger_id or ""),
+                ),
+            )
+            for previous, current in zip(
+                ordered_actions,
+                ordered_actions[1:],
+            ):
+                if int(current.planned_start_time) < int(
+                    previous.planned_end_time
+                ):
+                    violations.append(
+                        HardViolation(
+                            code="charging_action_overlap",
+                            robot_ids=(schedule.robot_id,),
+                            message=(
+                                "One robot cannot receive energy from "
+                                "overlapping charging actions."
+                            ),
+                            evidence={
+                                "first_interval": [
+                                    int(previous.planned_start_time),
+                                    int(previous.planned_end_time),
+                                ],
+                                "second_interval": [
+                                    int(current.planned_start_time),
+                                    int(current.planned_end_time),
+                                ],
+                            },
+                        )
+                    )
+            for action_index, action in enumerate(ordered_actions):
                 start_time = int(action.planned_start_time)
                 end_time = int(action.planned_end_time)
                 if end_time <= start_time:
@@ -860,6 +1011,17 @@ class HardConstraintValidator:
                             },
                         )
                     )
+                    physics_evidence.append(
+                        {
+                            "physics_policy": PHYSICAL_CHARGING_POLICY,
+                            "robot_id": schedule.robot_id,
+                            "charger_id": action.charger_id,
+                            "planned_start_time": start_time,
+                            "planned_end_time": end_time,
+                            "planned_steps": end_time - start_time,
+                            "duration_class": "invalid_interval",
+                        }
+                    )
                     continue
 
                 if action.charging_position is None:
@@ -869,10 +1031,22 @@ class HardConstraintValidator:
                         int(action.charging_position.x),
                         int(action.charging_position.y),
                     )
+                physical_charger: Charger | None = None
+                resolution_mode = "unresolved"
                 if action.charger_id is not None:
                     charger_id = str(action.charger_id)
-                    physical_charger = chargers_by_id.get(charger_id)
-                    if physical_charger is None:
+                    matching_ids = [
+                        charger
+                        for charger in physical_chargers
+                        if str(charger.charger_id) == charger_id
+                    ]
+                    resolution_mode = "explicit_id"
+                    physical_charger = (
+                        matching_ids[0]
+                        if len(matching_ids) == 1
+                        else None
+                    )
+                    if not matching_ids:
                         violations.append(
                             HardViolation(
                                 code="charging_resource_id_missing",
@@ -890,6 +1064,10 @@ class HardConstraintValidator:
                                 },
                             )
                         )
+                    elif len(matching_ids) > 1:
+                        # The registry-level violation above owns the duplicate
+                        # ID evidence; this action remains unresolved.
+                        physical_charger = None
                     else:
                         physical_location = (
                             int(physical_charger.position.x),
@@ -923,6 +1101,43 @@ class HardConstraintValidator:
                                     },
                                 )
                             )
+                elif location is not None:
+                    matching_positions = [
+                        charger
+                        for charger in physical_chargers
+                        if (
+                            int(charger.position.x),
+                            int(charger.position.y),
+                        )
+                        == location
+                    ]
+                    resolution_mode = "legacy_unique_position"
+                    if len(matching_positions) == 1:
+                        physical_charger = matching_positions[0]
+                    elif len(matching_positions) > 1:
+                        violations.append(
+                            HardViolation(
+                                code=(
+                                    "charging_resource_identity_ambiguous"
+                                ),
+                                robot_ids=(schedule.robot_id,),
+                                message=(
+                                    "Legacy position-only charging is "
+                                    "ambiguous because multiple physical "
+                                    "chargers share the location."
+                                ),
+                                evidence={
+                                    "charging_position": {
+                                        "x": location[0],
+                                        "y": location[1],
+                                    },
+                                    "matching_charger_ids": sorted(
+                                        str(item.charger_id)
+                                        for item in matching_positions
+                                    ),
+                                },
+                            )
+                        )
                 if location not in charger_positions:
                     violations.append(
                         HardViolation(
@@ -946,6 +1161,199 @@ class HardConstraintValidator:
                             },
                         )
                     )
+
+                evidence: dict[str, Any] = {
+                    "physics_policy": PHYSICAL_CHARGING_POLICY,
+                    "robot_id": schedule.robot_id,
+                    "charger_id": action.charger_id,
+                    "resolved_charger_id": (
+                        str(physical_charger.charger_id)
+                        if physical_charger is not None
+                        else None
+                    ),
+                    "resolution_mode": resolution_mode,
+                    "planned_start_time": start_time,
+                    "planned_end_time": end_time,
+                    "planned_steps": end_time - start_time,
+                    "declared_battery_before": float(
+                        action.battery_before
+                    ),
+                    "declared_battery_after": float(action.battery_after),
+                }
+                if physical_charger is not None:
+                    physical_location = (
+                        int(physical_charger.position.x),
+                        int(physical_charger.position.y),
+                    )
+                    registered_on_map = (
+                        registered_map_zones is None
+                        or physical_location in registered_map_zones
+                    )
+                    evidence.update(
+                        charger_status=str(physical_charger.status),
+                        charging_rate=float(
+                            physical_charger.charging_rate
+                        ),
+                        registered_on_warehouse_map=registered_on_map,
+                    )
+                    if not registered_on_map:
+                        violations.append(
+                            HardViolation(
+                                code=(
+                                    "charging_resource_not_registered_on_map"
+                                ),
+                                robot_ids=(schedule.robot_id,),
+                                message=(
+                                    "Physical charger is absent from the "
+                                    "warehouse map charging zones."
+                                ),
+                                evidence={
+                                    "charger_id": (
+                                        physical_charger.charger_id
+                                    ),
+                                    "charging_position": {
+                                        "x": physical_location[0],
+                                        "y": physical_location[1],
+                                    },
+                                },
+                            )
+                        )
+                    else:
+                        resolved_charger_id = str(
+                            physical_charger.charger_id
+                        )
+                        charger_id_capacities[resolved_charger_id] = (
+                            physical_charger_capacity_for(
+                                (
+                                    warehouse_map.metadata
+                                    if warehouse_map is not None
+                                    else {}
+                                ),
+                                physical_location,
+                                1,
+                            )
+                        )
+                        for time_step in range(start_time, end_time):
+                            charger_id_occupancy[
+                                (resolved_charger_id, time_step)
+                            ].append((schedule.robot_id, action_index))
+                    if (
+                        ChargerStatus(physical_charger.status)
+                        != ChargerStatus.AVAILABLE
+                    ):
+                        violations.append(
+                            HardViolation(
+                                code=(
+                                    "charging_resource_status_unavailable"
+                                ),
+                                robot_ids=(schedule.robot_id,),
+                                message=(
+                                    "Charging action references a physical "
+                                    "charger that is not available."
+                                ),
+                                evidence={
+                                    "charger_id": (
+                                        physical_charger.charger_id
+                                    ),
+                                    "charger_status": str(
+                                        physical_charger.status
+                                    ),
+                                    "occupied_by": (
+                                        physical_charger.occupied_by
+                                    ),
+                                },
+                            )
+                        )
+                        evidence["duration_class"] = (
+                            "resource_unavailable"
+                        )
+                    else:
+                        try:
+                            required_steps = required_charging_steps(
+                                action.battery_before,
+                                action.battery_after,
+                                physical_charger.charging_rate,
+                            )
+                        except ValueError as exc:
+                            code = str(exc)
+                            violations.append(
+                                HardViolation(
+                                    code=code,
+                                    robot_ids=(schedule.robot_id,),
+                                    message=(
+                                        "Charging action has an invalid "
+                                        "physical energy contract."
+                                    ),
+                                    evidence={
+                                        **evidence,
+                                        "error_code": code,
+                                    },
+                                )
+                            )
+                            evidence.update(
+                                duration_class="invalid_energy_contract",
+                                error_code=code,
+                            )
+                        else:
+                            evidence["required_steps"] = required_steps
+                            if required_steps == 0:
+                                violations.append(
+                                    HardViolation(
+                                        code="charging_zero_gain",
+                                        robot_ids=(schedule.robot_id,),
+                                        message=(
+                                            "A charging action must declare "
+                                            "a positive battery gain."
+                                        ),
+                                        evidence=dict(evidence),
+                                    )
+                                )
+                                evidence["duration_class"] = "zero_gain"
+                            elif end_time - start_time < required_steps:
+                                violations.append(
+                                    HardViolation(
+                                        code=(
+                                            "charging_duration_insufficient"
+                                        ),
+                                        robot_ids=(schedule.robot_id,),
+                                        message=(
+                                            "The declared charging interval "
+                                            "cannot physically deliver the "
+                                            "target battery."
+                                        ),
+                                        evidence={
+                                            **evidence,
+                                            "required_steps": required_steps,
+                                            "shortfall_steps": (
+                                                required_steps
+                                                - (end_time - start_time)
+                                            ),
+                                        },
+                                    )
+                                )
+                                evidence.update(
+                                    duration_class="insufficient",
+                                    slack_steps=(
+                                        end_time
+                                        - start_time
+                                        - required_steps
+                                    ),
+                                )
+                            else:
+                                slack = (
+                                    end_time - start_time - required_steps
+                                )
+                                evidence.update(
+                                    duration_class=(
+                                        "exact"
+                                        if slack == 0
+                                        else "conservative_slack"
+                                    ),
+                                    slack_steps=slack,
+                                )
+                else:
+                    evidence["duration_class"] = "resource_unresolved"
+                physics_evidence.append(evidence)
 
                 missing_times = [
                     time_step
@@ -976,6 +1384,53 @@ class HardConstraintValidator:
                             },
                         )
                     )
+        overloaded_samples: dict[
+            str,
+            list[tuple[int, tuple[tuple[str, int], ...]]],
+        ] = defaultdict(list)
+        for (charger_id, time_step), bindings in sorted(
+            charger_id_occupancy.items()
+        ):
+            capacity = charger_id_capacities.get(charger_id, 1)
+            stable_bindings = tuple(sorted(bindings))
+            if len(stable_bindings) > capacity:
+                overloaded_samples[charger_id].append(
+                    (time_step, stable_bindings)
+                )
+        for charger_id, samples in sorted(overloaded_samples.items()):
+            for start_time, end_time, bindings in (
+                _merge_charger_capacity_samples(samples)
+            ):
+                violations.append(
+                    HardViolation(
+                        code="charging_resource_id_capacity_conflict",
+                        robot_ids=tuple(
+                            sorted({robot_id for robot_id, _ in bindings})
+                        ),
+                        message=(
+                            "Concurrent charging actions exceed the capacity "
+                            "of one physical charger identity."
+                        ),
+                        evidence={
+                            "charger_id": charger_id,
+                            "start_time": start_time,
+                            "end_time": end_time,
+                            "capacity": charger_id_capacities.get(
+                                charger_id,
+                                1,
+                            ),
+                            "occupancy": len(bindings),
+                            "action_bindings": [
+                                {
+                                    "robot_id": robot_id,
+                                    "action_index": action_index,
+                                }
+                                for robot_id, action_index in bindings
+                            ],
+                        },
+                    )
+                )
+        return physics_evidence
 
     @staticmethod
     def _validate_time_space_and_capacity(
@@ -1119,6 +1574,18 @@ class HardConstraintValidator:
     ) -> None:
         if not context.tasks or not context.robots:
             return
+        if context.energy_parameter_error is not None:
+            violations.append(
+                HardViolation(
+                    code="energy_parameter_invalid",
+                    message=(
+                        "Explicit energy_parameters must be a mapping that "
+                        "satisfies the physical planning-model contract."
+                    ),
+                    evidence={"reason": context.energy_parameter_error},
+                )
+            )
+            return
         model_fields = {
             "base_rate",
             "payload_rate",
@@ -1128,14 +1595,80 @@ class HardConstraintValidator:
             "safe_battery_threshold",
             "reserve_battery",
         }
-        parameters = {
-            key: float(value)
-            for key, value in context.energy_parameters.items()
-            if key in model_fields and isinstance(value, (int, float))
+        parameter_aliases = {
+            "base_consumption_rate": "base_rate",
+            "payload_consumption_rate": "payload_rate",
+            "turn_consumption_rate": "turn_rate",
+            "congestion_consumption_rate": "congestion_rate",
         }
-        analysis = EnergyRiskAnalyzer(
-            BatteryModel(**parameters)
-        ).analyze_plan(plan, list(context.robots), list(context.tasks))
+        parameters: dict[str, Any] = {}
+        for raw_key, value in context.energy_parameters.items():
+            key = parameter_aliases.get(raw_key, raw_key)
+            if key in model_fields:
+                parameters[key] = value
+        try:
+            battery_model = BatteryModel(**parameters)
+        except (TypeError, ValueError) as exc:
+            violations.append(
+                HardViolation(
+                    code="energy_parameter_invalid",
+                    message=(
+                        "Energy feasibility parameters must satisfy the "
+                        "finite physical planning-model contract."
+                    ),
+                    evidence={
+                        "parameter_names": sorted(parameters),
+                        "reason": str(exc),
+                    },
+                )
+            )
+            return
+        analysis = EnergyRiskAnalyzer(battery_model).analyze_plan(
+            plan,
+            list(context.robots),
+            list(context.tasks),
+            list(context.chargers),
+            context.warehouse_map,
+        )
+        charging_target_shortfalls = [
+            {
+                **evidence,
+                "robot_id": str(
+                    evidence.get("robot_id")
+                    or detail.get("robot_id")
+                    or ""
+                ),
+                "task_id": detail.get("task_id"),
+            }
+            for detail in analysis.get("robot_energy_details", [])
+            for evidence in detail.get("charging_physics_evidence", [])
+            if evidence.get("valid_for_energy_credit") is True
+            and (
+                evidence.get("credited_target_reached") is False
+                or float(evidence.get("target_shortfall", 0.0) or 0.0)
+                > 1e-6
+            )
+        ]
+        if charging_target_shortfalls:
+            violations.append(
+                HardViolation(
+                    code="charging_energy_target_shortfall",
+                    message=(
+                        "Observed arrival battery and the physical charger "
+                        "window cannot deliver the declared target energy."
+                    ),
+                    robot_ids=tuple(
+                        sorted(
+                            {
+                                item["robot_id"]
+                                for item in charging_target_shortfalls
+                                if item["robot_id"]
+                            }
+                        )
+                    ),
+                    evidence={"actions": charging_target_shortfalls},
+                )
+            )
         infeasible_charging_approaches = list(
             analysis.get("charging_approach_infeasible_actions", [])
         )
@@ -1160,12 +1693,19 @@ class HardConstraintValidator:
                     },
                 )
             )
-        if analysis.get("warnings"):
+        reference_warnings = [
+            item
+            for item in analysis.get("warnings", [])
+            if not str(item).startswith(
+                "energy_charging_physics_unverified:"
+            )
+        ]
+        if reference_warnings:
             violations.append(
                 HardViolation(
                     code="energy_context_reference_missing",
                     message="Energy recomputation could not resolve every assignment.",
-                    evidence={"warnings": list(analysis["warnings"])},
+                    evidence={"warnings": reference_warnings},
                 )
             )
         infeasible_terminal_egress = [
@@ -1195,7 +1735,9 @@ class HardConstraintValidator:
                             infeasible_terminal_egress
                         ),
                         "details": infeasible_terminal_egress,
-                        "energy_model_parameters": parameters,
+                        "planning_energy_model": (
+                            battery_model.planning_model_provenance()
+                        ),
                         "payload_semantics": "terminal_egress_payload_is_zero",
                     },
                 )
@@ -1220,7 +1762,9 @@ class HardConstraintValidator:
                     evidence={
                         "infeasible_assignment_count": len(infeasible),
                         "details": infeasible,
-                        "energy_model_parameters": parameters,
+                        "planning_energy_model": (
+                            battery_model.planning_model_provenance()
+                        ),
                     },
                 )
             )
@@ -1355,6 +1899,11 @@ class HardConstraintValidator:
                 "hard_constraint_evidence_source": (
                     "recomputed_from_plan_and_full_context"
                 ),
+                "charging_physics_policy": PHYSICAL_CHARGING_POLICY,
+                "charging_physics_evidence": [
+                    dict(item)
+                    for item in result.charging_physics_evidence
+                ],
             }
         )
         return updated
@@ -1398,7 +1947,14 @@ def _resolve_context(context: dict[str, Any] | None) -> _ValidationContext:
         missing.append("robots_nonempty")
     if warehouse_map is None and "warehouse_map" not in missing:
         missing.append("warehouse_map_valid")
+    parameters_present = "energy_parameters" in raw
     parameters = raw.get("energy_parameters", {})
+    parameter_error = None
+    if parameters_present and not isinstance(parameters, Mapping):
+        parameter_error = (
+            "energy_parameters must be a mapping when explicitly provided; "
+            f"observed_type={type(parameters).__name__}"
+        )
     return _ValidationContext(
         tasks=tuple(tasks),
         robots=tuple(robots),
@@ -1406,14 +1962,11 @@ def _resolve_context(context: dict[str, Any] | None) -> _ValidationContext:
         chargers=tuple(chargers),
         missing_fields=tuple(sorted(set(missing))),
         energy_parameters=(
-            {
-                str(key): float(value)
-                for key, value in parameters.items()
-                if isinstance(value, (int, float))
-            }
+            {str(key): value for key, value in parameters.items()}
             if isinstance(parameters, Mapping)
             else {}
         ),
+        energy_parameter_error=parameter_error,
     )
 
 
@@ -1511,4 +2064,27 @@ def _merge_capacity_samples(
         start_time = previous_time = time_step
         robot_ids = current_robot_ids
     merged.append((start_time, previous_time, robot_ids))
+    return merged
+
+
+def _merge_charger_capacity_samples(
+    samples: list[tuple[int, tuple[tuple[str, int], ...]]],
+) -> list[tuple[int, int, tuple[tuple[str, int], ...]]]:
+    """Merge adjacent overload samples for the same charger action set."""
+
+    if not samples:
+        return []
+    merged: list[
+        tuple[int, int, tuple[tuple[str, int], ...]]
+    ] = []
+    start_time, previous_time = samples[0][0], samples[0][0]
+    bindings = samples[0][1]
+    for time_step, current_bindings in samples[1:]:
+        if time_step == previous_time + 1 and current_bindings == bindings:
+            previous_time = time_step
+            continue
+        merged.append((start_time, previous_time, bindings))
+        start_time = previous_time = time_step
+        bindings = current_bindings
+    merged.append((start_time, previous_time, bindings))
     return merged

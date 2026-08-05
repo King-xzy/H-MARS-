@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hmars.algorithms.mapf_prioritized import PrioritizedMAPFPlanner
 from hmars.algorithms.reservation_table import ReservationTable
 from hmars.core.enums import RobotStatus, TaskStatus
 from hmars.core.models import (
@@ -10,10 +11,12 @@ from hmars.core.models import (
     ChargingAction,
     PathStep,
     Position,
+    Robot,
     RobotPath,
     RobotTaskSequence,
     ScheduleAssignment,
     SchedulePlan,
+    Task,
     TerminalEgressPlan,
     WarehouseMap,
     WarehouseState,
@@ -23,6 +26,7 @@ from hmars.simulation.replan_service import (
     ReplanService,
     _expand_path_dependent_suffix,
     _execution_start_time,
+    _reservation_observed_time,
     _fingerprint_comparison,
     _merge_local_plan,
     _persistent_blocked_cells,
@@ -159,6 +163,220 @@ def test_runtime_reservation_context_keeps_suffix_edges_calendar_and_dwell() -> 
     )
     assert context.reservation_table.get_robot_position("r1", 8) == Position(x=2, y=0)
     assert context.resource_capacities[(2, 0)] == 2
+
+
+def test_replan_reservation_boundary_keeps_first_unexecuted_tick() -> None:
+    execution_start_time = 5
+    retained = _assignment(
+        "keep-first-future-tick",
+        "r1",
+        [(5, 1, 0), (6, 2, 0)],
+    )
+    context = RuntimeReservationContext.build(
+        SchedulePlan(
+            plan_id="first-future-tick",
+            strategy_name="test",
+            assignments=[retained],
+        ),
+        _store([("r1", 0, 0)], ["keep-first-future-tick"]),
+        _map(),
+        [],
+        affected_task_ids=set(),
+        current_time=_reservation_observed_time(execution_start_time),
+    )
+
+    assert context.current_time == 4
+    assert context.reservation_table.get_robot_position("r1", 5) == Position(
+        x=1,
+        y=0,
+    )
+    assert ((0, 0), (1, 0), 5) in context.reservation_table.edge_reservations
+
+
+def test_runtime_context_retains_only_preserved_physical_charger_bookings() -> None:
+    position = Position(x=0, y=0)
+    plan = SchedulePlan(
+        plan_id="active-charger-calendar",
+        strategy_name="test",
+        assignments=[
+            _assignment("keep", "r1", [(5, 0, 0), (10, 0, 0)]),
+            _assignment("replace", "r2", [(5, 0, 0), (10, 0, 0)]),
+        ],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                task_sequence=["keep"],
+                charging_actions=[
+                    ChargingAction(
+                        planned_start_time=5,
+                        planned_end_time=10,
+                        battery_before=20,
+                        battery_after=70,
+                        charging_position=position,
+                        charger_id="c1",
+                        anchor_task_id="keep",
+                    )
+                ],
+            ),
+            RobotTaskSequence(
+                robot_id="r2",
+                task_sequence=["replace"],
+                charging_actions=[
+                    ChargingAction(
+                        planned_start_time=5,
+                        planned_end_time=10,
+                        battery_before=20,
+                        battery_after=70,
+                        charging_position=position,
+                        charger_id="c2",
+                        anchor_task_id="replace",
+                    )
+                ],
+            ),
+        ],
+    )
+    warehouse_map = _map().model_copy(
+        update={"charging_zones": [position]}
+    )
+    chargers = [
+        Charger(charger_id="c1", position=position, charging_rate=10),
+        Charger(charger_id="c2", position=position, charging_rate=10),
+    ]
+
+    context = RuntimeReservationContext.build(
+        plan,
+        _store([("r1", 0, 0), ("r2", 0, 0)], ["keep", "replace"]),
+        warehouse_map,
+        chargers,
+        affected_task_ids={"replace"},
+        replanned_robot_ids={"r2"},
+        current_time=4,
+    )
+
+    assert context.charger_id_reservations == {
+        ("c1", time_step): {"r1"} for time_step in range(5, 10)
+    }
+    assert context.resource_capacities[(0, 0)] == 2
+    assert context.to_metadata()[
+        "physical_charger_reservation_slot_count"
+    ] == 5
+
+
+def test_runtime_context_to_mapf_preserves_colocated_charger_independence() -> None:
+    position = Position(x=0, y=0)
+    warehouse_map = _map().model_copy(
+        update={
+            "charging_zones": [position],
+            "delivery_points": [Position(x=3, y=0)],
+        }
+    )
+    chargers = [
+        Charger(charger_id="c1", position=position, charging_rate=2),
+        Charger(charger_id="c2", position=position, charging_rate=2),
+    ]
+    current = SchedulePlan(
+        plan_id="active",
+        strategy_name="test",
+        assignments=[
+            _assignment("keep", "r1", [(5, 0, 0), (15, 0, 0)])
+        ],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                task_sequence=["keep"],
+                charging_actions=[
+                    ChargingAction(
+                        planned_start_time=5,
+                        planned_end_time=15,
+                        battery_before=20,
+                        battery_after=40,
+                        charging_position=position,
+                        charger_id="c1",
+                        anchor_task_id="keep",
+                    )
+                ],
+            )
+        ],
+    )
+    store = _store(
+        [("r1", 0, 0), ("r2", 0, 0)],
+        ["keep", "new"],
+    )
+    context = RuntimeReservationContext.build(
+        current,
+        store,
+        warehouse_map,
+        chargers,
+        affected_task_ids={"new"},
+        replanned_robot_ids={"r2"},
+        current_time=4,
+        minimum_horizon=80,
+    )
+    task = Task(
+        task_id="new",
+        order_id="order-new",
+        pickup_location=Position(x=2, y=0),
+        delivery_location=Position(x=3, y=0),
+        required_payload=1,
+        priority=10,
+        deadline=100,
+    )
+    robot = Robot(
+        robot_id="r2",
+        position=position,
+        battery=20,
+        max_payload=10,
+    )
+
+    def plan_with(charger_id: str) -> ChargingAction:
+        local = SchedulePlan(
+            plan_id=f"local-{charger_id}",
+            strategy_name="test",
+            assignments=[
+                ScheduleAssignment(
+                    task_id=task.task_id,
+                    order_id=task.order_id,
+                    robot_id=robot.robot_id,
+                    planned_start_time=50,
+                    planned_end_time=55,
+                )
+            ],
+            robot_schedules=[
+                RobotTaskSequence(
+                    robot_id=robot.robot_id,
+                    task_sequence=[task.task_id],
+                    charging_actions=[
+                        ChargingAction(
+                            planned_start_time=5,
+                            planned_end_time=15,
+                            battery_before=20,
+                            battery_after=40,
+                            charging_position=position,
+                            charger_id=charger_id,
+                            anchor_task_id=task.task_id,
+                        )
+                    ],
+                )
+            ],
+        )
+        planned = PrioritizedMAPFPlanner(
+            warehouse_map,
+            max_time=120,
+            reservation_table=context.reservation_table,
+            robot_available_time=context.robot_available_time,
+            start_time_floor=5,
+            chargers=chargers,
+            charger_id_reservations=context.charger_id_reservations,
+        ).plan_for_assignments(local, [robot], [task])
+        return planned.robot_schedules[0].charging_actions[0]
+
+    same_id = plan_with("c1")
+    distinct_id = plan_with("c2")
+    assert (same_id.planned_start_time, same_id.planned_end_time) == (15, 25)
+    assert (
+        distinct_id.planned_start_time,
+        distinct_id.planned_end_time,
+    ) == (5, 15)
 
 
 def test_runtime_reservation_context_keeps_faulted_robot_as_future_obstacle() -> None:
@@ -544,12 +762,438 @@ def test_battery_drop_local_merge_preserves_charge_and_energy_curve() -> None:
         merged,
         store,
         warehouse_map,
-        [Charger(charger_id="c1", position=Position(x=0, y=0))],
+        [
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            )
+        ],
         current_time=10,
         movement_energy_rate_per_edge=0.2,
     )
 
     assert result.feasible is True, result.violations
+
+
+def test_merged_plan_requires_registered_physical_charger_not_only_map_zone() -> None:
+    action = ChargingAction(
+        planned_start_time=1,
+        planned_end_time=3,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+    )
+    assignment = _assignment(
+        "charge-task",
+        "r1",
+        [(1, 0, 0), (2, 0, 0), (3, 1, 0)],
+    )
+    plan = SchedulePlan(
+        plan_id="map-zone-without-physical-charger",
+        strategy_name="test",
+        assignments=[assignment],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                task_sequence=["charge-task"],
+                charging_actions=[action],
+            )
+        ],
+    )
+    warehouse_map = _map().model_copy(
+        update={"charging_zones": [Position(x=0, y=0)]}
+    )
+
+    result = MergedPlanSafetyValidator().validate(
+        plan,
+        _store([("r1", 0, 0)], ["charge-task"]),
+        warehouse_map,
+        [],
+        current_time=0,
+        movement_energy_rate_per_edge=0.2,
+    )
+
+    assert result.feasible is False
+    assert "charging_resource_missing" in {
+        item["code"] for item in result.violations
+    }
+
+
+def _physical_charging_merged_fixture(
+    second_charger_id: str,
+) -> tuple[SchedulePlan, RuntimeStateStore, WarehouseMap, list[Charger]]:
+    assignments = [
+        _assignment("t1", "r1", [(1, 0, 0), (2, 0, 0)]),
+        _assignment("t2", "r2", [(1, 0, 0), (2, 0, 0)]),
+    ]
+    plan = SchedulePlan(
+        plan_id="physical-charger-capacity",
+        strategy_name="test",
+        assignments=assignments,
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                task_sequence=["t1"],
+                charging_actions=[
+                    ChargingAction(
+                        planned_start_time=1,
+                        planned_end_time=3,
+                        battery_before=20,
+                        battery_after=40,
+                        charging_position=Position(x=0, y=0),
+                        charger_id="c1",
+                    )
+                ],
+            ),
+            RobotTaskSequence(
+                robot_id="r2",
+                task_sequence=["t2"],
+                charging_actions=[
+                    ChargingAction(
+                        planned_start_time=1,
+                        planned_end_time=3,
+                        battery_before=20,
+                        battery_after=40,
+                        charging_position=Position(x=0, y=0),
+                        charger_id=second_charger_id,
+                    )
+                ],
+            ),
+        ],
+    )
+    store = RuntimeStateStore(
+        [
+            RuntimeRobotState(
+                robot_id=robot_id,
+                position=Position(x=0, y=0),
+                battery=20,
+                status=RobotStatus.BUSY,
+            )
+            for robot_id in ("r1", "r2")
+        ],
+        [
+            RuntimeTaskState(task_id=task_id, status=TaskStatus.ASSIGNED)
+            for task_id in ("t1", "t2")
+        ],
+    )
+    warehouse_map = _map().model_copy(
+        update={"charging_zones": [Position(x=0, y=0)]}
+    )
+    chargers = [
+        Charger(
+            charger_id="c1",
+            position=Position(x=0, y=0),
+            charging_rate=10,
+        ),
+        Charger(
+            charger_id="c2",
+            position=Position(x=0, y=0),
+            charging_rate=10,
+        ),
+    ]
+    return plan, store, warehouse_map, chargers
+
+
+def test_merged_plan_separates_shared_cell_and_physical_charger_capacity() -> None:
+    distinct = _physical_charging_merged_fixture("c2")
+    distinct_result = MergedPlanSafetyValidator().validate(
+        *distinct,
+        current_time=0,
+        terminal_dwell_steps=0,
+    )
+    same = _physical_charging_merged_fixture("c1")
+    same_result = MergedPlanSafetyValidator().validate(
+        *same,
+        current_time=0,
+        terminal_dwell_steps=0,
+    )
+
+    assert distinct_result.feasible is True, distinct_result.violations
+    assert "charging_resource_id_capacity_conflict" not in {
+        item["code"] for item in distinct_result.violations
+    }
+    assert same_result.feasible is False
+    assert "charging_resource_id_capacity_conflict" in {
+        item["code"] for item in same_result.violations
+    }
+
+
+def test_merged_plan_rejects_registered_charger_outside_map_zone() -> None:
+    plan, store, _, chargers = _physical_charging_merged_fixture("c2")
+
+    result = MergedPlanSafetyValidator().validate(
+        plan,
+        store,
+        _map(),
+        chargers,
+        current_time=0,
+        terminal_dwell_steps=0,
+    )
+
+    assert "charging_resource_not_registered_on_map" in {
+        item["code"] for item in result.violations
+    }
+
+
+def test_charging_only_schedule_is_not_skipped_by_merged_validation() -> None:
+    action = ChargingAction(
+        planned_start_time=1,
+        planned_end_time=3,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+        charger_id="c1",
+    )
+    plan = SchedulePlan(
+        plan_id="charging-only",
+        strategy_name="test",
+        assignments=[],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                charging_actions=[action],
+                route=[
+                    PathStep(t=1, position=Position(x=0, y=0)),
+                    PathStep(t=2, position=Position(x=0, y=0)),
+                ],
+            )
+        ],
+    )
+    store = RuntimeStateStore(
+        [
+            RuntimeRobotState(
+                robot_id="r1",
+                position=Position(x=0, y=0),
+                battery=20,
+                status=RobotStatus.CHARGING,
+            )
+        ],
+        [],
+    )
+    warehouse_map = _map().model_copy(
+        update={"charging_zones": [Position(x=0, y=0)]}
+    )
+
+    result = MergedPlanSafetyValidator().validate(
+        plan,
+        store,
+        warehouse_map,
+        [
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=5,
+            )
+        ],
+        current_time=0,
+        terminal_dwell_steps=0,
+    )
+
+    assert "charging_duration_insufficient" in {
+        item["code"] for item in result.violations
+    }
+
+
+def test_ongoing_charge_uses_observed_battery_without_rechecking_declared_start() -> None:
+    action = ChargingAction(
+        planned_start_time=0,
+        planned_end_time=3,
+        battery_before=20,
+        battery_after=40,
+        charging_position=Position(x=0, y=0),
+        charger_id="c1",
+    )
+    plan = SchedulePlan(
+        plan_id="ongoing-charge",
+        strategy_name="test",
+        assignments=[
+            _assignment("t1", "r1", [(1, 0, 0), (2, 0, 0)])
+        ],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                task_sequence=["t1"],
+                charging_actions=[action],
+            )
+        ],
+    )
+    store = RuntimeStateStore(
+        [
+            RuntimeRobotState(
+                robot_id="r1",
+                position=Position(x=0, y=0),
+                battery=25,
+                status=RobotStatus.CHARGING,
+            )
+        ],
+        [RuntimeTaskState(task_id="t1", status=TaskStatus.ASSIGNED)],
+    )
+    warehouse_map = _map().model_copy(
+        update={"charging_zones": [Position(x=0, y=0)]}
+    )
+
+    result = MergedPlanSafetyValidator().validate(
+        plan,
+        store,
+        warehouse_map,
+        [
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            )
+        ],
+        current_time=0,
+        terminal_dwell_steps=0,
+    )
+
+    assert "charging_battery_before_mismatch" not in {
+        item["code"] for item in result.violations
+    }
+
+
+def test_merged_plan_rejects_future_zero_duration_charge() -> None:
+    plan = SchedulePlan(
+        plan_id="invalid-charge-window",
+        strategy_name="test",
+        assignments=[],
+        robot_schedules=[
+            RobotTaskSequence(
+                robot_id="r1",
+                charging_actions=[
+                    ChargingAction(
+                        planned_start_time=1,
+                        planned_end_time=1,
+                        battery_before=20,
+                        battery_after=40,
+                        charging_position=Position(x=0, y=0),
+                        charger_id="c1",
+                    )
+                ],
+            )
+        ],
+    )
+    store = _store([("r1", 0, 0)], [])
+    warehouse_map = _map().model_copy(
+        update={"charging_zones": [Position(x=0, y=0)]}
+    )
+
+    result = MergedPlanSafetyValidator().validate(
+        plan,
+        store,
+        warehouse_map,
+        [
+            Charger(
+                charger_id="c1",
+                position=Position(x=0, y=0),
+                charging_rate=10,
+            )
+        ],
+        current_time=0,
+        terminal_dwell_steps=0,
+    )
+
+    assert "invalid_charging_interval" in {
+        item["code"] for item in result.violations
+    }
+
+
+def test_energy_preview_counts_idle_gap_before_first_future_path() -> None:
+    plan = SchedulePlan(
+        plan_id="idle-gap-energy",
+        strategy_name="test",
+        assignments=[
+            _assignment("t1", "r1", [(3, 0, 0), (4, 1, 0)])
+        ],
+    )
+    store = RuntimeStateStore(
+        [
+            RuntimeRobotState(
+                robot_id="r1",
+                position=Position(x=0, y=0),
+                battery=0.1,
+                status=RobotStatus.BUSY,
+            )
+        ],
+        [RuntimeTaskState(task_id="t1", status=TaskStatus.ASSIGNED)],
+    )
+
+    result = MergedPlanSafetyValidator().validate(
+        plan,
+        store,
+        _map(),
+        [],
+        current_time=0,
+        terminal_dwell_steps=0,
+        movement_energy_rate_per_edge=0,
+        idle_energy_rate_per_step=0.1,
+    )
+
+    assert "energy_execution_infeasible" in {
+        item["code"] for item in result.violations
+    }
+
+
+def test_current_tick_plan_sample_does_not_override_observed_runtime_origin() -> None:
+    plan = SchedulePlan(
+        plan_id="consumed-current-tick",
+        strategy_name="test",
+        assignments=[
+            _assignment("t1", "r1", [(0, 7, 7), (1, 0, 0)])
+        ],
+    )
+
+    result = MergedPlanSafetyValidator().validate(
+        plan,
+        _store([("r1", 0, 0)], ["t1"]),
+        _map(),
+        [],
+        current_time=0,
+        blocked_cells={(7, 7)},
+        terminal_dwell_steps=0,
+    )
+
+    codes = {item["code"] for item in result.violations}
+    assert "blocked_cell_traversal" not in codes
+    assert "runtime_start_discontinuity" not in codes
+
+
+def test_terminal_egress_cannot_hide_motion_inside_future_time_gap() -> None:
+    egress = TerminalEgressPlan(
+        egress_id="delayed-egress",
+        robot_id="r1",
+        after_task_id="finished-task",
+        planned_start_time=3,
+        planned_end_time=4,
+        path=_path("r1", [(3, 1, 0), (4, 2, 0)]),
+        destination_id="parking-r1",
+        destination_position=Position(x=2, y=0),
+        hold_until=4,
+        expected_movement_edges=1,
+        expected_energy_consumption=0.2,
+    )
+    plan = SchedulePlan(
+        plan_id="delayed-egress-gap",
+        strategy_name="test",
+        assignments=[],
+        robot_schedules=[
+            RobotTaskSequence(robot_id="r1", terminal_egress=egress)
+        ],
+    )
+
+    result = MergedPlanSafetyValidator().validate(
+        plan,
+        _store([("r1", 0, 0)], []),
+        _map(),
+        [],
+        current_time=0,
+        terminal_dwell_steps=0,
+    )
+
+    assert "terminal_egress_runtime_start_discontinuity" in {
+        item["code"] for item in result.violations
+    }
 
 
 def test_replan_scope_policy_has_bounded_expansion_and_configurable_global_fallback() -> None:

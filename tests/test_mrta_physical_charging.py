@@ -7,6 +7,7 @@ from hmars.algorithms.task_allocator import (
     TaskAllocator,
     _ChargingResourceCalendar,
 )
+from hmars.algorithms.charger_selection import rank_reachable_chargers
 from hmars.core.enums import ChargerStatus, RobotStatus
 from hmars.core.models import Charger, Position, Robot, Task, TaskWave, WarehouseMap
 
@@ -253,3 +254,50 @@ def test_omitted_registry_preserves_legacy_interval_without_physical_claim() -> 
     assert plan.metrics["mrta_charging_action_audit"][0][
         "physical_rate_validated"
     ] is False
+
+
+def test_mrta_separates_colocated_cell_capacity_from_charger_identity() -> None:
+    """Two co-located devices are concurrent, but one ID is never doubled."""
+
+    position = Position(x=0, y=0)
+    warehouse_map = _map([position])
+    chargers = [
+        Charger(charger_id="c1", position=position, charging_rate=2),
+        Charger(charger_id="c2", position=position, charging_rate=2),
+    ]
+    calendar = _ChargingResourceCalendar.from_warehouse_map(
+        warehouse_map,
+        chargers,
+    )
+    candidates = rank_reachable_chargers(
+        position,
+        chargers,
+        warehouse_map,
+    )
+
+    first = calendar.reserve_physical_earliest(
+        origin=position,
+        candidates=candidates,
+        earliest_departure=0,
+        battery_before=20,
+        target_battery=40,
+    )
+    second = calendar.reserve_physical_earliest(
+        origin=position,
+        candidates=candidates,
+        earliest_departure=0,
+        battery_before=20,
+        target_battery=40,
+    )
+
+    assert first is not None and second is not None
+    assert (first[0].charger.charger_id, first[1], first[2]) == (
+        "c1",
+        0,
+        10,
+    )
+    assert (second[0].charger.charger_id, second[1], second[2]) == (
+        "c2",
+        0,
+        10,
+    )

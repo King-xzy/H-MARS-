@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
+from collections import Counter
 from copy import deepcopy
 
 from hmars.core.enums import ChargerStatus, RobotStatus, TaskStatus
 from hmars.core.models import Conflict, SchedulePlan, WarehouseState
-from hmars.core.resource_capacity import capacity_for
+from hmars.core.resource_capacity import physical_charger_capacity_for
 from hmars.simulation.schemas import RuntimeRobotState, RuntimeTaskState, SimulationFrame
 
 
@@ -16,24 +18,42 @@ class RuntimeStateBuilder:
     def build_robot_states(self, state: WarehouseState, plan: SchedulePlan) -> list[RuntimeRobotState]:
         """Build robot states without marking future assignments active at t=0."""
 
-        return [
-            RuntimeRobotState(
-                robot_id=robot.robot_id,
-                position=deepcopy(robot.position),
-                battery=robot.battery,
-                status=(
-                    RobotStatus.IDLE
-                    if RobotStatus(robot.status) == RobotStatus.BUSY
-                    else robot.status
+        robot_states: list[RuntimeRobotState] = []
+        for robot in state.robots:
+            battery, validation = _normalized_initial_battery(robot.battery)
+            valid_battery = bool(validation["valid"])
+            metadata = {
+                **deepcopy(robot.metadata),
+                "initial_position": robot.position.model_dump(mode="json"),
+                "initial_battery_validation": validation,
+            }
+            if not valid_battery:
+                metadata["initial_battery_state_invalid"] = True
+            robot_states.append(
+                RuntimeRobotState(
+                    robot_id=robot.robot_id,
+                    position=deepcopy(robot.position),
+                    battery=battery,
+                    status=(
+                        RobotStatus.FAULT
+                        if not valid_battery
+                        else (
+                            RobotStatus.IDLE
+                            if RobotStatus(robot.status) == RobotStatus.BUSY
+                            else robot.status
+                        )
+                    ),
+                    current_task_id=None,
+                    blocked=not valid_battery,
+                fault_reason=(
+                    "invalid_initial_battery_state"
+                    if not valid_battery
+                    else None
                 ),
-                current_task_id=None,
-                metadata={
-                    **deepcopy(robot.metadata),
-                    "initial_position": robot.position.model_dump(mode="json"),
-                },
+                metadata=metadata,
             )
-            for robot in state.robots
-        ]
+            )
+        return robot_states
 
     def build_task_states(self, plan: SchedulePlan, state: WarehouseState | None = None) -> list[RuntimeTaskState]:
         """Build states for every planned task, including unassigned records."""
@@ -125,6 +145,20 @@ class RuntimeStateStore:
     ):
         """Create store."""
 
+        for robot in robot_states:
+            _fail_closed_invalid_runtime_battery(robot)
+        duplicate_robot_ids = sorted(
+            robot_id
+            for robot_id, count in Counter(
+                robot.robot_id for robot in robot_states
+            ).items()
+            if count > 1
+        )
+        if duplicate_robot_ids:
+            raise ValueError(
+                "duplicate_runtime_robot_id:"
+                + ",".join(duplicate_robot_ids)
+            )
         self.robots = {robot.robot_id: robot for robot in robot_states}
         self.tasks = {task.task_id: task for task in task_states}
         self.current_time = 0
@@ -132,6 +166,7 @@ class RuntimeStateStore:
         self.reservations: dict[str, object] = {}
         self.blocked_cells: set[tuple[int, int]] = set()
         self.charger_state: dict[str, dict[str, object]] = {}
+        self.charger_registry_errors: dict[str, list[str]] = {}
         self.charging_episodes: list[dict[str, object]] = []
         if warehouse_state is not None:
             self.configure_chargers(warehouse_state)
@@ -140,30 +175,74 @@ class RuntimeStateStore:
         """Register physical charging resources and their capacities."""
 
         self.charger_state = {}
+        self.charger_registry_errors = {}
+        charger_id_counts = Counter(
+            str(charger.charger_id) for charger in state.chargers
+        )
+        registered_zones = {
+            (int(position.x), int(position.y))
+            for position in state.warehouse_map.charging_zones
+        }
         for charger in state.chargers:
+            charger_id = str(charger.charger_id)
+            if charger_id_counts[charger_id] != 1:
+                self.charger_registry_errors.setdefault(
+                    charger_id,
+                    [],
+                ).append("charging_resource_duplicate_id")
+                continue
             location = (int(charger.position.x), int(charger.position.y))
-            self.charger_state[charger.charger_id] = {
-                "charger_id": charger.charger_id,
+            registered_on_map = location in registered_zones
+            if not registered_on_map:
+                self.charger_registry_errors.setdefault(
+                    charger_id,
+                    [],
+                ).append("charging_resource_not_registered_on_map")
+            self.charger_state[charger_id] = {
+                "charger_id": charger_id,
                 "position": location,
-                "capacity": capacity_for(
+                "registered_on_warehouse_map": registered_on_map,
+                "status": str(charger.status),
+                "charging_rate": float(charger.charging_rate),
+                "capacity": physical_charger_capacity_for(
                     state.warehouse_map.metadata,
-                    "charger",
                     location,
                     1,
                 ),
                 "occupants": set(
                     [charger.occupied_by] if charger.occupied_by else []
                 ),
-                "external_occupied": ChargerStatus(charger.status) == ChargerStatus.OCCUPIED,
+                "external_occupied": (
+                    ChargerStatus(charger.status)
+                    == ChargerStatus.OCCUPIED
+                ),
+                "permanently_unavailable": (
+                    ChargerStatus(charger.status) == ChargerStatus.FAULT
+                ),
                 "blocked_until": None,
             }
+
+    def registered_charging_resources_at(
+        self,
+        position: tuple[int, int],
+    ) -> list[dict[str, object]]:
+        """Return every physical charger registered at one location."""
+
+        return [
+            resource
+            for resource in self.charger_state.values()
+            if tuple(resource.get("position", ())) == tuple(position)
+        ]
 
     def charging_resources_at(self, position: tuple[int, int], time_step: int) -> list[dict[str, object]]:
         """Return registered chargers at a position that are not externally blocked."""
 
         result = []
-        for resource in self.charger_state.values():
-            if tuple(resource.get("position", ())) != tuple(position):
+        for resource in self.registered_charging_resources_at(position):
+            if (
+                not bool(resource.get("registered_on_warehouse_map"))
+                or bool(resource.get("permanently_unavailable"))
+            ):
                 continue
             blocked_until = resource.get("blocked_until")
             externally_blocked = bool(resource.get("external_occupied"))
@@ -179,7 +258,12 @@ class RuntimeStateStore:
         """Occupy one charger slot if capacity remains."""
 
         resource = self.charger_state.get(charger_id)
-        if resource is None or bool(resource.get("external_occupied")):
+        if (
+            resource is None
+            or not bool(resource.get("registered_on_warehouse_map"))
+            or bool(resource.get("external_occupied"))
+            or bool(resource.get("permanently_unavailable"))
+        ):
             return False
         occupants = resource.setdefault("occupants", set())
         if not isinstance(occupants, set):
@@ -432,3 +516,39 @@ class RuntimeStateStore:
                 ],
             },
         )
+
+
+def _normalized_initial_battery(value: object) -> tuple[float, dict[str, object]]:
+    """Return a runtime-safe value plus lossless validation evidence."""
+
+    try:
+        battery = float(value)
+    except (TypeError, ValueError):
+        battery = float("nan")
+    valid = math.isfinite(battery) and 0.0 <= battery <= 100.0
+    normalized = battery if math.isfinite(battery) else -1.0
+    return normalized, {
+        "valid": valid,
+        "error_code": None if valid else "robot_battery_state_invalid",
+        "observed_battery": battery if math.isfinite(battery) else None,
+        "observed_battery_repr": repr(battery),
+        "runtime_battery": normalized,
+        "minimum_battery": 0.0,
+        "maximum_battery": 100.0,
+    }
+
+
+def _fail_closed_invalid_runtime_battery(robot: RuntimeRobotState) -> None:
+    """Block an invalid runtime robot without tightening legacy schemas."""
+
+    battery, validation = _normalized_initial_battery(robot.battery)
+    if bool(validation["valid"]):
+        return
+    robot.battery = battery
+    robot.status = RobotStatus.FAULT
+    robot.blocked = True
+    robot.fault_reason = robot.fault_reason or "invalid_initial_battery_state"
+    metadata = robot.metadata if isinstance(robot.metadata, dict) else {}
+    metadata["initial_battery_state_invalid"] = True
+    metadata.setdefault("initial_battery_validation", validation)
+    robot.metadata = metadata

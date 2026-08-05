@@ -7,6 +7,8 @@ from typing import Any
 
 from hmars.core.enums import RobotStatus, TaskStatus
 from hmars.core.models import ReplanResult, SchedulePlan
+from hmars.core.run_evidence import plan_version_for
+from hmars.simulation.charging_identity import charging_action_id
 from hmars.simulation.schemas import RuntimeRobotState, RuntimeTaskState, SimulationFrame
 
 
@@ -173,7 +175,19 @@ class SimulationMetricsCalculator:
             "robots_below_critical_threshold": energy_metrics["robots_below_critical_threshold"],
             "energy_failure_count": energy_metrics["energy_failure_count"],
             "charging_action_count": energy_metrics["charging_action_count"],
+            "planned_charging_request_count": energy_metrics[
+                "effective_charging_request_count"
+            ],
+            "executed_charging_request_count": energy_metrics[
+                "executed_charging_action_count"
+            ],
+            "cancelled_charging_request_count": energy_metrics[
+                "cancelled_charging_request_count"
+            ],
             "unserved_charging_request_count": energy_metrics["unserved_charging_request_count"],
+            "charging_request_conservation_ok": energy_metrics[
+                "charging_request_conservation_ok"
+            ],
             "task_metrics": task_metrics,
             "deadline_metrics": deadline_metrics,
             "energy_metrics": energy_metrics,
@@ -320,6 +334,10 @@ class SimulationMetricsCalculator:
             robot.robot_id
             for robot in all_states
             if str(robot.fault_reason or "").startswith("battery_depleted")
+            or (
+                isinstance(robot.metadata, dict)
+                and robot.metadata.get("initial_battery_state_invalid") is True
+            )
         }
         charging_actions = max(
             _count_charging_episodes(frames),
@@ -328,48 +346,31 @@ class SimulationMetricsCalculator:
                 for robot in (frames[-1].robot_states if frames else [])
             ),
         )
-        failed_charging_replans = sum(
-            1
-            for result in replan_results
-            if not result.success and _is_charging_related_replan(result)
+        lifecycle = _charging_request_lifecycle(
+            frames,
+            initial_plan,
+            replan_results,
         )
-        planned_charging_actions = sum(
-            len(schedule.charging_actions)
-            for schedule in initial_plan.robot_schedules
-        )
-        outcomes = {
-            action_id: outcome
-            for robot in (frames[-1].robot_states if frames else [])
-            for action_id, outcome in (
-                robot.metadata.get("charging_action_outcomes", {}).items()
-                if isinstance(robot.metadata, dict)
-                and isinstance(robot.metadata.get("charging_action_outcomes"), dict)
-                else []
-            )
-        }
-        executed_action_count = sum(
-            isinstance(outcome, dict)
-            and outcome.get("status")
-            in {"executed", "executed_with_energy_shortfall"}
-            for outcome in outcomes.values()
-        )
+        outcomes = lifecycle["known_outcomes"]
+        executed_action_count = int(lifecycle["executed_request_count"])
         charging_energy_shortfalls = [
             outcome
             for outcome in outcomes.values()
             if isinstance(outcome, dict)
             and outcome.get("status") == "executed_with_energy_shortfall"
         ]
-        unserved_planned_actions = max(
-            0,
-            planned_charging_actions - executed_action_count,
-        )
-        unserved_charging = failed_charging_replans + unserved_planned_actions
+        planned_charging_actions = int(lifecycle["effective_request_count"])
+        unserved_charging = int(lifecycle["unserved_request_count"])
         return {
             "minimum_battery": minimum_battery,
             "robots_below_warning_threshold": len(warning_robots),
             "robots_below_critical_threshold": len(critical_robots),
             "energy_failure_count": len(failed_robots),
             "charging_action_count": charging_actions,
+            # Backwards-compatible action fields now use the complete adopted
+            # runtime lifecycle rather than only the initial plan.  This keeps
+            # replan-inserted actions in the denominator and prevents a
+            # replaced future action from being reported as unserved.
             "planned_charging_action_count": planned_charging_actions,
             "executed_charging_action_count": executed_action_count,
             "charging_energy_shortfall_count": len(charging_energy_shortfalls),
@@ -381,6 +382,36 @@ class SimulationMetricsCalculator:
                 6,
             ),
             "unserved_charging_request_count": unserved_charging,
+            "charging_request_lifecycle_version": "1.0",
+            "initial_planned_charging_request_count": lifecycle[
+                "initial_request_count"
+            ],
+            "adopted_replan_charging_request_count": lifecycle[
+                "adopted_replan_request_count"
+            ],
+            "effective_charging_request_count": planned_charging_actions,
+            "cancelled_charging_request_count": lifecycle[
+                "cancelled_request_count"
+            ],
+            "failed_charging_replan_count": lifecycle[
+                "failed_charging_replan_count"
+            ],
+            "failed_explicit_charging_request_count": lifecycle[
+                "failed_explicit_request_count"
+            ],
+            "orphan_charging_outcome_count": lifecycle[
+                "orphan_outcome_count"
+            ],
+            "duplicate_charging_action_declaration_count": lifecycle[
+                "duplicate_plan_declaration_count"
+            ],
+            "charging_request_conservation_ok": lifecycle[
+                "conservation_ok"
+            ],
+            "charging_request_conservation_delta": lifecycle[
+                "conservation_delta"
+            ],
+            "charging_request_lifecycle": lifecycle["records"],
             "warning_threshold": self.battery_warning_threshold,
             "critical_threshold": self.battery_critical_threshold,
         }
@@ -398,16 +429,335 @@ def _count_charging_episodes(frames: list[SimulationFrame]) -> int:
     return episodes
 
 
-def _is_charging_related_replan(result: ReplanResult) -> bool:
-    text = " ".join(
-        str(value or "")
-        for value in (
-            result.reason,
-            result.skipped_reason,
-            result.explanation,
+def _charging_request_lifecycle(
+    frames: list[SimulationFrame],
+    initial_plan: SchedulePlan,
+    replan_results: list[ReplanResult],
+) -> dict[str, Any]:
+    """Reconcile charging requests across actually adopted plan versions.
+
+    The execution engine intentionally identifies a physical charging action
+    independently of ``plan_id``.  Metrics must use the same identity: an
+    unchanged action retained by a runtime plan is one request, a newly added
+    action is adopted into the denominator, and a future action removed by an
+    applied replacement is cancelled rather than falsely reported unserved.
+    """
+
+    observations = _collect_charging_outcomes(frames)
+    start_time = min((int(frame.time_step) for frame in frames), default=0)
+    timeline: list[tuple[SchedulePlan, int, str, str | None]] = [
+        (
+            initial_plan,
+            start_time,
+            "initial_plan",
+            None,
         )
-    ).lower()
-    return any(token in text for token in ("charg", "battery", "energy"))
+    ]
+    previous_time = start_time
+    for result in replan_results:
+        if not _is_applied_replan(result) or result.new_plan is None:
+            continue
+        metadata = result.metadata if isinstance(result.metadata, dict) else {}
+        applied_time = _as_int(metadata.get("time_step"))
+        if applied_time is None:
+            applied_time = previous_time
+        previous_time = max(previous_time, applied_time)
+        timeline.append(
+            (
+                result.new_plan,
+                applied_time,
+                "applied_replan",
+                result.replan_id,
+            )
+        )
+
+    records: dict[str, dict[str, Any]] = {}
+    previous_action_ids: set[str] = set()
+    initial_action_ids: set[str] = set()
+    final_action_ids: set[str] = set()
+    duplicate_declarations = 0
+    for version_index, (plan, applied_time, source, replan_id) in enumerate(
+        timeline
+    ):
+        plan_actions, duplicate_count = _plan_charging_actions(plan)
+        duplicate_declarations += duplicate_count
+        action_ids = set(plan_actions)
+        if version_index == 0:
+            initial_action_ids = set(action_ids)
+        else:
+            for action_id in sorted(previous_action_ids - action_ids):
+                records[action_id]["removal_events"].append(
+                    {
+                        "time_step": int(applied_time),
+                        "replacement_plan_id": plan.plan_id,
+                        "replacement_plan_version": _plan_version(plan),
+                        "replan_id": replan_id,
+                    }
+                )
+
+        for action_id, (robot_id, action) in plan_actions.items():
+            binding = {
+                "plan_id": plan.plan_id,
+                "plan_version": _plan_version(plan),
+                "applied_time_step": int(applied_time),
+                "source": source,
+                "replan_id": replan_id,
+            }
+            if action_id not in records:
+                position = action.charging_position
+                records[action_id] = {
+                    "action_id": action_id,
+                    "request_version": _plan_version(plan),
+                    "robot_id": robot_id,
+                    "charger_id": action.charger_id,
+                    "anchor_task_id": action.anchor_task_id,
+                    "planned_start_time": int(action.planned_start_time),
+                    "planned_end_time": int(action.planned_end_time),
+                    "charging_position": (
+                        position.model_dump(mode="json")
+                        if position is not None
+                        else None
+                    ),
+                    "introduced_plan_id": plan.plan_id,
+                    "introduced_plan_version": _plan_version(plan),
+                    "introduced_time_step": int(applied_time),
+                    "introduced_source": source,
+                    "plan_bindings": [binding],
+                    "removal_events": [],
+                }
+            elif not any(
+                item["plan_id"] == plan.plan_id
+                and item["applied_time_step"] == int(applied_time)
+                for item in records[action_id]["plan_bindings"]
+            ):
+                records[action_id]["plan_bindings"].append(binding)
+        previous_action_ids = action_ids
+        final_action_ids = action_ids
+
+    known_outcomes: dict[str, dict[str, Any]] = {}
+    executed = 0
+    cancelled = 0
+    unserved = 0
+    for action_id, record in records.items():
+        observation = observations.get(action_id, {})
+        outcome = observation.get("terminal_outcome") or observation.get(
+            "latest_outcome"
+        )
+        if isinstance(outcome, dict):
+            known_outcomes[action_id] = outcome
+        outcome_status = (
+            str(outcome.get("status"))
+            if isinstance(outcome, dict) and outcome.get("status") is not None
+            else None
+        )
+        first_terminal_time = observation.get("first_terminal_time")
+        target_reached_time = observation.get("target_reached_time")
+        completed_by_time = _minimum_optional_int(
+            first_terminal_time
+            if outcome_status
+            in {"executed", "executed_with_energy_shortfall"}
+            else None,
+            target_reached_time,
+        )
+        last_removal = (
+            record["removal_events"][-1]
+            if record["removal_events"] and action_id not in final_action_ids
+            else None
+        )
+        legitimately_replaced = bool(
+            last_removal
+            and int(last_removal["time_step"])
+            < int(record["planned_end_time"])
+            and (
+                completed_by_time is None
+                or int(completed_by_time) > int(last_removal["time_step"])
+            )
+            and (
+                first_terminal_time is None
+                or int(first_terminal_time) > int(last_removal["time_step"])
+            )
+        )
+
+        if legitimately_replaced:
+            lifecycle_status = "cancelled"
+            lifecycle_reason = "replaced_by_applied_runtime_plan"
+            cancelled += 1
+            record["cancelled_at_time_step"] = int(last_removal["time_step"])
+            record["cancelled_by_plan_id"] = last_removal[
+                "replacement_plan_id"
+            ]
+            record["cancelled_by_plan_version"] = last_removal[
+                "replacement_plan_version"
+            ]
+        elif outcome_status in {
+            "executed",
+            "executed_with_energy_shortfall",
+        } or target_reached_time is not None:
+            lifecycle_status = "executed"
+            lifecycle_reason = (
+                outcome.get("reason") if isinstance(outcome, dict) else None
+            )
+            executed += 1
+        else:
+            lifecycle_status = "unserved"
+            lifecycle_reason = (
+                outcome.get("reason")
+                if isinstance(outcome, dict) and outcome.get("reason")
+                else "no_terminal_execution_outcome"
+            )
+            unserved += 1
+
+        record.update(
+            {
+                "lifecycle_status": lifecycle_status,
+                "lifecycle_reason": lifecycle_reason,
+                "execution_outcome_status": outcome_status,
+                "first_terminal_time_step": first_terminal_time,
+                "target_reached_time_step": target_reached_time,
+                "last_observed_time_step": observation.get(
+                    "last_observed_time"
+                ),
+            }
+        )
+
+    effective = len(records)
+    classified = executed + cancelled + unserved
+    explicit_failed_request_ids: set[str] = set()
+    failed_charging_replans = 0
+    for result in replan_results:
+        if result.success:
+            continue
+        request_ids = _explicit_charging_request_ids(result)
+        if request_ids:
+            failed_charging_replans += 1
+            explicit_failed_request_ids.update(request_ids)
+
+    return {
+        "initial_request_count": len(initial_action_ids),
+        "adopted_replan_request_count": sum(
+            record["introduced_source"] == "applied_replan"
+            for record in records.values()
+        ),
+        "effective_request_count": effective,
+        "executed_request_count": executed,
+        "cancelled_request_count": cancelled,
+        "unserved_request_count": unserved,
+        "failed_charging_replan_count": failed_charging_replans,
+        "failed_explicit_request_count": len(explicit_failed_request_ids),
+        "orphan_outcome_count": len(set(observations) - set(records)),
+        "duplicate_plan_declaration_count": duplicate_declarations,
+        "conservation_ok": classified == effective and executed <= effective,
+        "conservation_delta": effective - classified,
+        "known_outcomes": known_outcomes,
+        "records": sorted(records.values(), key=lambda item: item["action_id"]),
+    }
+
+
+def _plan_charging_actions(
+    plan: SchedulePlan,
+) -> tuple[dict[str, tuple[str, Any]], int]:
+    """Return unique physical actions declared by one plan version."""
+
+    actions: dict[str, tuple[str, Any]] = {}
+    declarations = 0
+    for schedule in plan.robot_schedules:
+        for action in schedule.charging_actions:
+            declarations += 1
+            action_id = charging_action_id(schedule.robot_id, action)
+            actions.setdefault(action_id, (schedule.robot_id, action))
+    return actions, max(0, declarations - len(actions))
+
+
+def _collect_charging_outcomes(
+    frames: list[SimulationFrame],
+) -> dict[str, dict[str, Any]]:
+    """Collect the latest and first terminal evidence for every action."""
+
+    observations: dict[str, dict[str, Any]] = {}
+    terminal_statuses = {
+        "executed",
+        "executed_with_energy_shortfall",
+        "unserved",
+    }
+    for frame in sorted(frames, key=lambda item: int(item.time_step)):
+        for robot in frame.robot_states:
+            outcomes = (
+                robot.metadata.get("charging_action_outcomes", {})
+                if isinstance(robot.metadata, dict)
+                else {}
+            )
+            if not isinstance(outcomes, dict):
+                continue
+            for raw_action_id, raw_outcome in outcomes.items():
+                if not isinstance(raw_outcome, dict):
+                    continue
+                action_id = str(raw_action_id)
+                outcome = dict(raw_outcome)
+                observed = observations.setdefault(action_id, {})
+                observed["latest_outcome"] = outcome
+                observed["last_observed_time"] = int(frame.time_step)
+                status = str(outcome.get("status") or "")
+                if status in terminal_statuses:
+                    observed.setdefault("first_terminal_time", int(frame.time_step))
+                    observed["terminal_outcome"] = outcome
+                target_reached_time = _as_int(outcome.get("target_reached_time"))
+                if target_reached_time is not None:
+                    current = observed.get("target_reached_time")
+                    observed["target_reached_time"] = (
+                        target_reached_time
+                        if current is None
+                        else min(int(current), target_reached_time)
+                    )
+    return observations
+
+
+def _explicit_charging_request_ids(result: ReplanResult) -> set[str]:
+    """Read explicit request identities without inferring them from prose."""
+
+    metadata = result.metadata if isinstance(result.metadata, dict) else {}
+    values: list[Any] = []
+    for key in (
+        "charging_request_id",
+        "charging_action_id",
+        "charging_request_ids",
+        "charging_action_ids",
+    ):
+        if key in metadata:
+            values.append(metadata[key])
+    request = metadata.get("charging_request")
+    if isinstance(request, dict):
+        values.extend(
+            request.get(key)
+            for key in ("request_id", "action_id")
+            if request.get(key) is not None
+        )
+
+    identities: set[str] = set()
+    pending = list(values)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, (list, tuple, set)):
+            pending.extend(value)
+        elif isinstance(value, dict):
+            pending.extend(
+                value.get(key)
+                for key in ("request_id", "action_id")
+                if value.get(key) is not None
+            )
+        elif value is not None and str(value).strip():
+            identities.add(str(value).strip())
+    return identities
+
+
+def _plan_version(plan: SchedulePlan) -> str | None:
+    metrics = plan.metrics if isinstance(plan.metrics, dict) else {}
+    explicit = metrics.get("plan_version") or metrics.get("plan_version_hash")
+    return str(explicit) if explicit is not None else plan_version_for(plan.plan_id)
+
+
+def _minimum_optional_int(*values: Any) -> int | None:
+    normalized = [value for value in (_as_int(item) for item in values) if value is not None]
+    return min(normalized) if normalized else None
 
 
 def _is_applied_replan(result: ReplanResult) -> bool:

@@ -77,7 +77,10 @@ class EventHandler:
                 metadata["charger_id"] = event.target_id
                 duration = event.payload.get("duration")
                 until_time = (
-                    event.trigger_time + max(1, int(duration))
+                    # Events are injected after the execution step carrying
+                    # ``trigger_time``.  Cover the next N executable ticks and
+                    # retain the store's end-exclusive release convention.
+                    event.trigger_time + max(1, int(duration)) + 1
                     if duration is not None
                     else None
                 )
@@ -172,7 +175,10 @@ class EventHandler:
             if not assignment.path:
                 continue
             if any(
-                step.t >= current_time and (step.position.x, step.position.y) in blocked
+                # The event is injected after ``current_time`` has already
+                # executed.  Only strictly future samples can be affected.
+                step.t > current_time
+                and (step.position.x, step.position.y) in blocked
                 for step in assignment.path.path
             ):
                 affected.append((assignment.robot_id, assignment.task_id))
