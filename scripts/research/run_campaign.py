@@ -91,7 +91,7 @@ from scripts.research.dataset_factory import (
 )
 
 
-CAMPAIGN_SCHEMA_VERSION = "2.3"
+CAMPAIGN_SCHEMA_VERSION = "2.4"
 ENERGY_EVIDENCE_SCHEMA_VERSION = "physical_energy_evidence_v1"
 REPLANNING_BASELINE_STORAGE_CONTRACT = "campaign_cas_v1"
 REPLANNING_BASELINE_PACKAGE_SCHEMA = "replanning_baseline_package_v1"
@@ -4272,8 +4272,79 @@ def build_result_summary(
         "data_origin": SYNTHETIC_DATA_ORIGIN,
         "physical_measurement": False,
     }
-    summary["valid_completed_case"] = not integrity_failures
-    summary["treatment_integrity_valid"] = not integrity_failures
+    evidence_valid = not integrity_failures
+    execution_feasibility_inputs = {
+        "completion_rate": _number_or_none(completion_rate),
+        "failed_tasks": _integer_or_none(failed),
+        "energy_failure_count": _integer_or_none(
+            execution_energy_fields["execution_energy_failure_count"]
+        ),
+        "runtime_collision_events": _integer_or_none(
+            execution_conflict_fields[
+                "execution_runtime_collision_events"
+            ]
+        ),
+        "edge_swap_events": _integer_or_none(
+            execution_conflict_fields["execution_edge_swap_events"]
+        ),
+        "runtime_narrow_aisle_capacity_events": _integer_or_none(
+            execution_conflict_fields[
+                "execution_runtime_narrow_aisle_capacity_events"
+            ]
+        ),
+    }
+    execution_feasibility_reasons: list[str] = []
+    for field, value in execution_feasibility_inputs.items():
+        if value is None:
+            execution_feasibility_reasons.append(f"missing:{field}")
+    if execution_feasibility_inputs["completion_rate"] is not None and (
+        float(execution_feasibility_inputs["completion_rate"]) < 1.0 - 1e-12
+    ):
+        execution_feasibility_reasons.append("incomplete_task_execution")
+    for field in (
+        "failed_tasks",
+        "energy_failure_count",
+        "runtime_collision_events",
+        "edge_swap_events",
+        "runtime_narrow_aisle_capacity_events",
+    ):
+        value = execution_feasibility_inputs[field]
+        if value is not None and int(value) > 0:
+            execution_feasibility_reasons.append(f"nonzero:{field}")
+
+    # ``valid_completed_case`` historically means that the persisted evidence
+    # and treatment contract are complete.  It never meant that the resulting
+    # plan was hard-feasible.  Preserve that compatibility field while making
+    # the three distinct research predicates explicit for all new campaigns.
+    execution_valid = bool(
+        evidence_valid and not execution_feasibility_reasons
+    )
+    summary["evidence_valid"] = evidence_valid
+    summary["planning_hard_feasible"] = hard_feasible
+    summary["execution_valid"] = execution_valid
+    summary["solution_feasible"] = bool(
+        evidence_valid and hard_feasible and execution_valid
+    )
+    summary["execution_feasibility_inputs"] = execution_feasibility_inputs
+    summary["execution_feasibility_reasons"] = sorted(
+        set(execution_feasibility_reasons)
+    )
+    summary["feasibility_contract"] = {
+        "evidence_valid": (
+            "artifact hashes, required metrics, and treatment identity pass"
+        ),
+        "planning_hard_feasible": (
+            "authoritative pre-simulation hard constraints pass"
+        ),
+        "execution_valid": (
+            "complete execution with zero hard runtime safety failures"
+        ),
+        "solution_feasible": (
+            "all three predicates are true"
+        ),
+    }
+    summary["valid_completed_case"] = evidence_valid
+    summary["treatment_integrity_valid"] = evidence_valid
     summary["integrity_failures"] = sorted(set(integrity_failures))
     return sanitize_for_persistence(summary)
 

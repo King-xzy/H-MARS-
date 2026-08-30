@@ -21,6 +21,30 @@ from hmars.orchestration.optimization_loop import OptimizationLoop
 from hmars.orchestration.agent_contribution import build_agent_contribution_report, save_agent_contribution_report
 
 
+_UNKNOWN_PROVENANCE = "unknown"
+_IMMUTABLE_PROPOSAL_PROVENANCE_FIELDS = (
+    "debate_provenance",
+    "execution_provenance",
+    "proposal_origin",
+    "authorship",
+    "llm_authored",
+    "source_agent_llm_source",
+    "triggered_by_agent_evidence",
+    "source_opinion_hash",
+    "source_opinion_hash_schema_version",
+    "source_candidate_evaluation_hash",
+    "causal_claim_scope",
+)
+
+
+def _known_provenance(value: Any, *, boolean: bool = False) -> Any:
+    """Return explicit provenance or the fail-closed ``unknown`` marker."""
+
+    if boolean:
+        return value if isinstance(value, bool) else _UNKNOWN_PROVENANCE
+    return value if value not in (None, "") else _UNKNOWN_PROVENANCE
+
+
 class OptimizationCoordinator:
     """Translate multi-agent guidance into bounded, algorithm-validated optimization rounds."""
 
@@ -702,16 +726,39 @@ def _inject_reconciliation_rejections_into_optimization_trace(
                 "individual_quality_gain_proven": False,
                 "causal_claim_scope": "none",
                 "adopted": False,
+                "candidate_action_applied": False,
+                "final_plan_adopted": False,
                 "round_adopted": False,
                 "rejected_reason": item.get("rejected_reason"),
                 "consumed_by": [],
-                "proposed_plan_id": item.get("source_target_plan_id"),
+                "round_proposed_winner_id": None,
+                "proposal_target_plan_id": item.get(
+                    "execution_target_plan_id"
+                )
+                or item.get("source_target_plan_id"),
+                "mutated_candidate_plan_id": None,
+                "proposed_plan_id": item.get("execution_target_plan_id")
+                or item.get("source_target_plan_id"),
+                "proposed_plan_id_semantics": (
+                    "mutated_candidate_or_proposal_target"
+                ),
                 "adopted_plan_id": None,
                 "changed_candidate_ids": [],
                 "causal_status": "rejected_by_target_reconciliation",
                 "proposal_origin": item.get("proposal_origin"),
-                "authorship": item.get("authorship"),
-                "llm_authored": item.get("llm_authored"),
+                "authorship": _known_provenance(item.get("authorship")),
+                "llm_authored": _known_provenance(
+                    item.get("llm_authored"), boolean=True
+                ),
+                "triggered_by_agent_evidence": _known_provenance(
+                    item.get("triggered_by_agent_evidence"), boolean=True
+                ),
+                "source_opinion_hash": _known_provenance(
+                    item.get("source_opinion_hash")
+                ),
+                "source_candidate_evaluation_hash": _known_provenance(
+                    item.get("source_candidate_evaluation_hash")
+                ),
             }
         )
         seen.add(proposal_id)
@@ -842,8 +889,23 @@ def _finalize_compromise_execution(
             outcomes = causal_by_id.get(proposal_id, [])
             accepted = any(item.get("accepted") is True for item in outcomes)
             consumed = any(item.get("consumed") is True for item in outcomes)
+            candidate_action_applied = any(
+                item.get("candidate_action_applied") is True
+                or (
+                    "candidate_action_applied" not in item
+                    and item.get("consumed") is True
+                )
+                for item in outcomes
+            )
             changed = any(item.get("change_observed") is True for item in outcomes)
-            adopted = any(item.get("adopted") is True for item in outcomes)
+            final_plan_adopted = any(
+                item.get("final_plan_adopted") is True
+                or (
+                    "final_plan_adopted" not in item
+                    and item.get("adopted") is True
+                )
+                for item in outcomes
+            )
             reconciliation_rejected = str(
                 proposed.get("binding_status") or ""
             ).startswith("rejected:") or proposed.get(
@@ -854,9 +916,11 @@ def _finalize_compromise_execution(
                     **proposed,
                     "accepted": accepted,
                     "consumed": consumed,
+                    "candidate_action_applied": candidate_action_applied,
                     "changed": changed,
                     "change_observed": changed,
-                    "adopted": adopted,
+                    "adopted": final_plan_adopted,
+                    "final_plan_adopted": final_plan_adopted,
                     "round_outcomes": outcomes,
                     "final_causal_status": (
                         "rejected_target_reconciliation"
@@ -866,7 +930,7 @@ def _finalize_compromise_execution(
                             accepted=accepted,
                             consumed=consumed,
                             changed=changed,
-                            adopted=adopted,
+                            adopted=final_plan_adopted,
                         )
                     ),
                 }
@@ -882,7 +946,11 @@ def _finalize_compromise_execution(
     adopted_rounds = [
         int(item.get("round", item.get("optimization_round", 0)) or 0)
         for item in causal_rows
-        if item.get("adopted") is True
+        if item.get("final_plan_adopted") is True
+        or (
+            "final_plan_adopted" not in item
+            and item.get("adopted") is True
+        )
     ]
     adopted_rounds = sorted(set(adopted_rounds))
     consumed_rounds = sorted(
@@ -996,7 +1064,11 @@ def _finalize_compromise_execution(
                     )
                 ),
                 adopted=any(
-                    row.get("adopted") is True
+                    row.get("final_plan_adopted") is True
+                    or (
+                        "final_plan_adopted" not in row
+                        and row.get("adopted") is True
+                    )
                     for row in native_outcomes_by_id.get(
                         str(item.get("proposal_id") or ""), []
                     )
@@ -1089,6 +1161,16 @@ def _bind_compromise_proposals(
             evidence["proposal_identity_version"] = "coordinator_v2"
             evidence.setdefault("proposal_origin", proposal_origin)
             authorship = raw.get("authorship") or evidence.get("authorship")
+            llm_authored = (
+                raw.get("llm_authored")
+                if raw.get("llm_authored") is not None
+                else evidence.get("llm_authored")
+            )
+            triggered_by_agent_evidence = (
+                raw.get("triggered_by_agent_evidence")
+                if raw.get("triggered_by_agent_evidence") is not None
+                else evidence.get("triggered_by_agent_evidence")
+            )
             registry.append(
                 {
                     "proposal_id": proposal_id,
@@ -1108,29 +1190,33 @@ def _bind_compromise_proposals(
                     "upstream_proposal_id": raw.get("upstream_proposal_id")
                     or evidence.get("upstream_proposal_id"),
                     "proposal_origin": proposal_origin,
-                    "authorship": authorship,
-                    "llm_authored": evidence.get("llm_authored"),
+                    "authorship": _known_provenance(authorship),
+                    "llm_authored": _known_provenance(
+                        llm_authored, boolean=True
+                    ),
                     "source_agent_llm_source": evidence.get(
                         "source_agent_llm_source"
                     ),
-                    "triggered_by_agent_evidence": evidence.get(
-                        "triggered_by_agent_evidence"
+                    "triggered_by_agent_evidence": _known_provenance(
+                        triggered_by_agent_evidence, boolean=True
                     ),
                     "causal_claim_scope": evidence.get(
                         "causal_claim_scope"
                     ),
-                    "source_opinion_hash": evidence.get(
-                        "source_opinion_hash"
+                    "source_opinion_hash": _known_provenance(
+                        evidence.get("source_opinion_hash")
                     ),
-                    "source_candidate_evaluation_hash": evidence.get(
-                        "source_candidate_evaluation_hash"
+                    "source_candidate_evaluation_hash": _known_provenance(
+                        evidence.get("source_candidate_evaluation_hash")
                     ),
                     "proposed": True,
                     "accepted": False,
                     "consumed": False,
+                    "candidate_action_applied": False,
                     "changed": False,
                     "change_observed": False,
                     "adopted": False,
+                    "final_plan_adopted": False,
                     "final_causal_status": "proposed_not_evaluated",
                 }
             )
@@ -1453,14 +1539,34 @@ def _reconcile_compromise_execution_targets(
                         "proposal_origin": evidence.get(
                             "proposal_origin", "native_round2"
                         ),
-                        "authorship": evidence.get("authorship"),
-                        "llm_authored": evidence.get("llm_authored"),
+                        "authorship": _known_provenance(
+                            evidence.get("authorship")
+                        ),
+                        "llm_authored": _known_provenance(
+                            evidence.get("llm_authored"), boolean=True
+                        ),
+                        "triggered_by_agent_evidence": _known_provenance(
+                            evidence.get("triggered_by_agent_evidence"),
+                            boolean=True,
+                        ),
+                        "source_opinion_hash": _known_provenance(
+                            evidence.get("source_opinion_hash")
+                        ),
+                        "source_candidate_evaluation_hash": (
+                            _known_provenance(
+                                evidence.get(
+                                    "source_candidate_evaluation_hash"
+                                )
+                            )
+                        ),
                         "proposed": True,
                         "accepted": False,
                         "consumed": False,
+                        "candidate_action_applied": False,
                         "changed": False,
                         "change_observed": False,
                         "adopted": False,
+                        "final_plan_adopted": False,
                         "rejected_reason": rejection_reason,
                         "final_causal_status": (
                             "rejected_target_reconciliation"
@@ -1585,14 +1691,30 @@ def _reject_all_unbound_compromise_proposals(
                     "proposal_origin": evidence.get(
                         "proposal_origin", "native_round2"
                     ),
-                    "authorship": evidence.get("authorship"),
-                    "llm_authored": evidence.get("llm_authored"),
+                    "authorship": _known_provenance(
+                        evidence.get("authorship")
+                    ),
+                    "llm_authored": _known_provenance(
+                        evidence.get("llm_authored"), boolean=True
+                    ),
+                    "triggered_by_agent_evidence": _known_provenance(
+                        evidence.get("triggered_by_agent_evidence"),
+                        boolean=True,
+                    ),
+                    "source_opinion_hash": _known_provenance(
+                        evidence.get("source_opinion_hash")
+                    ),
+                    "source_candidate_evaluation_hash": _known_provenance(
+                        evidence.get("source_candidate_evaluation_hash")
+                    ),
                     "proposed": True,
                     "accepted": False,
                     "consumed": False,
+                    "candidate_action_applied": False,
                     "changed": False,
                     "change_observed": False,
                     "adopted": False,
+                    "final_plan_adopted": False,
                     "rejected_reason": reason,
                     "final_causal_status": "rejected_target_reconciliation",
                 }
@@ -1757,6 +1879,9 @@ def _rebuild_insert_charge_for_candidate(
         "selected_plan_id": execution_target_plan_id,
         "energy_action_candidate": deepcopy(action_candidate),
     }
+    _restore_immutable_proposal_provenance(
+        rebuilt["evidence"], original_evidence
+    )
     return rebuilt, None
 
 
@@ -1781,18 +1906,20 @@ def _reground_parameter_evidence(
     }
     # Candidate-specific metrics may be refreshed, but immutable authorship
     # and execution provenance must remain attached to the proposal.
-    for key in (
-        "debate_provenance",
-        "execution_provenance",
-        "proposal_origin",
-        "authorship",
-        "llm_authored",
-        "source_agent_llm_source",
-        "causal_claim_scope",
-    ):
-        if key in original_evidence:
-            rebuilt["evidence"][key] = deepcopy(original_evidence[key])
+    _restore_immutable_proposal_provenance(
+        rebuilt["evidence"], original_evidence
+    )
     return rebuilt
+
+
+def _restore_immutable_proposal_provenance(
+    destination: dict[str, Any], source: dict[str, Any]
+) -> None:
+    """Prevent candidate re-grounding from overwriting proposal authorship."""
+
+    for key in _IMMUTABLE_PROPOSAL_PROVENANCE_FIELDS:
+        if key in source:
+            destination[key] = deepcopy(source[key])
 
 
 def _validate_action_target_references(
@@ -2079,10 +2206,25 @@ def _finalize_judge_execution_guidance_audit(
         outcomes = by_id.get(proposal_id, [])
         accepted = any(row.get("accepted") is True for row in outcomes)
         consumed = any(row.get("consumed") is True for row in outcomes)
+        candidate_action_applied = any(
+            row.get("candidate_action_applied") is True
+            or (
+                "candidate_action_applied" not in row
+                and row.get("consumed") is True
+            )
+            for row in outcomes
+        )
         changed = any(
             row.get("change_observed") is True for row in outcomes
         )
-        adopted = any(row.get("adopted") is True for row in outcomes)
+        final_plan_adopted = any(
+            row.get("final_plan_adopted") is True
+            or (
+                "final_plan_adopted" not in row
+                and row.get("adopted") is True
+            )
+            for row in outcomes
+        )
         reconciliation_rejected = str(
             proposed.get("binding_status") or ""
         ).startswith("rejected:") or proposed.get(
@@ -2096,9 +2238,11 @@ def _finalize_judge_execution_guidance_audit(
                 **deepcopy(proposed),
                 "accepted": accepted,
                 "consumed": consumed,
+                "candidate_action_applied": candidate_action_applied,
                 "changed": changed,
                 "change_observed": changed,
-                "adopted": adopted,
+                "adopted": final_plan_adopted,
+                "final_plan_adopted": final_plan_adopted,
                 "round_outcomes": outcomes,
                 "lifecycle_closed": proposal_lifecycle_closed,
                 "final_causal_status": (
@@ -2109,7 +2253,7 @@ def _finalize_judge_execution_guidance_audit(
                         accepted=accepted,
                         consumed=consumed,
                         changed=changed,
-                        adopted=adopted,
+                        adopted=final_plan_adopted,
                     )
                 ),
             }
@@ -2130,7 +2274,7 @@ def _finalize_judge_execution_guidance_audit(
         "incomplete_not_received_by_optimization_loop"
         if not lifecycle_closed
         else "executed_adopted"
-        if any(item.get("adopted") is True for item in resolved)
+        if any(item.get("final_plan_adopted") is True for item in resolved)
         else "executed_not_adopted"
         if any(item.get("consumed") is True for item in resolved)
         else "accepted_not_consumed"
@@ -2319,17 +2463,37 @@ def _m1_direct_proposal_registry(
                         or opinion.get("plan_id")
                         or metadata.get("selected_plan_id"),
                         "proposal_origin": "m1_direct_agent",
-                        "authorship": evidence.get("authorship"),
-                        "llm_authored": evidence.get("llm_authored"),
+                        "authorship": _known_provenance(
+                            evidence.get("authorship")
+                        ),
+                        "llm_authored": _known_provenance(
+                            evidence.get("llm_authored"), boolean=True
+                        ),
                         "source_agent_llm_source": evidence.get(
                             "source_agent_llm_source"
+                        ),
+                        "triggered_by_agent_evidence": _known_provenance(
+                            evidence.get("triggered_by_agent_evidence"),
+                            boolean=True,
+                        ),
+                        "source_opinion_hash": _known_provenance(
+                            evidence.get("source_opinion_hash")
+                        ),
+                        "source_candidate_evaluation_hash": (
+                            _known_provenance(
+                                evidence.get(
+                                    "source_candidate_evaluation_hash"
+                                )
+                            )
                         ),
                         "proposed": True,
                         "accepted": False,
                         "consumed": False,
+                        "candidate_action_applied": False,
                         "changed": False,
                         "change_observed": False,
                         "adopted": False,
+                        "final_plan_adopted": False,
                         "final_causal_status": "proposed_not_evaluated",
                     }
                 )

@@ -2899,6 +2899,35 @@ def _summarize(case, scheduling, simulation):
     )
 
 
+def test_result_summary_separates_evidence_planning_and_execution_validity(
+    tmp_path: Path,
+) -> None:
+    case, scheduling, simulation = _valid_fake_evidence(tmp_path)
+
+    feasible = _summarize(case, scheduling, simulation)
+
+    assert feasible["evidence_valid"] is True
+    assert feasible["planning_hard_feasible"] is True
+    assert feasible["execution_valid"] is True
+    assert feasible["solution_feasible"] is True
+    assert feasible["execution_feasibility_reasons"] == []
+    assert feasible["valid_completed_case"] is feasible["evidence_valid"]
+
+    scheduling["best_plan"]["metrics"][
+        "hard_constraint_feasible"
+    ] = False
+    planning_rejected = _summarize(case, scheduling, simulation)
+
+    # A hash-complete diagnostic simulation remains valid evidence, but it is
+    # not silently promoted to a feasible planning solution merely because the
+    # execution happened to complete.
+    assert planning_rejected["evidence_valid"] is True
+    assert planning_rejected["planning_hard_feasible"] is False
+    assert planning_rejected["execution_valid"] is True
+    assert planning_rejected["solution_feasible"] is False
+    assert planning_rejected["valid_completed_case"] is True
+
+
 def test_missing_canonical_score_and_weight_evidence_fail_closed(
     tmp_path: Path,
 ) -> None:

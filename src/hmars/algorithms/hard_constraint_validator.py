@@ -19,6 +19,10 @@ from hmars.algorithms.charging_physics import (
     required_charging_steps,
 )
 from hmars.algorithms.energy_risk import EnergyRiskAnalyzer
+from hmars.algorithms.execution_energy_ledger import (
+    ExecutionEnergyLedger,
+    ExecutionEnergyLedgerConfig,
+)
 from hmars.core.enums import ChargerStatus
 from hmars.core.resource_capacity import (
     physical_charger_capacity_for,
@@ -55,6 +59,7 @@ class HardConstraintResult:
     hard_violations: tuple[HardViolation, ...]
     checked_constraints: tuple[str, ...]
     charging_physics_evidence: tuple[dict[str, Any], ...] = ()
+    execution_energy_evidence: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -278,7 +283,11 @@ class HardConstraintValidator:
             resolved.warehouse_map,
             violations,
         )
-        self._validate_energy(plan, resolved, violations)
+        execution_energy_evidence = self._validate_energy(
+            plan,
+            resolved,
+            violations,
+        )
         self._validate_critical_rules(plan, violations)
 
         return HardConstraintResult(
@@ -287,6 +296,7 @@ class HardConstraintValidator:
             hard_violations=tuple(violations),
             checked_constraints=self.checked_constraints,
             charging_physics_evidence=tuple(charging_physics_evidence),
+            execution_energy_evidence=execution_energy_evidence,
         )
 
     @staticmethod

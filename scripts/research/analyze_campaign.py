@@ -160,6 +160,15 @@ PHYSICAL_ENERGY_EVIDENCE_FIELDS = (
     "execution_charging_request_lifecycle_record_count",
     "execution_charging_request_lifecycle_hash",
 )
+SOLUTION_FEASIBILITY_EVIDENCE_FIELDS = (
+    "evidence_valid",
+    "planning_hard_feasible",
+    "execution_valid",
+    "solution_feasible",
+    "execution_feasibility_inputs",
+    "execution_feasibility_reasons",
+    "feasibility_contract",
+)
 
 
 def _schema_version_at_least(value: Any, minimum: tuple[int, int]) -> bool:
@@ -271,6 +280,10 @@ def _collect_analysis_records(
         authoritative_schema,
         (2, 3),
     )
+    campaign_requires_solution_feasibility = _schema_version_at_least(
+        authoritative_schema,
+        (2, 4),
+    )
     flow: list[dict[str, Any]] = []
     for case in campaign.iter_case_specs():
         case_id = str(case["case_id"])
@@ -345,6 +358,11 @@ def _collect_analysis_records(
             if authoritative_schema_text
             else _schema_version_at_least(record_schema, (2, 3))
         )
+        solution_feasibility_required = (
+            campaign_requires_solution_feasibility
+            if authoritative_schema_text
+            else _schema_version_at_least(record_schema, (2, 4))
+        )
         if record.get("valid_completed_case") is not True:
             reasons.append("valid_completed_case_false")
         if record.get("treatment_integrity_valid") is not True:
@@ -361,6 +379,10 @@ def _collect_analysis_records(
         required_evidence_fields = list(REQUIRED_ANALYSIS_EVIDENCE_FIELDS)
         if physical_energy_required:
             required_evidence_fields.extend(PHYSICAL_ENERGY_EVIDENCE_FIELDS)
+        if solution_feasibility_required:
+            required_evidence_fields.extend(
+                SOLUTION_FEASIBILITY_EVIDENCE_FIELDS
+            )
         missing_evidence = [
             field
             for field in required_evidence_fields
@@ -384,6 +406,28 @@ def _collect_analysis_records(
                 number = _number_or_none(record.get(field))
                 if number is not None and abs(number) > 1e-12:
                     reasons.append(f"invalid_physical_energy_evidence:{field}")
+        if solution_feasibility_required:
+            for field in (
+                "evidence_valid",
+                "planning_hard_feasible",
+                "execution_valid",
+                "solution_feasible",
+            ):
+                if not isinstance(record.get(field), bool):
+                    reasons.append(
+                        f"solution_feasibility_not_boolean:{field}"
+                    )
+            if record.get("evidence_valid") is not True:
+                reasons.append("explicit_evidence_valid_false")
+            expected_solution_feasible = bool(
+                record.get("evidence_valid") is True
+                and record.get("planning_hard_feasible") is True
+                and record.get("execution_valid") is True
+            )
+            if record.get("solution_feasible") is not (
+                expected_solution_feasible
+            ):
+                reasons.append("solution_feasibility_predicate_mismatch")
         if record.get("replan_chain_continuous") is not True:
             reasons.append("replan_chain_not_continuous")
         if not isinstance(record.get("hard_constraint_feasible"), bool):

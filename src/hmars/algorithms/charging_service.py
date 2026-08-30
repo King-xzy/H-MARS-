@@ -13,9 +13,7 @@ from statistics import mean
 from typing import Any
 
 from hmars.algorithms.battery_model import BatteryModel
-from hmars.algorithms.charger_selection import (
-    select_nearest_reachable_charger,
-)
+from hmars.algorithms.charger_selection import rank_reachable_chargers
 from hmars.algorithms.charging_physics import PHYSICAL_CHARGING_POLICY
 from hmars.algorithms.charging_scheduler import ChargingDecision, ChargingScheduler
 from hmars.algorithms.energy_risk import EnergyRiskAnalyzer
@@ -24,6 +22,18 @@ from hmars.core.enums import ChargerStatus
 from hmars.core.models import SchedulePlan, Task, WarehouseState
 from hmars.core.output_paths import resolve_output_path
 from hmars.utils.time_utils import utc_now_str
+
+
+DEFAULT_MOVEMENT_ENERGY_RATE_PER_EDGE = 0.2
+
+
+@dataclass(frozen=True, slots=True)
+class EnergyActionCandidateSelection:
+    """Auditable result of preemptive charge-anchor selection."""
+
+    candidate: dict[str, Any] | None
+    status: str
+    evidence: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -150,7 +160,7 @@ class ChargingService:
                 if decision.robot_id not in scheduled_robot_ids
             ]
         all_decisions = charging_decisions + opportunity_decisions
-        energy_action_candidate = _build_energy_action_candidate(
+        energy_action_selection = _select_energy_action_candidate(
             updated,
             energy_analysis,
             state,
@@ -160,7 +170,7 @@ class ChargingService:
             energy_analysis,
             all_decisions,
             state,
-            energy_action_candidate=energy_action_candidate,
+            energy_action_selection=energy_action_selection,
         )
         return updated
 
@@ -216,7 +226,7 @@ class ChargingService:
         decisions: list[ChargingDecision],
         state: WarehouseState,
         *,
-        energy_action_candidate: dict[str, Any] | None,
+        energy_action_selection: EnergyActionCandidateSelection,
     ) -> None:
         charge_now_count = sum(decision.action == "charge_now" for decision in decisions)
         queue_count = sum(decision.action == "queue_for_charging" for decision in decisions)
@@ -251,11 +261,20 @@ class ChargingService:
                 # This key is always present on newly analyzed plans.  ``None``
                 # is an explicit fail-closed result and prevents downstream
                 # Agents from guessing a charger from historical plan actions.
-                "energy_action_candidate": energy_action_candidate,
+                "energy_action_candidate": (
+                    energy_action_selection.candidate
+                ),
                 "energy_action_candidate_status": (
-                    "selected_registered_reachable_charger"
-                    if energy_action_candidate is not None
-                    else "no_eligible_registered_reachable_charger"
+                    energy_action_selection.status
+                ),
+                "energy_action_candidate_evidence": deepcopy(
+                    energy_action_selection.evidence
+                ),
+                "energy_action_candidate_rejection_reasons": list(
+                    energy_action_selection.evidence.get(
+                        "rejection_reasons",
+                        [],
+                    )
                 ),
             }
         )
@@ -275,18 +294,64 @@ def _build_energy_action_candidate(
     energy_analysis: dict[str, Any],
     state: WarehouseState,
 ) -> dict[str, Any] | None:
-    """Bind one energy-risk task to its nearest physical reachable charger."""
+    """Return the compatible candidate payload from the audited selection."""
+
+    return _select_energy_action_candidate(
+        plan,
+        energy_analysis,
+        state,
+    ).candidate
+
+
+def _select_energy_action_candidate(
+    plan: SchedulePlan,
+    energy_analysis: dict[str, Any],
+    state: WarehouseState,
+) -> EnergyActionCandidateSelection:
+    """Select the first *intervenable* energy risk, never the worst late one.
+
+    For each robot, the first task crossing an energy-risk threshold is chosen
+    on the authoritative service-start/planned-time axis.  A candidate is
+    emitted only when the robot has a finite, nonnegative pre-task battery and
+    can physically *and energetically* reach a registered available charger.
+    Spatial A* reachability and energy reachability are recorded separately so
+    downstream Agents cannot infer or guess a charger from unrelated actions.
+    """
 
     assignments = {
         assignment.task_id: assignment
         for assignment in plan.assignments
     }
-    severity = {
-        "infeasible": 0,
-        "critical": 1,
-        "low_battery": 2,
-        "warning": 3,
+    risk_levels = {"infeasible", "critical", "low_battery", "warning"}
+    movement_rate, movement_rate_source, rate_error = (
+        _resolve_movement_energy_rate(plan)
+    )
+    base_evidence: dict[str, Any] = {
+        "selection_policy": (
+            "earliest_per_robot_threshold_crossing_then_earliest_plan_time_v1"
+        ),
+        "movement_energy_rate_per_edge": movement_rate,
+        "movement_energy_rate_source": movement_rate_source,
+        "battery_unit": "percentage_points",
+        "distance_unit": "grid_edges",
+        "spatial_reachability_model": "registered_available_static_astar",
+        "energy_reachability_rule": (
+            "battery_before >= static_path_distance * "
+            "movement_energy_rate_per_edge"
+        ),
+        "anchor_evaluations": [],
+        "rejection_reasons": [],
     }
+    if rate_error is not None or movement_rate is None:
+        base_evidence["rejection_reasons"] = [
+            rate_error or "movement_energy_rate_unresolved"
+        ]
+        return EnergyActionCandidateSelection(
+            candidate=None,
+            status="invalid_movement_energy_rate",
+            evidence=base_evidence,
+        )
+
     details = [
         item
         for item in energy_analysis.get("robot_energy_details", [])
@@ -295,71 +360,320 @@ def _build_energy_action_candidate(
         == "task_assignment"
         and int(item.get("applied_planned_charging_actions", 0) or 0)
         == 0
-    ]
-    details.sort(
-        key=lambda item: (
-            severity.get(str(item.get("risk_level") or ""), 9),
-            float(
-                item["remaining_battery"]
-                if item.get("remaining_battery") is not None
-                else 101.0
-            ),
-            int(
-                item["sequence_index"]
-                if item.get("sequence_index") is not None
-                else 10**9
-            ),
-            str(item.get("task_id") or ""),
+        and (
+            str(item.get("risk_level") or "") in risk_levels
+            or item.get("feasible") is False
         )
-    )
+    ]
+    first_crossing_by_robot: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+    malformed_detail_count = 0
     for detail in details:
-        risk_level = str(detail.get("risk_level") or "")
-        if risk_level not in severity and detail.get("feasible") is not False:
-            continue
         task_id = str(detail.get("task_id") or "")
         robot_id = str(detail.get("robot_id") or "")
         assignment = assignments.get(task_id)
+        if not task_id or not robot_id or assignment is None:
+            malformed_detail_count += 1
+            continue
+        if assignment.robot_id != robot_id:
+            malformed_detail_count += 1
+            continue
+        anchor_key, anchor_time, anchor_time_source = _risk_anchor_time(
+            detail,
+            assignment.planned_start_time,
+        )
+        timed_detail = dict(detail)
+        timed_detail["_anchor_time"] = anchor_time
+        timed_detail["_anchor_time_source"] = anchor_time_source
+        current = first_crossing_by_robot.get(robot_id)
+        if current is None or anchor_key < current[0]:
+            first_crossing_by_robot[robot_id] = (anchor_key, timed_detail)
+
+    if malformed_detail_count:
+        base_evidence["malformed_risk_detail_count"] = malformed_detail_count
+    anchors = sorted(
+        (item for _, item in first_crossing_by_robot.values()),
+        key=lambda item: (
+            _finite_sort_number(item.get("_anchor_time")),
+            _finite_sort_number(item.get("sequence_index")),
+            str(item.get("robot_id") or ""),
+            str(item.get("task_id") or ""),
+        ),
+    )
+    base_evidence["threshold_crossing_count"] = len(details)
+    base_evidence["first_crossing_robot_count"] = len(anchors)
+    if not anchors:
+        base_evidence["rejection_reasons"] = [
+            "no_unserved_energy_threshold_crossing"
+        ]
+        return EnergyActionCandidateSelection(
+            candidate=None,
+            status="no_eligible_energy_risk_anchor",
+            evidence=base_evidence,
+        )
+
+    for detail in anchors:
+        risk_level = str(detail.get("risk_level") or "")
+        task_id = str(detail.get("task_id") or "")
+        robot_id = str(detail.get("robot_id") or "")
+        assignment = assignments.get(task_id)
+        anchor_evidence: dict[str, Any] = {
+            "task_id": task_id,
+            "robot_id": robot_id,
+            "risk_level": risk_level or "infeasible",
+            "task_service_start_time": detail.get("_anchor_time"),
+            "task_service_start_time_source": detail.get(
+                "_anchor_time_source"
+            ),
+            "sequence_index": _finite_number(detail.get("sequence_index")),
+            "battery_before": _finite_number(detail.get("battery_before")),
+            "remaining_battery": _finite_number(
+                detail.get("remaining_battery")
+            ),
+            "spatially_reachable": False,
+            "energy_reachable": False,
+            "status": "pending",
+        }
+        base_evidence["anchor_evaluations"].append(anchor_evidence)
         if (
             assignment is None
             or assignment.robot_id != robot_id
             or assignment.path is None
             or not assignment.path.path
         ):
+            anchor_evidence["status"] = "missing_assignment_path_origin"
             continue
+
+        battery_before = _finite_nonnegative_number(
+            detail.get("battery_before")
+        )
+        if battery_before is None:
+            anchor_evidence["status"] = (
+                "invalid_or_negative_battery_before"
+            )
+            continue
+
         origin = assignment.path.path[0].position
-        selected = select_nearest_reachable_charger(
+        ranked = rank_reachable_chargers(
             origin,
             state.chargers,
             state.warehouse_map,
         )
-        if selected is None:
+        anchor_evidence["charge_origin"] = origin.model_dump(mode="json")
+        anchor_evidence["spatial_candidate_count"] = len(ranked)
+        if not ranked:
+            anchor_evidence["status"] = (
+                "no_registered_spatially_reachable_charger"
+            )
             continue
-        return {
-            "task_id": task_id,
-            "robot_id": robot_id,
-            "charger_id": selected.charger.charger_id,
-            "charging_position": selected.charger.position.model_dump(
-                mode="json"
+        anchor_evidence["spatially_reachable"] = True
+        charger_evaluations: list[dict[str, Any]] = []
+        anchor_evidence["charger_evaluations"] = charger_evaluations
+        selected = None
+        selected_required_energy = None
+        selected_arrival_battery = None
+        for charger_candidate in ranked:
+            required_energy = (
+                float(charger_candidate.path_distance) * movement_rate
+            )
+            arrival_battery = battery_before - required_energy
+            energy_reachable = arrival_battery >= -1e-9
+            charger_evaluations.append(
+                {
+                    "charger_id": charger_candidate.charger.charger_id,
+                    "static_path_distance": charger_candidate.path_distance,
+                    "required_approach_energy": round(required_energy, 4),
+                    "projected_arrival_battery": round(
+                        max(0.0, arrival_battery)
+                        if energy_reachable
+                        else arrival_battery,
+                        4,
+                    ),
+                    "spatially_reachable": True,
+                    "energy_reachable": energy_reachable,
+                }
+            )
+            if energy_reachable:
+                selected = charger_candidate
+                selected_required_energy = required_energy
+                selected_arrival_battery = max(0.0, arrival_battery)
+                break
+        if selected is None:
+            anchor_evidence["status"] = (
+                "spatially_reachable_but_energy_unreachable"
+            )
+            continue
+
+        anchor_evidence.update(
+            {
+                "status": "selected",
+                "selected_charger_id": selected.charger.charger_id,
+                "energy_reachable": True,
+                "required_approach_energy": round(
+                    float(selected_required_energy),
+                    4,
+                ),
+                "projected_arrival_battery": round(
+                    float(selected_arrival_battery),
+                    4,
+                ),
+            }
+        )
+        base_evidence["selected_anchor_task_id"] = task_id
+        base_evidence["selected_robot_id"] = robot_id
+        base_evidence["selected_charger_id"] = (
+            selected.charger.charger_id
+        )
+        return EnergyActionCandidateSelection(
+            candidate={
+                "task_id": task_id,
+                "robot_id": robot_id,
+                "charger_id": selected.charger.charger_id,
+                "charging_position": selected.charger.position.model_dump(
+                    mode="json"
+                ),
+                "charge_origin": origin.model_dump(mode="json"),
+                "static_path_distance": selected.path_distance,
+                "selection_policy": selected.policy,
+                "charging_physics_policy": PHYSICAL_CHARGING_POLICY,
+                "charging_rate": float(selected.charger.charging_rate),
+                "charging_rate_source": "registered_physical_charger",
+                "registered": True,
+                "available": True,
+                # ``reachable`` is retained for downstream compatibility.
+                # The two explicit fields are the authoritative v2 evidence.
+                "reachable": True,
+                "spatially_reachable": True,
+                "energy_reachable": True,
+                "required_approach_energy": round(
+                    float(selected_required_energy),
+                    4,
+                ),
+                "projected_arrival_battery": round(
+                    float(selected_arrival_battery),
+                    4,
+                ),
+                "movement_energy_rate_per_edge": movement_rate,
+                "movement_energy_rate_source": movement_rate_source,
+                "target_battery": 90.0,
+                "risk_level": risk_level or "infeasible",
+                "remaining_battery": _finite_number(
+                    detail.get("remaining_battery")
+                ),
+                "battery_before": battery_before,
+                "sequence_index": _finite_number(
+                    detail.get("sequence_index")
+                ),
+                "task_service_start_time": detail.get("_anchor_time"),
+                "task_service_start_time_source": detail.get(
+                    "_anchor_time_source"
+                ),
+                "evidence_source": (
+                    "energy_robot_details+task_service_time+"
+                    "physical_charger_registry+static_astar+"
+                    "authoritative_movement_energy_rate"
+                ),
+            },
+            status=(
+                "selected_registered_spatially_and_energy_reachable_charger"
             ),
-            "charge_origin": origin.model_dump(mode="json"),
-            "static_path_distance": selected.path_distance,
-            "selection_policy": selected.policy,
-            "charging_physics_policy": PHYSICAL_CHARGING_POLICY,
-            "charging_rate": float(selected.charger.charging_rate),
-            "charging_rate_source": "registered_physical_charger",
-            "registered": True,
-            "available": True,
-            "reachable": True,
-            "target_battery": 90.0,
-            "risk_level": risk_level or "infeasible",
-            "remaining_battery": detail.get("remaining_battery"),
-            "battery_before": detail.get("battery_before"),
-            "sequence_index": detail.get("sequence_index"),
-            "evidence_source": (
-                "energy_robot_details+physical_charger_registry+static_astar"
-            ),
+            evidence=base_evidence,
+        )
+
+    rejection_reasons = sorted(
+        {
+            str(item.get("status"))
+            for item in base_evidence["anchor_evaluations"]
+            if item.get("status") not in {None, "pending", "selected"}
         }
-    return None
+    )
+    base_evidence["rejection_reasons"] = rejection_reasons or [
+        "no_intervenable_energy_risk_anchor"
+    ]
+    if "spatially_reachable_but_energy_unreachable" in rejection_reasons:
+        status = "no_energy_reachable_registered_charger"
+    elif "invalid_or_negative_battery_before" in rejection_reasons:
+        status = "no_eligible_nonnegative_battery_anchor"
+    elif "no_registered_spatially_reachable_charger" in rejection_reasons:
+        status = "no_registered_spatially_reachable_charger"
+    else:
+        status = "no_intervenable_energy_risk_anchor"
+    return EnergyActionCandidateSelection(
+        candidate=None,
+        status=status,
+        evidence=base_evidence,
+    )
+
+
+def _resolve_movement_energy_rate(
+    plan: SchedulePlan,
+) -> tuple[float | None, str, str | None]:
+    """Resolve the authoritative movement rate without accepting corruption."""
+
+    metrics = plan.metrics if isinstance(plan.metrics, dict) else {}
+    if "movement_energy_rate_per_edge" not in metrics:
+        return (
+            DEFAULT_MOVEMENT_ENERGY_RATE_PER_EDGE,
+            "path_planning_default",
+            None,
+        )
+    raw_value = metrics.get("movement_energy_rate_per_edge")
+    if (
+        isinstance(raw_value, bool)
+        or not isinstance(raw_value, (int, float))
+        or not math.isfinite(float(raw_value))
+        or float(raw_value) < 0.0
+    ):
+        return None, "plan.metrics", "invalid_movement_energy_rate"
+    return float(raw_value), "plan.metrics", None
+
+
+def _risk_anchor_time(
+    detail: dict[str, Any],
+    planned_start_time: int | None,
+) -> tuple[tuple[Any, ...], float | None, str]:
+    """Return a deterministic time key for one risk threshold crossing."""
+
+    service_start = _finite_number(detail.get("task_service_start_time"))
+    if service_start is not None:
+        return (
+            service_start,
+            _finite_sort_number(detail.get("sequence_index")),
+            str(detail.get("task_id") or ""),
+        ), service_start, "task_service_start_time"
+    planned_start = _finite_number(planned_start_time)
+    if planned_start is not None:
+        return (
+            planned_start,
+            _finite_sort_number(detail.get("sequence_index")),
+            str(detail.get("task_id") or ""),
+        ), planned_start, "assignment.planned_start_time"
+    return (
+        float("inf"),
+        _finite_sort_number(detail.get("sequence_index")),
+        str(detail.get("task_id") or ""),
+    ), None, "sequence_index_fallback"
+
+
+def _finite_number(value: Any) -> float | None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+        return None
+    return float(value)
+
+
+def _finite_nonnegative_number(value: Any) -> float | None:
+    number = _finite_number(value)
+    if number is None or number < 0.0:
+        return None
+    return number
+
+
+def _finite_sort_number(value: Any) -> float:
+    number = _finite_number(value)
+    return number if number is not None else float("inf")
 
 
 def save_charging_analysis_result(result: dict[str, Any], output_dir: str = "outputs/schedules") -> str:

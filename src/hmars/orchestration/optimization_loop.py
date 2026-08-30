@@ -328,7 +328,7 @@ class OptimizationLoop:
                     round_number=round_number,
                     regenerated=regenerated,
                     adopted=adopted,
-                    proposed_plan_id=proposed_best.get("plan_id"),
+                    round_proposed_winner_id=proposed_best.get("plan_id"),
                     adopted_plan_id=(
                         final_best.get("plan_id") if adopted else None
                     ),
@@ -399,7 +399,16 @@ class OptimizationLoop:
                         ),
                         "selection_locked_reason": selection_locked_reason,
                         "reranked_candidate_count": len(ranked_candidates),
+                        # ``round_proposed_winner_id`` is the candidate selected
+                        # after re-ranking.  It must not be confused with the
+                        # candidate targeted or mutated by any one proposal.
+                        "round_proposed_winner_id": proposed_best.get(
+                            "plan_id"
+                        ),
                         "proposed_plan_id": proposed_best.get("plan_id"),
+                        "proposed_plan_id_semantics": (
+                            "deprecated_alias_of_round_proposed_winner_id"
+                        ),
                         "proposed_rerank_winner_id": proposed_best.get("plan_id"),
                         "regenerated_candidate_summary": regenerated_candidate_summary,
                         "proposal_causality": proposal_causality,
@@ -1169,8 +1178,33 @@ def _finalize_advisor_proposal_registry(
                     "lifecycle_status": outcome.get("causal_status"),
                     "accepted": outcome.get("accepted") is True,
                     "consumed": outcome.get("consumed") is True,
+                    "candidate_action_applied": (
+                        outcome.get("candidate_action_applied") is True
+                    ),
                     "change_observed": outcome.get("change_observed") is True,
-                    "adopted": outcome.get("adopted") is True,
+                    "adopted": (
+                        outcome.get("final_plan_adopted") is True
+                        or (
+                            "final_plan_adopted" not in outcome
+                            and outcome.get("adopted") is True
+                        )
+                    ),
+                    "final_plan_adopted": (
+                        outcome.get("final_plan_adopted") is True
+                        or (
+                            "final_plan_adopted" not in outcome
+                            and outcome.get("adopted") is True
+                        )
+                    ),
+                    "round_proposed_winner_id": outcome.get(
+                        "round_proposed_winner_id"
+                    ),
+                    "proposal_target_plan_id": outcome.get(
+                        "proposal_target_plan_id"
+                    ),
+                    "mutated_candidate_plan_id": outcome.get(
+                        "mutated_candidate_plan_id"
+                    ),
                     "causal_round": outcome.get("round"),
                     "rejected_reason": outcome.get("rejected_reason"),
                 }
@@ -1215,12 +1249,15 @@ def _advisor_registry_status(
 def _causal_proposal_changed_plan(row: dict[str, Any]) -> bool:
     """Return true only for a complete, adopted proposal change lifecycle."""
 
+    final_plan_adopted = row.get("final_plan_adopted")
+    if final_plan_adopted is None:
+        final_plan_adopted = row.get("adopted")
     return bool(
         str(row.get("proposal_id") or "")
         and row.get("accepted") is True
         and row.get("consumed") is True
         and row.get("change_observed") is True
-        and row.get("adopted") is True
+        and final_plan_adopted is True
     )
 
 
@@ -1264,28 +1301,44 @@ def _proposal_origin_fields(row: dict[str, Any]) -> dict[str, Any]:
 
     evidence = row.get("evidence")
     evidence = evidence if isinstance(evidence, dict) else {}
+    authorship = row.get("authorship") or evidence.get("authorship")
+    llm_authored = (
+        row.get("llm_authored")
+        if row.get("llm_authored") is not None
+        else evidence.get("llm_authored")
+    )
+    triggered_by_agent_evidence = (
+        row.get("triggered_by_agent_evidence")
+        if row.get("triggered_by_agent_evidence") is not None
+        else evidence.get("triggered_by_agent_evidence")
+    )
+    source_opinion_hash = row.get("source_opinion_hash") or evidence.get(
+        "source_opinion_hash"
+    )
+    source_candidate_evaluation_hash = row.get(
+        "source_candidate_evaluation_hash"
+    ) or evidence.get("source_candidate_evaluation_hash")
     return {
         "proposal_origin": row.get("proposal_origin")
         or evidence.get("proposal_origin"),
-        "authorship": row.get("authorship") or evidence.get("authorship"),
+        # Provenance is fail-closed.  ``unknown`` means that the execution
+        # trace cannot prove authorship; it is never inferred from the Agent
+        # name or from a run-level LLM mode.
+        "authorship": authorship if authorship not in (None, "") else "unknown",
         "llm_authored": (
-            row.get("llm_authored")
-            if row.get("llm_authored") is not None
-            else evidence.get("llm_authored")
+            llm_authored if isinstance(llm_authored, bool) else "unknown"
         ),
         "source_agent_llm_source": row.get("source_agent_llm_source")
         or evidence.get("source_agent_llm_source"),
         "triggered_by_agent_evidence": (
-            row.get("triggered_by_agent_evidence")
-            if row.get("triggered_by_agent_evidence") is not None
-            else evidence.get("triggered_by_agent_evidence")
+            triggered_by_agent_evidence
+            if isinstance(triggered_by_agent_evidence, bool)
+            else "unknown"
         ),
-        "source_opinion_hash": row.get("source_opinion_hash")
-        or evidence.get("source_opinion_hash"),
-        "source_candidate_evaluation_hash": row.get(
-            "source_candidate_evaluation_hash"
-        )
-        or evidence.get("source_candidate_evaluation_hash"),
+        "source_opinion_hash": source_opinion_hash or "unknown",
+        "source_candidate_evaluation_hash": (
+            source_candidate_evaluation_hash or "unknown"
+        ),
         "parent_proposal_id": row.get("parent_proposal_id")
         or evidence.get("parent_proposal_id"),
         "proposal_namespace": row.get("proposal_namespace")
@@ -1309,8 +1362,9 @@ def _build_round_proposal_causality(
     round_number: int,
     regenerated: bool,
     adopted: bool,
-    proposed_plan_id: Any,
-    adopted_plan_id: Any,
+    proposed_plan_id: Any = None,
+    adopted_plan_id: Any = None,
+    round_proposed_winner_id: Any = None,
 ) -> list[dict[str, Any]]:
     """Resolve proposal lifecycle facts without claiming individual uplift.
 
@@ -1320,6 +1374,14 @@ def _build_round_proposal_causality(
     observed change, and round adoption.
     """
 
+    # ``proposed_plan_id`` was the historical name of the round re-ranking
+    # winner.  Keep accepting it at this private compatibility boundary while
+    # emitting the unambiguous field below.
+    round_winner_id = (
+        round_proposed_winner_id
+        if round_proposed_winner_id is not None
+        else proposed_plan_id
+    )
     accepted_parameters = _proposal_rows(
         profile.get("accepted_parameter_directives", [])
     )
@@ -1370,7 +1432,6 @@ def _build_round_proposal_causality(
             accepted_parameters[proposal_id], generated_result
         )
     } | set(accepted_structural)
-    consumed_count = len(consumed_ids)
     rows: list[dict[str, Any]] = []
     for proposal_id in ids:
         parameter_row = accepted_parameters.get(proposal_id)
@@ -1408,7 +1469,44 @@ def _build_round_proposal_causality(
             consumed
             and (direct_change or legacy_transaction_change or round_change)
         )
-        adopted_for_proposal = bool(consumed and adopted)
+        proposal_source = (
+            executed_action
+            or schema_action
+            or parameter_row
+            or rejected_parameter
+            or rejected_action
+            or schema_rejected_action
+            or {}
+        )
+        proposal_target_plan_id = _proposal_execution_target_plan_id(
+            proposal_source
+        )
+        mutated_candidate_plan_id = (
+            _mutated_candidate_plan_id(
+                executed_action,
+                changed_rows,
+                proposal_target_plan_id=proposal_target_plan_id,
+            )
+            if kind == "structural_action" and direct_change
+            else None
+        )
+        candidate_action_applied = bool(consumed)
+        if kind == "parameter_directive":
+            # A consumed parameter patch applies to the regenerated candidate
+            # set as a whole.  Its individual quality effect is still joint,
+            # but the adopted winner necessarily passed through that patch.
+            final_plan_adopted = bool(consumed and adopted)
+        else:
+            # A candidate-bound structural action enters the final plan only
+            # when the exact mutated candidate wins the round.  Round adoption
+            # alone is not sufficient evidence.
+            final_plan_adopted = bool(
+                candidate_action_applied
+                and adopted
+                and mutated_candidate_plan_id
+                and str(mutated_candidate_plan_id)
+                == str(adopted_plan_id or "")
+            )
         rejected_row = (
             rejected_parameter
             or rejected_action
@@ -1447,20 +1545,19 @@ def _build_round_proposal_causality(
                     if change_observed
                     else "none"
                 ),
-                "adopted": adopted_for_proposal,
+                # Compatibility alias: ``adopted`` now means adoption into the
+                # final plan, not merely that some candidate action ran in an
+                # adopted round.
+                "adopted": final_plan_adopted,
+                "candidate_action_applied": candidate_action_applied,
+                "final_plan_adopted": final_plan_adopted,
                 "round_adopted": bool(adopted),
                 "rejected_reason": (
                     rejected_row.get("rejected_reason")
                     if isinstance(rejected_row, dict)
                     else None
                 ),
-                **_proposal_origin_fields(
-                    executed_action
-                    or schema_action
-                    or parameter_row
-                    or rejected_row
-                    or {}
-                ),
+                **_proposal_origin_fields(proposal_source),
                 "consumed_by": (
                     parameter_row.get("consumed_by", [])
                     if isinstance(parameter_row, dict)
@@ -1468,7 +1565,22 @@ def _build_round_proposal_causality(
                     if executed_action is not None
                     else []
                 ),
-                "proposed_plan_id": proposed_plan_id,
+                "round_proposed_winner_id": round_winner_id,
+                "proposal_target_plan_id": proposal_target_plan_id,
+                "mutated_candidate_plan_id": mutated_candidate_plan_id,
+                "executor_applied_plan_id": (
+                    executed_action.get("applied_plan_id")
+                    if isinstance(executed_action, dict)
+                    else None
+                ),
+                # The legacy field remains readable, but is proposal-specific
+                # and can no longer silently carry the round winner.
+                "proposed_plan_id": (
+                    mutated_candidate_plan_id or proposal_target_plan_id
+                ),
+                "proposed_plan_id_semantics": (
+                    "mutated_candidate_or_proposal_target"
+                ),
                 "adopted_plan_id": adopted_plan_id,
                 "changed_candidate_ids": [
                     item.get("regenerated_plan_id") for item in changed_rows
@@ -1477,11 +1589,66 @@ def _build_round_proposal_causality(
                     accepted=accepted,
                     consumed=consumed,
                     changed=change_observed,
-                    adopted=adopted_for_proposal,
+                    adopted=final_plan_adopted,
                 ),
             }
         )
     return rows
+
+
+def _proposal_execution_target_plan_id(row: dict[str, Any]) -> Any:
+    """Return the most authoritative candidate target recorded for a proposal."""
+
+    evidence = row.get("evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    return (
+        row.get("applied_plan_id")
+        or row.get("execution_target_plan_id")
+        or evidence.get("execution_target_plan_id")
+        or row.get("target_plan_id")
+        or evidence.get("selected_plan_id")
+        or row.get("source_target_plan_id")
+        or evidence.get("source_target_plan_id")
+    )
+
+
+def _mutated_candidate_plan_id(
+    executed_action: dict[str, Any] | None,
+    changed_rows: list[dict[str, Any]],
+    *,
+    proposal_target_plan_id: Any,
+) -> Any:
+    """Resolve one action to the exact regenerated candidate it mutated.
+
+    The executor records the pre-regeneration candidate in ``applied_plan_id``;
+    candidate summaries record both that parent and the versioned result.  A
+    missing or ambiguous match fails closed instead of borrowing the round
+    winner.
+    """
+
+    if not isinstance(executed_action, dict):
+        return None
+    target = str(
+        executed_action.get("applied_plan_id")
+        or proposal_target_plan_id
+        or ""
+    )
+    if not target:
+        return None
+    matches: list[str] = []
+    for item in changed_rows:
+        if not isinstance(item, dict):
+            continue
+        lineage_ids = {
+            str(item.get("before_plan_id") or ""),
+            str(item.get("parent_plan_id") or ""),
+            str(item.get("base_plan_id") or ""),
+            str(item.get("candidate_lineage_id") or ""),
+        }
+        regenerated_id = str(item.get("regenerated_plan_id") or "")
+        if target in lineage_ids and regenerated_id and regenerated_id not in matches:
+            matches.append(regenerated_id)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _proposal_rows(values: Any) -> dict[str, dict[str, Any]]:
